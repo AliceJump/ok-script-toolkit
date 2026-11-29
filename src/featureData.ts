@@ -1,16 +1,20 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { cocoFeatureFiles } from './cocoFeaturePath';
+import { cocoFeatureFiles, splitFeatureFolders } from './cocoFeaturePath';
 import { templatesDirectory } from './projectConfig';
+import { readImageHeaderSize } from './cocoAnnotationData';
+import { parseSplitTemplateFilename, roundTemplateCoordinate } from './splitTemplateFormat';
 
 /** COCO 中一个 feature 模板条目：来源原图 + 裁剪框 */
 export interface FeatureTemplate {
   name: string;
-  imagePath: string; // 原图绝对路径
-  bbox: [number, number, number, number]; // [x, y, w, h]
+  imagePath: string; // Runtime image: an atlas page or a complete Split crop.
+  bbox: [number, number, number, number]; // Crop coordinates within imagePath, never authoring coordinates.
   width: number;
   height: number;
+  /** Runtime source group; exports may originate from a different authoring root. */
+  sourceRoot?: string;
 }
 
 /**
@@ -24,14 +28,19 @@ const ACCESSOR_SCAN_INTERVAL_MS = 300;
 export class FeatureData {
   private rootDir: string;
   private cache = new Map<string, FeatureTemplate>();
-  private cocoMtimes = new Map<string, number>();
+  private sourceSignature = '';
   private lastScanMs = 0;
 
   constructor(root: vscode.WorkspaceFolder | string | undefined) {
     this.rootDir = typeof root === 'string' ? root : root ? root.uri.fsPath : '';
   }
 
-  setRoot(rootDir: string): void { this.rootDir = rootDir; }
+  setRoot(rootDir: string): void {
+    this.rootDir = rootDir;
+    this.cache.clear();
+    this.sourceSignature = '';
+    this.lastScanMs = 0;
+  }
 
   /** 需要扫描的 coco 标注文件列表（运行时模板库） */
   private cocoFiles(): string[] {
@@ -47,30 +56,43 @@ export class FeatureData {
     const now = Date.now();
     if (!force && now - this.lastScanMs < ACCESSOR_SCAN_INTERVAL_MS) return;
     this.lastScanMs = now;
-    if (force) {
-      this.cache.clear();
-      this.cocoMtimes.clear();
-    }
-    for (const cocoPath of this.cocoFiles()) {
-      if (!fs.existsSync(cocoPath)) continue;
-      let mtime = 0;
-      try {
-        mtime = fs.statSync(cocoPath).mtimeMs;
-      } catch {
-        continue;
+    const folders = splitFeatureFolders(this.rootDir);
+    const customRoot = path.join(this.rootDir, 'ok_tasks');
+    const customCoco = path.join(customRoot, 'assets', 'coco_annotations.json');
+    // Apply lower-priority custom assets first, then the main application. Within
+    // each source, Split replaces COCO without changing the feature's identity.
+    const sources = [
+      { root: customRoot, coco: [customCoco], folder: folders.custom },
+      { root: this.rootDir, coco: this.cocoFiles().filter(file => path.resolve(file) !== path.resolve(customCoco)), folder: folders.main },
+    ];
+    const version = (file: string): string => {
+      try { const s = fs.statSync(file); return `${file}:${s.mtimeMs}:${s.ctimeMs}:${s.size}`; }
+      catch { return `${file}:missing`; }
+    };
+    const snapshots = sources.map(source => {
+      let images: string[] = [];
+      if (source.folder) {
+        try { images = fs.readdirSync(source.folder, { withFileTypes: true })
+          .filter(entry => entry.isFile()).map(entry => path.join(source.folder!, entry.name)).sort(); }
+        catch { /* The first export may not exist yet. */ }
       }
-      if (!force && this.cocoMtimes.get(cocoPath) === mtime) continue;
-      this.cocoMtimes.set(cocoPath, mtime);
-      try {
-        const data = JSON.parse(fs.readFileSync(cocoPath, 'utf-8'));
-        this.loadCoco(cocoPath, data);
-      } catch {
-        // 跳过坏文件
+      return { ...source, images };
+    });
+    const signature = JSON.stringify(snapshots.map(source => [source.root, source.folder,
+      ...source.coco.map(version), ...source.images.map(version)]));
+    if (!force && signature === this.sourceSignature) return;
+    this.sourceSignature = signature;
+    this.cache.clear();
+    for (const source of snapshots) {
+      for (const cocoPath of source.coco) {
+        try { this.loadCoco(cocoPath, JSON.parse(fs.readFileSync(cocoPath, 'utf-8')), source.root); }
+        catch { /* Invalid/missing runtime COCO must not disable Split previews. */ }
       }
+      this.loadSplit(source.images, source.root);
     }
   }
 
-  private loadCoco(cocoPath: string, data: any): void {
+  private loadCoco(cocoPath: string, data: any, sourceRoot: string): void {
     if (!data || typeof data !== 'object') return;
     const cocoFolder = path.dirname(cocoPath);
     const imageMap = new Map<number, string>();
@@ -97,8 +119,23 @@ export class FeatureData {
         bbox: [x, y, w, h],
         width: w,
         height: h,
+        sourceRoot,
       });
     }
+  }
+
+  private loadSplit(files: readonly string[], sourceRoot: string): void {
+    const entries = new Map<string, FeatureTemplate>();
+    for (const imagePath of files) {
+      const info = parseSplitTemplateFilename(path.basename(imagePath));
+      const size = info ? readImageHeaderSize(imagePath) : undefined;
+      if (!info || !size || size.width < 1 || size.height < 1 ||
+          info.x + size.width > info.referenceWidth || info.y + size.height > info.referenceHeight ||
+          entries.has(info.name)) return; // The framework rejects this entire split source.
+      entries.set(info.name, { name: info.name, imagePath,
+        bbox: [0, 0, size.width, size.height], width: size.width, height: size.height, sourceRoot });
+    }
+    for (const [name, entry] of entries) this.cache.set(name, entry);
   }
 
   names(): string[] {
@@ -128,6 +165,7 @@ export class FeatureData {
 export interface OkTemplateCocoEntry {
   imagePath: string; // ok_templates 下的原图绝对路径
   bbox: [number, number, number, number]; // [x, y, w, h] — ok_templates COCO 中的标注坐标
+  sourceRoot: string;
 }
 
 const okTplCocoIndexes = new Map<string, okTplCocoIndexData>();
@@ -135,7 +173,8 @@ const OK_TPL_COCO_TTL_MS = 30_000;
 
 interface okTplCocoIndexData {
   builtAt: number;
-  byName: Map<string, OkTemplateCocoEntry>;
+  signature: string;
+  byName: Map<string, OkTemplateCocoEntry[]>;
 }
 
 /**
@@ -144,21 +183,24 @@ interface okTplCocoIndexData {
  * 模板目录名可配（默认 `ok_templates`，见 `projectConfig.templatesDirectory`）。
  * 结果按 TTL 缓存过期，避免标注修改后一直用旧索引。
  */
-function getOkTemplateCocoIndex(rootDir: string): Map<string, OkTemplateCocoEntry> {
+function getOkTemplateCocoIndex(rootDir: string, includeCustom: boolean): Map<string, OkTemplateCocoEntry[]> {
   // 目录名可配，所以缓存键必须带上它 —— 否则改了 `templates.directory` 后
   // 仍会命中按旧目录名建的索引，表现为"改了设置不生效"（静默）。
-  const tplDir = templatesDirectory(rootDir);
-  const cacheKey = `${rootDir}\u0000${tplDir}`;
+  const roots = includeCustom ? [rootDir, path.join(rootDir, 'ok_tasks')] : [rootDir];
+  const sources = roots.map(sourceRoot => ({ sourceRoot, directory: path.join(sourceRoot, templatesDirectory(sourceRoot)) }));
+  const cacheKey = JSON.stringify(sources);
+  const signature = JSON.stringify(sources.map(({ directory }) => {
+    try {
+      const stat = fs.statSync(path.join(directory, 'coco_annotations.json'));
+      return [directory, stat.mtimeMs, stat.ctimeMs, stat.size];
+    } catch { return [directory, 'missing']; }
+  }));
   const hit = okTplCocoIndexes.get(cacheKey);
-  if (hit && Date.now() - hit.builtAt < OK_TPL_COCO_TTL_MS) return hit.byName;
+  if (hit && hit.signature === signature && Date.now() - hit.builtAt < OK_TPL_COCO_TTL_MS) return hit.byName;
   if (hit) okTplCocoIndexes.delete(cacheKey);
 
-  const byName = new Map<string, OkTemplateCocoEntry>();
-  const dirs = [
-    path.join(rootDir, tplDir),
-    path.join(rootDir, 'ok_tasks', tplDir),
-  ];
-  for (const dir of dirs) {
+  const byName = new Map<string, OkTemplateCocoEntry[]>();
+  for (const { sourceRoot, directory: dir } of sources) {
     const cocoPath = path.join(dir, 'coco_annotations.json');
     try {
       if (!fs.existsSync(cocoPath)) continue;
@@ -181,17 +223,20 @@ function getOkTemplateCocoIndex(rootDir: string): Map<string, OkTemplateCocoEntr
         const name = categoryMap.get(ann?.category_id);
         const imagePath = imageMap.get(ann?.image_id);
         if (!name || !imagePath || !Array.isArray(ann?.bbox) || ann.bbox.length < 4) continue;
-        const [x, y, w, h] = ann.bbox.map((n: number) => Math.round(n));
-        if (w <= 0 || h <= 0) continue;
-        if (!byName.has(name)) {
-          byName.set(name, { imagePath, bbox: [x, y, w, h] });
-        }
+        if (!ann.bbox.every((n: unknown) => typeof n === 'number' && Number.isFinite(n))) continue;
+        const [bx, by, bw, bh] = ann.bbox as number[];
+        const x = roundTemplateCoordinate(bx), y = roundTemplateCoordinate(by);
+        const w = roundTemplateCoordinate(bx + bw) - x, h = roundTemplateCoordinate(by + bh) - y;
+        if (x < 0 || y < 0 || w <= 0 || h <= 0) continue;
+        const entries = byName.get(name) ?? [];
+        entries.push({ imagePath, bbox: [x, y, w, h], sourceRoot });
+        byName.set(name, entries);
       }
     } catch {
       // 坏文件跳过
     }
   }
-  okTplCocoIndexes.set(cacheKey, { builtAt: Date.now(), byName });
+  okTplCocoIndexes.set(cacheKey, { builtAt: Date.now(), signature, byName });
   return byName;
 }
 
@@ -202,7 +247,35 @@ function getOkTemplateCocoIndex(rootDir: string): Map<string, OkTemplateCocoEntr
 export function findOkTemplateCocoEntry(
   rootDir: string,
   name: string,
+  sourceRoot?: string,
 ): OkTemplateCocoEntry | undefined {
   if (!rootDir) return undefined;
-  return getOkTemplateCocoIndex(rootDir).get(name);
+  return getOkTemplateCocoIndex(sourceRoot ?? rootDir, sourceRoot === undefined).get(name)?.[0];
+}
+
+/** Resolve the current original without assuming that a runtime output folder owns its authoring data. */
+export function findRuntimeTemplateSource(
+  rootDir: string,
+  name: string,
+  runtimeImagePath?: string,
+): OkTemplateCocoEntry | undefined {
+  if (!rootDir) return undefined;
+  const split = runtimeImagePath ? parseSplitTemplateFilename(path.basename(runtimeImagePath)) : undefined;
+  // Packed exports keep the existing main-project-first name lookup.
+  if (!split || split.name !== name) return findOkTemplateCocoEntry(rootDir, name);
+  const candidates = (getOkTemplateCocoIndex(rootDir, true).get(name) ?? []).filter(entry => {
+    try { return fs.statSync(entry.imagePath).isFile(); } catch { return false; }
+  });
+  // A single original remains editable after its source box changes, even before re-exporting.
+  if (candidates.length <= 1) return candidates[0];
+  const crop = readImageHeaderSize(runtimeImagePath!);
+  if (!crop || crop.width <= 0 || crop.height <= 0
+    || split.x + crop.width > split.referenceWidth || split.y + crop.height > split.referenceHeight) return undefined;
+  const matches = candidates.filter(entry => {
+    const source = readImageHeaderSize(entry.imagePath);
+    const [x, y, w, h] = entry.bbox;
+    return source?.width === split.referenceWidth && source.height === split.referenceHeight
+      && x === split.x && y === split.y && w === crop.width && h === crop.height;
+  });
+  return matches.length === 1 ? matches[0] : undefined;
 }

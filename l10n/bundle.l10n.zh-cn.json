@@ -261,5 +261,21 @@
   "Published positions: {files}": "已发布位置资源：{files}",
   "Resource Preview": "资源预览",
   "No annotations available to publish.": "没有可发布的标注。",
-  "The resource was not found in current annotations: {name}": "当前标注中未找到资源：{name}"
+  "The resource was not found in current annotations: {name}": "当前标注中未找到资源：{name}",
+  "Split template folder contains an unsupported file: {file}": "拆分模板目录包含不支持的文件：{file}",
+  "Split template output must not overlap the annotation source folder.": "拆分模板输出目录不能与标注源目录相同，也不能互相包含。",
+  "Enum file must be outside the split template and annotation source folders.": "枚举文件必须位于拆分模板目录和标注源目录之外。",
+  "Could not read template source image: {file}": "无法读取模板源图片：{file}",
+  "Invalid split template geometry: {name}": "拆分模板的坐标或尺寸无效：{name}",
+  "Invalid split template filename: {file}": "拆分模板文件名无效：{file}",
+  "Multiple different split templates use the same name: {name}": "多个不同的拆分模板使用了相同名称：{name}",
+  "Split template filename collision: {name}": "拆分模板文件名冲突：{name}",
+  "Split export rollback failed; backups remain at {paths}: {error}": "拆分导出回滚失败，备份保留在 {paths}：{error}",
+  "Split templates (recommended)": "拆分模板（推荐）",
+  "One cropped PNG per template; geometry is stored in its filename.": "每个模板导出一张裁切 PNG，原图尺寸与坐标保存在文件名中。",
+  "Packed COCO (legacy)": "合并 COCO（旧格式）",
+  "Combined images with one COCO annotation file.": "将图片合并打包，并导出一个 COCO 标注文件。",
+  "Template export format": "模板导出格式",
+  "Save templates to...": "保存模板到…",
+  "Exporting templates {done}/{total}…": "正在导出模板 {done}/{total}…"
 }

@@ -12,6 +12,8 @@
  * 于是最坏情况只是"没拿到新行为"，不会坏掉；这也是它能安全地做成"纯增量"的原因。
  */
 import * as fs from 'fs';
+import * as path from 'path';
+import { resolveSplitFeatureFolders } from './splitFeaturePathPure';
 import {
   CocoFeaturePlan,
   cocoFeatureRelPaths as cocoFeatureRelPathsOfPlan,
@@ -22,7 +24,7 @@ import { templatesCocoAnnotationsSetting } from './projectConfig';
 import { getProjectConfig, probeWindowConfig } from './screenshotCapture';
 
 /** 探到的值 + 它是为哪个项目根探的（换项目后必须重探，否则会套用上一个项目的路径）。 */
-let probed: { rootDir: string; value?: string } | undefined;
+let probed: { rootDir: string; value?: string; templateFolder?: string | null; templateFolderDeclared?: boolean } | undefined;
 /** 并发去重：激活与配置变更可能同时触发，别拉起两个 Python 进程。 */
 let inFlight: Promise<void> | undefined;
 
@@ -37,7 +39,8 @@ export function refreshCocoFeaturePath(rootDir?: string): Promise<void> {
     try {
       const { pythonPath } = getProjectConfig();
       const config = dir ? await probeWindowConfig(dir, pythonPath) : undefined;
-      probed = { rootDir: dir, value: config?.cocoFeatureJson };
+      probed = { rootDir: dir, value: config?.cocoFeatureJson,
+        templateFolder: config?.templateFolder, templateFolderDeclared: config?.templateFolderDeclared };
     } catch {
       probed = { rootDir: dir };
     } finally {
@@ -96,4 +99,19 @@ export function cocoFeatureFiles(rootDir: string): string[] {
 export function cocoFeatureRelPaths(rootDir: string): string[] {
   if (!rootDir) return [];
   return cocoFeatureRelPathsOfPlan(cocoFeaturePlan(rootDir), rootDir);
+}
+
+/** Keep the main and custom-script sources separate, as FeatureSet does. */
+export function splitFeatureFolders(rootDir: string): { main?: string; custom: string } {
+  const config = probed?.rootDir === rootDir ? probed : undefined;
+  return resolveSplitFeatureFolders(rootDir, config?.templateFolder, config?.templateFolderDeclared);
+}
+
+/** Include not-yet-created folders so the first Split export refreshes the IDE. */
+export function splitFeatureRelPaths(rootDir: string): string[] {
+  if (!rootDir) return [];
+  const { main, custom } = splitFeatureFolders(rootDir);
+  return [...new Set([main, custom].filter((value): value is string => !!value))]
+    .map(folder => path.relative(rootDir, folder).replace(/\\/g, '/'))
+    .filter(rel => rel.length > 0 && rel !== '..' && !rel.startsWith('../') && !path.isAbsolute(rel));
 }

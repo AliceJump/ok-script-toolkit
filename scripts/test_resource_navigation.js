@@ -35,6 +35,10 @@ fs.writeFileSync(image, 'image'); fs.writeFileSync(nextImage, 'image');
 const config = { templatesDirectory: () => 'ok_templates', labelEnumAliases: () => ['Features'],
   loadProjectConfig: () => ({}), ideSetting: () => undefined };
 const resources = load('resourceAuthoring', { './projectConfig': config });
+const templateSources = load('featureData', {
+  './projectConfig': config,
+  './cocoFeaturePath': { cocoFeatureFiles: () => [], splitFeatureFolders: () => ({}) },
+});
 function write(kind, name, bbox, file = 'source.png') {
   fs.writeFileSync(path.join(folder, kind + '.json'), JSON.stringify({
     images: [{ id: 1, file_name: file, width: 1000, height: 800 }],
@@ -58,7 +62,8 @@ function write(kind, name, bbox, file = 'source.png') {
       './localization': { tr: key => key },
       './pngCrop': { annotatedImageToDataUrlCached: () => { renders++; return 'data:image/png;base64,preview'; } },
     }, '', true);
-    const features = { root: project, entry: name => name === 'screen' ? { name } : undefined };
+    const runtimeFeatures = new Map();
+    const features = { root: project, entry: name => name === 'screen' ? { name } : runtimeFeatures.get(name) };
     const provider = new providers.LangCompletionProvider({}, features);
     const items = text => provider.provideCompletionItems({ lineAt: () => ({ text }) }, { line: 0, character: text.length });
     const namespace = items('self.pos.')[0];
@@ -91,6 +96,7 @@ function write(kind, name, bbox, file = 'source.png') {
     const opened = [];
     const gallery = load('templatePanel', {
       vscode, './providers': { featureAliases: () => ['Features'] }, './resourceAuthoring': resources,
+      './featureData': templateSources,
       './pythonEditor': {}, './pngCrop': {}, './projectConfig': config, './webviewHtml': {},
       './boxResourceStore': {}, './pointResourceStore': {},
       './localization': { tr: key => key },
@@ -107,6 +113,14 @@ function write(kind, name, bbox, file = 'source.png') {
     await gallery.onMessage.call(host, { type: 'open', name: 'button' });
     assert.strictEqual(opened.length, 1, 'removed resource does not open stale atlas coordinates');
     assert.strictEqual(notices.length, 1);
+
+    write('coco_annotations', 'button', [20, 30, 40, 50], 'next.png');
+    runtimeFeatures.set('button', { name: 'button', sourceRoot: path.join(project, 'ok_tasks'),
+      imagePath: path.join(project, 'ok_tasks/assets/templates/button_1000x800_20_30.png'), bbox: [0, 0, 40, 50] });
+    await gallery.onMessage.call(host, { type: 'open', name: 'button', imagePath: 'forged.png' });
+    assert.strictEqual(opened.length, 2);
+    assert.strictEqual(opened[1][3], nextImage,
+      'Split published to custom assets still edits the unique main-project authoring source');
 
     write('points', 'screen.panel', [90, 80, 0, 0]);
     const ambiguous = items('self.pos.screen.').find(item => item.label === 'panel');

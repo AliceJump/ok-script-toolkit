@@ -14,6 +14,8 @@ import { authoringReadErrors, captureAuthoring, removeImageBoxes, restoreAuthori
 import { capturePointAuthoring, removeImagePoints, restorePointAuthoring } from './pointResourceStore';
 import { CocoAnnotationData, CocoData, CocoImage, CocoAnnotation, filenameKey, readImageHeaderSize } from './cocoAnnotationData';
 import { AUTHORING_FILE_NAME, parseBoxCoco } from './boxResourcePure';
+import { exportSplitTemplates, SplitTemplateExportCancelledError } from './splitTemplateExport';
+import { TemplateExportFormat } from './splitTemplateFormat';
 export { CocoImage, CocoAnnotation, CocoCategory, CocoData, filenameKey } from './cocoAnnotationData';
 
 const COCO_JSON = 'coco_annotations.json';
@@ -100,6 +102,9 @@ export class TemplateAssetData extends CocoAnnotationData {
   /**
    * 将 ok_templates 中的图片+标注导出到项目 assets 目录。
    *
+   * split：每个模板独立 PNG，文件名携带原图尺寸和坐标，对齐 generate_templates()。
+   * packed（保留为 API 默认值）：合图与单份 COCO，供旧项目继续使用。
+   *
    * 对齐 ok-script FeatureSet.compress_coco() 语义：
    * - 无标注图片：直接复制原图。
    * - 有标注图片：按原始 (width × height) 分组，同尺寸原图的互不重叠 bbox 打包到
@@ -119,6 +124,7 @@ export class TemplateAssetData extends CocoAnnotationData {
     onProgress?: (done: number, total: number) => void,
     cancellationToken?: vscode.CancellationToken,
     folderUri?: vscode.Uri,
+    format: TemplateExportFormat = 'packed',
   ): Promise<void> {
     if (this.readErrors.length) throw new Error(tr('The annotation source is invalid. Fix the source file before saving or exporting.'));
     if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
@@ -127,6 +133,23 @@ export class TemplateAssetData extends CocoAnnotationData {
       : undefined;
     if (enumFile && !isPathInsideRoot(this.rootDir, enumFile)) {
       throw new Error(tr('Enum file path must be relative and stay within the workspace root.'));
+    }
+    if (format === 'split') {
+      try {
+        await exportSplitTemplates({
+          data: this.cocoData,
+          sourceDirectory: this.templateFolder,
+          targetDirectory: path.join(targetFolder, 'templates'),
+          enumFile,
+          writeEnum: (stagedFile, labels) => this.generateLabelEnum(stagedFile, labels, folderUri, enumFile),
+          onProgress,
+          isCancelled: () => cancellationToken?.isCancellationRequested ?? false,
+        });
+      } catch (error) {
+        if (error instanceof SplitTemplateExportCancelledError) throw new vscode.CancellationError();
+        throw error;
+      }
+      return;
     }
     const targetImagesDir = path.join(targetFolder, 'images');
 

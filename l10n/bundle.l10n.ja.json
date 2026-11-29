@@ -261,5 +261,21 @@
   "Published positions: {files}": "位置リソースを公開しました: {files}",
   "Resource Preview": "リソースプレビュー",
   "No annotations available to publish.": "公開できるアノテーションはありません。",
-  "The resource was not found in current annotations: {name}": "現在のアノテーションにリソースが見つかりません: {name}"
+  "The resource was not found in current annotations: {name}": "現在のアノテーションにリソースが見つかりません: {name}",
+  "Split template folder contains an unsupported file: {file}": "分割テンプレートのフォルダーに未対応のファイルがあります: {file}",
+  "Split template output must not overlap the annotation source folder.": "分割テンプレートの出力先とアノテーションの元フォルダーは、同じ場所や互いの配下には指定できません。",
+  "Enum file must be outside the split template and annotation source folders.": "列挙型ファイルは、分割テンプレートとアノテーションの元フォルダーの外に保存してください。",
+  "Could not read template source image: {file}": "テンプレートの元画像を読み取れませんでした: {file}",
+  "Invalid split template geometry: {name}": "分割テンプレートの座標またはサイズが無効です: {name}",
+  "Invalid split template filename: {file}": "分割テンプレートのファイル名が無効です: {file}",
+  "Multiple different split templates use the same name: {name}": "異なる分割テンプレートに同じ名前が使われています: {name}",
+  "Split template filename collision: {name}": "分割テンプレートのファイル名が競合しています: {name}",
+  "Split export rollback failed; backups remain at {paths}: {error}": "分割エクスポートのロールバックに失敗しました。バックアップは {paths} に残っています: {error}",
+  "Split templates (recommended)": "分割テンプレート（推奨）",
+  "One cropped PNG per template; geometry is stored in its filename.": "テンプレートごとに切り抜いた PNG を出力し、元画像のサイズと座標をファイル名に保存します。",
+  "Packed COCO (legacy)": "統合 COCO（旧形式）",
+  "Combined images with one COCO annotation file.": "画像をまとめて、一つの COCO アノテーションファイルとともに出力します。",
+  "Template export format": "テンプレートのエクスポート形式",
+  "Save templates to...": "テンプレートの保存先…",
+  "Exporting templates {done}/{total}…": "テンプレートをエクスポート中 {done}/{total}…"
 }

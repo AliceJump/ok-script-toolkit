@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { ensureEditorTracker, insertIntoPythonEditor } from './pythonEditor';
-import { FeatureData } from './featureData';
+import { FeatureData, findRuntimeTemplateSource } from './featureData';
 import { cropTemplateThumbFileAsync, THUMB_HEIGHT } from './pngCrop';
 import { featureAliases } from './providers';
 import { injectWebviewLocalization, tr } from './localization';
@@ -213,12 +213,18 @@ class GalleryController {
   }
 
   private openOriginal(meta: Pick<ResourceMeta, 'kind' | 'name'>): void {
-    const resource = findAuthoringResource(this.features.root, meta.kind, meta.name);
+    const source = meta.kind === 'template'
+      ? findRuntimeTemplateSource(this.features.root, meta.name, this.features.entry(meta.name)?.imagePath)
+      : undefined;
+    const sourceRoot = source?.sourceRoot ?? this.features.root;
+    const resource = meta.kind !== 'template' || source
+      ? findAuthoringResource(sourceRoot, meta.kind, meta.name)
+      : undefined;
     if (!resource || !fs.existsSync(resource.imagePath)) {
       void vscode.window.showWarningMessage(tr('The resource was not found in current annotations: {name}', { name: meta.name }));
       return;
     }
-    const data = new TemplateAssetData(this.features.root);
+    const data = new TemplateAssetData(sourceRoot);
     data.load();
     const images = data.listImages();
     const imagePath = images.find(item => sameAnnotationFile(item, resource.imagePath));

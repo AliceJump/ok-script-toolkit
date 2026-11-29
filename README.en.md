@@ -85,6 +85,7 @@ When editing Python code, the extension automatically detects ok-script-specific
 - **Template code hints**: Type `fL.` or `FeatureList.` to complete template names with size info. Hover shows thumbnail preview, dimensions, and source info.
 - You can also open a larger grid view in the editor area via the command **ok-script Toolkit: Open Template Panel in Editor**.
 - Supports both sidebar (template panel and template asset views) and large editor window browsing modes.
+- **Split template export**: publishing Template resources offers **Split templates (recommended)** alongside the existing packed COCO format. Split writes one PNG per template into `assets/templates` or `ok_tasks/assets/templates`, with reference dimensions and coordinates encoded in the filename, matching ok-script's Split format. Original screenshots and authoring COCO remain available for editing and source navigation. See [Template export and original-image navigation](docs/template-export.en.md).
 - **Swap annotations**: in the template assets panel (annotation manager), the **⇄** button at the bottom-right of a thumbnail card swaps that image's whole annotation set with another image in the same list — the fix for "annotated the wrong image / images are in the wrong order". The target is picked from thumbnails (template names are mostly numeric, so names alone are not enough). When the two images differ in size, box coordinates are **scaled proportionally** and the confirmation dialog spells out both sizes. The swap is written in one go and **cannot be undone**, so it always asks before saving.
 
 ```python
@@ -169,8 +170,10 @@ Reads from the current workspace by default:
 | `i18n/<locale>/LC_MESSAGES/*.po` | gettext PO data (controlled by `okScriptToolkit.enablePoData`, enabled by default) |
 | `assets/coco_annotations.json` | Template names, source images, and `bbox` |
 | `assets/images/*.png` | Source images for template previews |
+| `assets/templates/*.png` | Split runtime templates; honors `template_matching.template_folder` in `config.py` |
 | `ok_tasks/assets/coco_annotations.json` | Optional; read when present |
 | `ok_tasks/assets/images/*.png` | Optional; read when present |
+| `ok_tasks/assets/templates/*.png` | Split custom-script templates; Split takes precedence over COCO within the same source |
 | `src/data/effects.py` | Skill effect ID data source (`EffectType` enum + `EFFECT_DESCRIPTIONS` Chinese descriptions) |
 | `assets/lang/effect_names.json` | Localized effect names for the character skill management panel; falls back to effect descriptions and raw IDs when missing |
 

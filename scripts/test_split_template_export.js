@@ -1,0 +1,254 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const Module = require('node:module');
+
+const originalLoad = Module._load;
+class CancellationError extends Error {}
+Module._load = function (request, parent, isMain) {
+  if (request === 'vscode') return {
+    workspace: {
+      workspaceFolders: undefined,
+      getConfiguration: () => ({ get: (_key, fallback) => fallback, inspect: () => undefined }),
+    },
+    env: { language: 'en' },
+    l10n: { t: (message, values = {}) => message.replace(/\{(\w+)\}/g, (_, key) => String(values[key] ?? key)) },
+    CancellationError,
+  };
+  return originalLoad.call(this, request, parent, isMain);
+};
+let TemplateAssetData, decodeRgba, encodePngRgb, format;
+try {
+  ({ TemplateAssetData } = require('../out/templateAssetData'));
+  ({ decodeRgba, encodePngRgb } = require('../out/pngCrop'));
+  format = require('../out/splitTemplateFormat');
+} finally {
+  Module._load = originalLoad;
+}
+
+function pixels(width = 30, height = 20, seed = 0) {
+  const rgba = Buffer.alloc(width * height * 4, 255);
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const offset = (y * width + x) * 4;
+    rgba[offset] = (x * 7 + seed) % 256;
+    rgba[offset + 1] = (y * 9 + seed) % 256;
+    rgba[offset + 2] = (x * 5 + y * 11 + seed) % 256;
+  }
+  return { width, height, rgba };
+}
+
+function snapshot(directory) {
+  if (!fs.existsSync(directory)) return {};
+  const entries = {};
+  for (const item of fs.readdirSync(directory, { withFileTypes: true })) {
+    entries[item.name] = item.isDirectory() ? snapshot(path.join(directory, item.name))
+      : fs.readFileSync(path.join(directory, item.name)).toString('base64');
+  }
+  return entries;
+}
+
+async function fixture(callback) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ok-split-export-'));
+  const source = path.join(root, 'ok_templates');
+  const assets = path.join(root, 'assets');
+  const target = path.join(assets, 'templates');
+  const sourceJson = path.join(source, 'coco_annotations.json');
+  fs.mkdirSync(source);
+  const image = pixels();
+  fs.writeFileSync(path.join(source, 'screen.png'), encodePngRgb(image.width, image.height, image.rgba));
+  const data = {
+    // Deliberately stale metadata: the actual decoded dimensions must win.
+    images: [{ id: 1, file_name: 'screen.png', width: 300, height: 200 }],
+    categories: [{ id: 1, name: '保存 button_1920x1080_10_20', supercategory: '' },
+      { id: 2, name: 'box_area', supercategory: '' }, { id: 3, name: 'unused', supercategory: '' }],
+    annotations: [{ id: 1, image_id: 1, category_id: 1, bbox: [2.5, 3.5, 3, 5], area: 15, iscrowd: 0 },
+      { id: 2, image_id: 1, category_id: 2, bbox: [15, 8, 4, 3], area: 12, iscrowd: 0 }],
+  };
+  const write = () => fs.writeFileSync(sourceJson, JSON.stringify(data, null, 2));
+  const exporter = () => {
+    write();
+    const loaded = new TemplateAssetData(root);
+    loaded.load();
+    assert.deepEqual(loaded.readErrors, []);
+    return loaded;
+  };
+  const publish = (extra = {}) => exporter().saveToAssets(
+    extra.assets || assets, !!extra.enumFile, extra.enumFile, extra.progress, extra.token, undefined, 'split');
+  try { await callback({ root, source, assets, target, sourceJson, image, data, write, exporter, publish }); }
+  finally { fs.rmSync(root, { recursive: true, force: true }); }
+}
+
+const tests = [];
+const test = (name, run) => tests.push({ name, run });
+
+test('native filenames preserve labels and Python rounding; RGB crops and box_ output are exact', () => fixture(async f => {
+  fs.mkdirSync(path.join(f.assets, 'images'), { recursive: true });
+  fs.writeFileSync(path.join(f.assets, 'images', '1.png'), 'existing packed image');
+  fs.writeFileSync(path.join(f.assets, 'coco_annotations.json'), 'existing packed COCO');
+  f.write();
+  const sourceBefore = snapshot(f.source);
+  const enumFile = path.join(f.assets, 'Labels.py');
+  fs.writeFileSync(enumFile, 'from enum import Enum\nclass Labels(str, Enum):\n    old = "old"\n');
+  const progress = [];
+  await f.publish({ enumFile, progress: (...value) => progress.push(value) });
+  assert.deepEqual(fs.readdirSync(f.target).sort(), ['box_area_30x20_15_8.png', '保存 button_1920x1080_10_20_30x20_2_4.png']);
+  const crop = decodeRgba(fs.readFileSync(path.join(f.target, '保存 button_1920x1080_10_20_30x20_2_4.png')));
+  assert.equal(crop.width, 4);
+  assert.equal(crop.height, 4);
+  for (let y = 0; y < 4; y++) {
+    const offset = ((y + 4) * f.image.width + 2) * 4;
+    assert.deepEqual(crop.rgba.subarray(y * 16, y * 16 + 16), f.image.rgba.subarray(offset, offset + 16));
+  }
+  assert(decodeRgba(fs.readFileSync(path.join(f.target, 'box_area_30x20_15_8.png'))).rgba.every(value => value === 255));
+  assert.deepEqual(snapshot(f.source), sourceBefore);
+  assert.equal(fs.readFileSync(path.join(f.assets, 'coco_annotations.json'), 'utf8'), 'existing packed COCO');
+  assert.equal(fs.readFileSync(path.join(f.assets, 'images', '1.png'), 'utf8'), 'existing packed image');
+  const enumeration = fs.readFileSync(enumFile, 'utf8');
+  assert(enumeration.includes('"保存 button_1920x1080_10_20"'));
+  assert(!enumeration.includes('unused'));
+  assert.deepEqual(progress, [[1, 2], [2, 2]]);
+}));
+
+test('identical duplicate names are deduplicated while conflicting position, dimensions and RGB are rejected', () => fixture(async f => {
+  f.data.annotations.push({ ...f.data.annotations[0], id: 3 });
+  await f.publish();
+  assert.equal(fs.readdirSync(f.target).length, 2);
+  const before = snapshot(f.target);
+  for (const bbox of [[3, 3.5, 3, 5], [2.5, 3.5, 5, 5]]) {
+    f.data.annotations[2].bbox = bbox;
+    await assert.rejects(f.publish(), /Multiple different split templates/);
+    assert.deepEqual(snapshot(f.target), before);
+  }
+  f.data.annotations[2].bbox = [...f.data.annotations[0].bbox];
+  const other = pixels(30, 20, 17);
+  fs.writeFileSync(path.join(f.source, 'other.png'), encodePngRgb(other.width, other.height, other.rgba));
+  f.data.images.push({ ...f.data.images[0], id: 2, file_name: 'other.png' });
+  f.data.annotations[2].image_id = 2;
+  await assert.rejects(f.publish(), /Multiple different split templates/);
+  assert.deepEqual(snapshot(f.target), before);
+}));
+
+test('Unicode filename collisions use casefold instead of lowercase', () => fixture(async f => {
+  f.data.categories[0].name = 'Straße';
+  f.data.categories[1].name = 'STRASSE';
+  f.data.annotations[1].bbox = [...f.data.annotations[0].bbox];
+  await assert.rejects(f.publish(), /filename collision/);
+  assert.deepEqual(snapshot(f.target), {});
+  f.data.categories[0].name = 'i';
+  f.data.categories[1].name = 'ı';
+  await f.publish();
+  assert.equal(fs.readdirSync(f.target).length, 2);
+}));
+
+test('invalid names, bounds, missing images and decode errors preserve published crops', () => fixture(async f => {
+  await f.publish();
+  const before = snapshot(f.target);
+  const originalName = f.data.categories[0].name;
+  for (const name of ['bad/name', 'bad\\name', 'bad:name', 'CON.foo', 'a\nname']) {
+    f.data.categories[0].name = name;
+    await assert.rejects(f.publish(), /Invalid split template filename/);
+    assert.deepEqual(snapshot(f.target), before);
+  }
+  f.data.categories[0].name = originalName;
+  f.data.annotations[0].bbox = [29, 19, 5, 5];
+  await assert.rejects(f.publish(), /Invalid split template geometry/);
+  assert.deepEqual(snapshot(f.target), before);
+  f.data.annotations[0].bbox = [2.5, 3.5, 3, 5];
+  fs.unlinkSync(path.join(f.source, 'screen.png'));
+  await assert.rejects(f.publish(), /Could not read template source image/);
+  assert.deepEqual(snapshot(f.target), before);
+  fs.writeFileSync(path.join(f.source, 'screen.png'), 'broken PNG');
+  await assert.rejects(f.publish(), /Could not read template source image/);
+  assert.deepEqual(snapshot(f.target), before);
+}));
+
+test('regeneration removes stale crops and preserves child directories', () => fixture(async f => {
+  await f.publish();
+  fs.mkdirSync(path.join(f.target, 'notes'));
+  fs.writeFileSync(path.join(f.target, 'notes', 'keep.txt'), 'keep');
+  f.data.annotations = f.data.annotations.slice(1);
+  await f.publish();
+  assert.deepEqual(fs.readdirSync(f.target).sort(), ['box_area_30x20_15_8.png', 'notes']);
+  assert.equal(fs.readFileSync(path.join(f.target, 'notes', 'keep.txt'), 'utf8'), 'keep');
+}));
+
+test('unrelated output files and directory collisions cannot be overwritten', () => fixture(async f => {
+  await f.publish();
+  fs.writeFileSync(path.join(f.target, 'notes.txt'), 'user notes');
+  const before = snapshot(f.target);
+  await assert.rejects(f.publish(), /unsupported file: notes.txt/);
+  assert.deepEqual(snapshot(f.target), before);
+  fs.unlinkSync(path.join(f.target, 'notes.txt'));
+  const crop = path.join(f.target, 'box_area_30x20_15_8.png');
+  fs.unlinkSync(crop);
+  fs.mkdirSync(crop);
+  fs.writeFileSync(path.join(crop, 'keep'), 'nested content');
+  const directoryBefore = snapshot(f.target);
+  await assert.rejects(f.publish(), /unsupported file/);
+  assert.deepEqual(snapshot(f.target), directoryBefore);
+}));
+
+test('cancelled export retains the exact crops and enum', () => fixture(async f => {
+  const enumFile = path.join(f.assets, 'Labels.py');
+  await f.publish({ enumFile });
+  const before = snapshot(f.assets);
+  f.data.categories[0].name = 'changed';
+  const token = { isCancellationRequested: false };
+  await assert.rejects(f.publish({ enumFile, token, progress: () => { token.isCancellationRequested = true; } }), CancellationError);
+  assert.deepEqual(snapshot(f.assets), before);
+}));
+
+test('commit failures roll back every crop, stale deletion and enum together', () => fixture(async f => {
+  const enumFile = path.join(f.assets, 'Labels.py');
+  await f.publish({ enumFile });
+  const before = snapshot(f.assets);
+  f.data.annotations = f.data.annotations.slice(0, 1);
+  f.data.categories[0].name = 'replacement';
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (to === enumFile && path.basename(from).startsWith('.ok-template-')) throw new Error('injected enum installation failure');
+    return rename(from, to);
+  };
+  try { await assert.rejects(f.publish({ enumFile }), /injected enum installation failure/); }
+  finally { fs.renameSync = rename; }
+  assert.deepEqual(snapshot(f.assets), before);
+}));
+
+test('source and enum paths are isolated from the split output', () => fixture(async f => {
+  await assert.rejects(f.publish({ assets: f.source }), /must not overlap/);
+  assert(!fs.existsSync(path.join(f.source, 'templates')));
+  await assert.rejects(f.publish({ enumFile: path.join(f.target, 'Labels.py') }), /Enum file must be outside/);
+  await assert.rejects(f.publish({ enumFile: path.join(f.source, 'coco_annotations.json') }), /Enum file must be outside/);
+  assert(!fs.existsSync(f.target));
+  if (process.platform !== 'win32') {
+    fs.mkdirSync(f.assets);
+    fs.symlinkSync(f.source, f.target, 'dir');
+    await assert.rejects(f.publish(), /must not overlap/);
+    assert.equal(fs.lstatSync(f.target).isSymbolicLink(), true);
+  }
+}));
+
+test('filename parser reads from the right and rejects invalid Windows filenames', async () => {
+  assert.deepEqual(format.parseSplitTemplateFilename('save button_1920x1080_10_20_30x20_3_4.png'), {
+    name: 'save button_1920x1080_10_20', referenceWidth: 30, referenceHeight: 20, x: 3, y: 4,
+  });
+  for (const filename of ['notes.txt', 'button_0x20_0_4.png', 'button_30x20_-1_4.png',
+    'button_30x20_30_4.png', 'CON.foo_30x20_0_4.png', 'a_30x20_0_4.png\n', '\uD800_30x20_0_4.png']) {
+    assert.equal(format.parseSplitTemplateFilename(filename), undefined, filename);
+  }
+  assert.equal(format.splitTemplateFilenameKey('ẞςµﬀ'), 'ssσμff');
+  assert.equal(format.splitTemplateFilenameKey('Ꭰꭰ'), 'ᎠᎠ');
+  assert.equal(format.splitTemplateFilenameKey('Iı'), 'iı');
+  assert.deepEqual([0.5, 1.5, 2.5, 3.5, -0.5, -1.5].map(format.roundTemplateCoordinate), [0, 2, 2, 4, 0, -2]);
+});
+
+(async () => {
+  for (const { name, run } of tests) {
+    await run();
+    console.log(`PASS ${name}`);
+  }
+  console.log(`Split template export: ${tests.length} tests passed`);
+})().catch(error => { console.error(error); process.exitCode = 1; });

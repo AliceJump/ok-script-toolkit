@@ -261,5 +261,21 @@
   "Published positions: {files}": "Published positions: {files}",
   "Resource Preview": "Resource Preview",
   "No annotations available to publish.": "No annotations available to publish.",
-  "The resource was not found in current annotations: {name}": "The resource was not found in current annotations: {name}"
+  "The resource was not found in current annotations: {name}": "The resource was not found in current annotations: {name}",
+  "Split template folder contains an unsupported file: {file}": "Split template folder contains an unsupported file: {file}",
+  "Split template output must not overlap the annotation source folder.": "Split template output must not overlap the annotation source folder.",
+  "Enum file must be outside the split template and annotation source folders.": "Enum file must be outside the split template and annotation source folders.",
+  "Could not read template source image: {file}": "Could not read template source image: {file}",
+  "Invalid split template geometry: {name}": "Invalid split template geometry: {name}",
+  "Invalid split template filename: {file}": "Invalid split template filename: {file}",
+  "Multiple different split templates use the same name: {name}": "Multiple different split templates use the same name: {name}",
+  "Split template filename collision: {name}": "Split template filename collision: {name}",
+  "Split export rollback failed; backups remain at {paths}: {error}": "Split export rollback failed; backups remain at {paths}: {error}",
+  "Split templates (recommended)": "Split templates (recommended)",
+  "One cropped PNG per template; geometry is stored in its filename.": "One cropped PNG per template; geometry is stored in its filename.",
+  "Packed COCO (legacy)": "Packed COCO (legacy)",
+  "Combined images with one COCO annotation file.": "Combined images with one COCO annotation file.",
+  "Template export format": "Template export format",
+  "Save templates to...": "Save templates to...",
+  "Exporting templates {done}/{total}…": "Exporting templates {done}/{total}…"
 }

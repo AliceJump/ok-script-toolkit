@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { TemplateAssetData } from './templateAssetData';
+import { TemplateExportFormat } from './splitTemplateFormat';
 import { AnnotationPanel } from './annotationPanel';
 import { cropTemplateThumbFileAsync, THUMB_HEIGHT } from './pngCrop';
 import { injectWebviewLocalization, tr } from './localization';
@@ -41,6 +42,7 @@ interface TemplatePublishPlan {
   targetLabel: string;
   generateEnum: boolean;
   absEnumPath?: string;
+  format: TemplateExportFormat;
 }
 
 type PublishResource = 'template' | 'rect' | 'point';
@@ -496,6 +498,14 @@ class AssetGalleryController {
       return undefined;
     }
     const projectRoot = this.data.root || folder.uri.fsPath;
+    const formatPick = await vscode.window.showQuickPick([
+      { label: tr('Split templates (recommended)'),
+        description: tr('One cropped PNG per template; geometry is stored in its filename.'), format: 'split' as const },
+      { label: tr('Packed COCO (legacy)'),
+        description: tr('Combined images with one COCO annotation file.'), format: 'packed' as const },
+    ], { placeHolder: tr('Template export format') });
+    if (!formatPick) return undefined;
+    const format = formatPick.format;
     const targets: SaveTarget[] = [
       { label: 'assets', description: tr('saveToAssetsStandaloneApp'), folder: path.join(projectRoot, 'assets') },
       { label: 'ok_tasks/assets', description: tr('saveToAssetsCustomScripts'), folder: path.join(projectRoot, 'ok_tasks', 'assets') },
@@ -537,7 +547,7 @@ class AssetGalleryController {
         : item);
       const pick = await vscode.window.showQuickPick(
         quickPickItems,
-        { placeHolder: tr('Save COCO data + images to...') },
+        { placeHolder: tr('Save templates to...') },
       );
       if (!pick) return undefined;
       if (pick.separator) continue;
@@ -597,6 +607,7 @@ class AssetGalleryController {
       targetLabel,
       generateEnum,
       absEnumPath,
+      format,
     };
   }
 
@@ -615,14 +626,19 @@ class AssetGalleryController {
             plan.generateEnum,
             plan.absEnumPath,
             (done, total) => {
-              progress.report({ message: tr('Packing pages {done}/{total}…', { done, total }) });
+              progress.report({ message: plan.format === 'split'
+                ? tr('Exporting templates {done}/{total}…', { done, total })
+                : tr('Packing pages {done}/{total}…', { done, total }) });
             },
             token,
             plan.folderUri,
+            plan.format,
           );
         },
       );
-      void vscode.window.showInformationMessage(tr('Saved to: {path}', { path: plan.targetLabel }));
+      void vscode.window.showInformationMessage(tr('Saved to: {path}', {
+        path: plan.format === 'split' ? `${plan.targetLabel}/templates` : plan.targetLabel,
+      }));
       return true;
     } catch (e) {
       if (e instanceof vscode.CancellationError) {

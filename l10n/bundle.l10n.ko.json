@@ -261,5 +261,21 @@
   "Published positions: {files}": "게시된 위치 리소스: {files}",
   "Resource Preview": "리소스 미리보기",
   "No annotations available to publish.": "게시할 주석이 없습니다.",
-  "The resource was not found in current annotations: {name}": "현재 어노테이션에서 리소스를 찾을 수 없습니다: {name}"
+  "The resource was not found in current annotations: {name}": "현재 어노테이션에서 리소스를 찾을 수 없습니다: {name}",
+  "Split template folder contains an unsupported file: {file}": "분할 템플릿 폴더에 지원되지 않는 파일이 있습니다: {file}",
+  "Split template output must not overlap the annotation source folder.": "분할 템플릿 출력 폴더와 주석 원본 폴더는 같은 위치이거나 서로의 하위 폴더일 수 없습니다.",
+  "Enum file must be outside the split template and annotation source folders.": "열거형 파일은 분할 템플릿 폴더와 주석 원본 폴더 밖에 있어야 합니다.",
+  "Could not read template source image: {file}": "템플릿 원본 이미지를 읽을 수 없습니다: {file}",
+  "Invalid split template geometry: {name}": "분할 템플릿의 좌표 또는 크기가 잘못되었습니다: {name}",
+  "Invalid split template filename: {file}": "분할 템플릿 파일 이름이 잘못되었습니다: {file}",
+  "Multiple different split templates use the same name: {name}": "서로 다른 분할 템플릿에 같은 이름이 사용되었습니다: {name}",
+  "Split template filename collision: {name}": "분할 템플릿 파일 이름이 충돌합니다: {name}",
+  "Split export rollback failed; backups remain at {paths}: {error}": "분할 내보내기를 되돌리지 못했습니다. 백업은 {paths}에 남아 있습니다: {error}",
+  "Split templates (recommended)": "분할 템플릿(권장)",
+  "One cropped PNG per template; geometry is stored in its filename.": "템플릿마다 잘라낸 PNG를 하나씩 내보내며, 원본 이미지 크기와 좌표는 파일 이름에 저장됩니다.",
+  "Packed COCO (legacy)": "통합 COCO(기존 형식)",
+  "Combined images with one COCO annotation file.": "이미지를 합쳐 하나의 COCO 주석 파일과 함께 내보냅니다.",
+  "Template export format": "템플릿 내보내기 형식",
+  "Save templates to...": "템플릿 저장 위치…",
+  "Exporting templates {done}/{total}…": "템플릿 내보내는 중 {done}/{total}…"
 }

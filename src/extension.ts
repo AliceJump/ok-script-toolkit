@@ -4,7 +4,7 @@ import * as vscode from 'vscode';
 import { setCaptureLogger, disposeCaptureWorker } from './screenshotCapture';
 import { LangData, poDirectorySetting } from './langData';
 import { tr } from './localization';
-import { cocoFeatureRelPaths, refreshCocoFeaturePath } from './cocoFeaturePath';
+import { cocoFeatureRelPaths, refreshCocoFeaturePath, splitFeatureRelPaths } from './cocoFeaturePath';
 import { effectsFileSetting, i18nLangDirectorySetting, resolveProjectDir, templatesDirectory } from './projectConfig';
 import { showConventionSources } from './conventionSources';
 import { FeatureData } from './featureData';
@@ -170,7 +170,9 @@ export function activate(context: vscode.ExtensionContext): void {
     const cocoGlobs = cocoFeatureRelPaths(targetRoot)
       .map((rel) => rel.split('/').map(escapeGlobSeg).join('/'))
       .join(',');
-    return `**/{${langGlob}/*.json,${poGlob}/**/*.po,${cocoGlobs},${tplGlob}/coco_annotations.json,${tplGlob}/boxes.json,${tplGlob}/points.json,assets/images/*.png,ok_tasks/assets/images/*.png,${tplGlob}/*.png,${effectsFile},config.py}`;
+    const splitGlobs = splitFeatureRelPaths(targetRoot)
+      .map(rel => `${rel.split('/').map(escapeGlobSeg).join('/')}/*`).join(',');
+    return `**/{${langGlob}/*.json,${poGlob}/**/*.po,${cocoGlobs},${splitGlobs},${tplGlob}/coco_annotations.json,${tplGlob}/boxes.json,${tplGlob}/points.json,assets/images/*.png,ok_tasks/assets/images/*.png,${tplGlob}/*.png,${effectsFile},config.py}`;
   };
 
   const getAffectedSources = (uri: vscode.Uri): RefreshTarget => {
@@ -200,6 +202,9 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     const pngRe = /\.png$/i;
     if (cocoFeatureRelPaths(targetRoot).includes(rel)) {
+      return { ...empty, features: true };
+    }
+    if (splitFeatureRelPaths(targetRoot).some(folder => rel.startsWith(`${folder}/`))) {
       return { ...empty, features: true };
     }
     if (rel === 'config.py' || rel === 'src/config.py') {

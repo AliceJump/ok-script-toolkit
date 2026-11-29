@@ -4,7 +4,7 @@ import * as crypto from 'crypto';
 import * as zlib from 'zlib';
 import { Worker } from 'worker_threads';
 import { decode as jpegDecode } from 'jpeg-js';
-import { findOkTemplateCocoEntry } from './featureData';
+import { findRuntimeTemplateSource } from './featureData';
 import { annotatedFileName, renderAnnotatedPixels } from './annotatedImage';
 
 /** 模板缩略图统一高度（面板/缓存/worker 共用，消除 key 不匹配） */
@@ -1034,7 +1034,7 @@ export function openAnnotatedImage(
   thumbDir: string, rootDir: string,
 ): string | undefined {
   // 按模板名从 ok_templates/coco_annotations.json 反查原图 + 标注 bbox
-  const entry = findOkTemplateCocoEntry(rootDir, name);
+  const entry = findRuntimeTemplateSource(rootDir, name, imagePath);
   if (!entry) return undefined;
   const src = entry.imagePath;
   const srcBbox = entry.bbox;
