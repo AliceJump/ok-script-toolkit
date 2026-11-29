@@ -3,6 +3,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { TemplateAssetData } from './templateAssetData';
 import { TemplateExportFormat } from './splitTemplateFormat';
+import { EnumRevisionChangedError, readTemplateFileRevision, sameTemplateFileRevision, TemplateFileRevision } from './templateFileRevision';
 import { resolveSplitFeatureFolders } from './splitFeaturePathPure';
 import { readSplitTemplateSource } from './featureData';
 import { AnnotationPanel } from './annotationPanel';
@@ -44,6 +45,8 @@ interface TemplatePublishPlan {
   targetLabel: string;
   generateEnum: boolean;
   absEnumPath?: string;
+  expectedEnumRevision?: TemplateFileRevision;
+  enumClassName?: string;
   format: TemplateExportFormat;
   packedWarning?: string;
 }
@@ -101,11 +104,21 @@ function templatePublishResourcesOverlap(left: string, right: string): boolean {
 
 async function checkTemplatePublishTarget(
   projectRoot: string, targetFolder: string, format: TemplateExportFormat, acceptedWarning?: string,
+  enumFile?: string,
 ): Promise<{ status: 'ready' | 'retry' | 'cancel'; packedWarning?: string }> {
   for (;;) {
     const { pythonPath } = getProjectConfig();
     const config = await probeWindowConfig(projectRoot, pythonPath);
     const sources = resolveSplitFeatureFolders(projectRoot, config?.templateFolder, config?.templateFolderDeclared);
+    if (enumFile) {
+      const enumResource = templatePublishResourceKey(enumFile);
+      const conflict = [sources.main, sources.custom].find(directory => directory &&
+        templatePublishResourcesOverlap(enumResource, templatePublishResourceKey(directory)));
+      if (conflict) {
+        void vscode.window.showErrorMessage(tr('The enum file conflicts with an active Split template folder: {path}. Choose a different enum path.', { path: conflict }));
+        return { status: 'retry' };
+      }
+    }
     const mainTarget = sameAnnotationFile(targetFolder, path.join(projectRoot, 'assets'));
     if (format === 'split' && mainTarget) {
       let warning: string | undefined;
@@ -676,7 +689,17 @@ class AssetGalleryController {
       return undefined;
     }
 
-    if (absEnumPath && !(await this.confirmLabelEnumRename(absEnumPath, folderUri, projectRoot))) return undefined;
+    // The enum picker can choose a path after the destination was checked, and the
+    // runtime configuration may have changed while either dialog was open.
+    const finalTarget = await checkTemplatePublishTarget(projectRoot, targetFolder, format, packedWarning, absEnumPath);
+    if (finalTarget.status === 'cancel') return undefined;
+    if (finalTarget.status === 'retry') return this.prepareTemplatePublish(format);
+    packedWarning = finalTarget.packedWarning;
+    const enumClassName = absEnumPath
+      ? writableClassName(labelEnumClassName(absEnumPath, projectRoot, folderUri)) : undefined;
+    const expectedEnumRevision = absEnumPath
+      ? await this.confirmLabelEnumRename(absEnumPath, projectRoot, enumClassName!) : undefined;
+    if (absEnumPath && !expectedEnumRevision) return undefined;
 
     return {
       projectRoot,
@@ -685,6 +708,8 @@ class AssetGalleryController {
       targetLabel,
       generateEnum,
       absEnumPath,
+      expectedEnumRevision,
+      enumClassName,
       format,
       packedWarning,
     };
@@ -704,9 +729,14 @@ class AssetGalleryController {
           plan = revised;
           continue;
         }
-        const check = await checkTemplatePublishTarget(plan.projectRoot, plan.targetFolder, plan.format, plan.packedWarning);
+        const check = await checkTemplatePublishTarget(plan.projectRoot, plan.targetFolder, plan.format, plan.packedWarning,
+          plan.generateEnum ? plan.absEnumPath : undefined);
         if (!currentRootMatches()) continue;
-        if (check.status === 'ready') break;
+        if (check.status === 'ready') {
+          if (!plan.absEnumPath || !plan.expectedEnumRevision ||
+              sameTemplateFileRevision(plan.expectedEnumRevision, readTemplateFileRevision(plan.absEnumPath))) break;
+          void vscode.window.showWarningMessage(tr('The enum file changed before publishing: {file}. Review the export options and try again.', { file: plan.absEnumPath }));
+        }
         if (check.status === 'cancel') return false;
         const revised = await this.prepareTemplatePublish(plan.format);
         if (!revised) return false;
@@ -749,6 +779,8 @@ class AssetGalleryController {
             publicationToken,
             plan.folderUri,
             plan.format,
+            plan.expectedEnumRevision,
+            plan.enumClassName,
           );
         },
       );
@@ -757,40 +789,55 @@ class AssetGalleryController {
       }));
       return true;
     } catch (e) {
-      if (e instanceof vscode.CancellationError) {
+      if (e instanceof EnumRevisionChangedError) {
+        void vscode.window.showWarningMessage(String(e.message));
+      } else if (e instanceof vscode.CancellationError) {
         void vscode.window.showInformationMessage(tr('Save to assets cancelled.'));
+        return false;
       } else {
         void vscode.window.showErrorMessage(tr('Save failed: {error}', { error: String(e) }));
+        return false;
       }
-      return false;
     } finally {
       for (const resource of acquired) publishingTemplateResources.delete(resource);
     }
+    // Release the old resource group before reopening configuration or publishing again.
+    const revised = await this.prepareTemplatePublish(plan.format);
+    return revised ? this.executeTemplatePublish(revised) : false;
   }
 
   private async confirmLabelEnumRename(
     absEnumPath: string,
-    folderUri: vscode.Uri,
     projectRoot: string,
-  ): Promise<boolean> {
-    let existingSource: string | undefined;
+    newClassName: string,
+  ): Promise<TemplateFileRevision | undefined> {
     try {
-      existingSource = fs.readFileSync(absEnumPath, 'utf-8');
-    } catch {
-      return true;
+      for (;;) {
+        const revision = readTemplateFileRevision(absEnumPath);
+        let existingSource: string | undefined;
+        try { existingSource = revision.exists ? fs.readFileSync(absEnumPath, 'utf-8') : undefined; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error; }
+        if (!sameTemplateFileRevision(revision, readTemplateFileRevision(absEnumPath))) continue;
+        const impact = labelEnumRenameImpact({ existingSource, newClassName });
+        if (impact) {
+          const refs = await findLabelEnumReferences(impact.existingClassName, projectRoot);
+          if (!sameTemplateFileRevision(revision, readTemplateFileRevision(absEnumPath))) {
+            void vscode.window.showWarningMessage(tr('The enum file changed before publishing: {file}. Review the export options and try again.', { file: absEnumPath }));
+            continue;
+          }
+          const overwrite = tr('Overwrite anyway');
+          const choice = await vscode.window.showWarningMessage(
+            labelEnumRenameMessage(impact, refs, tr), { modal: true }, overwrite,
+          );
+          if (choice !== overwrite) return undefined;
+        }
+        if (sameTemplateFileRevision(revision, readTemplateFileRevision(absEnumPath))) return revision;
+        void vscode.window.showWarningMessage(tr('The enum file changed before publishing: {file}. Review the export options and try again.', { file: absEnumPath }));
+      }
+    } catch (error) {
+      void vscode.window.showErrorMessage(tr('Save failed: {error}', { error: String(error) }));
+      return undefined;
     }
-    const newClassName = writableClassName(labelEnumClassName(absEnumPath, projectRoot, folderUri));
-    const impact = labelEnumRenameImpact({ existingSource, newClassName });
-    if (!impact) return true;
-
-    const refs = await findLabelEnumReferences(impact.existingClassName, projectRoot);
-    const overwrite = tr('Overwrite anyway');
-    const choice = await vscode.window.showWarningMessage(
-      labelEnumRenameMessage(impact, refs, tr),
-      { modal: true },
-      overwrite,
-    );
-    return choice === overwrite;
   }
 
   /* ---------- 删除图片 ---------- */

@@ -288,5 +288,10 @@
   "Could not read the project template configuration. Existing Split templates may override this Packed COCO export. Continue publishing?": "無法讀取專案的範本設定。現有拆分範本可能覆蓋本次 COCO 合圖匯出的同名範本。是否繼續發佈？",
   "Could not load Split templates from {path}: {error}": "無法從 {path} 載入拆分範本：{error}",
   "This resource changed since the gallery was loaded. Refresh the gallery and try again: {name}": "此資源在圖庫載入後已發生變更，請重新整理圖庫後再試：{name}",
-  "Opened the original in the image viewer because this image reference is not supported by the annotation editor. Annotation source: {path}": "標註編輯器暫不支援編輯此圖片參照，已使用圖片檢視器開啟原圖。標註來源：{path}"
+  "Opened the original in the image viewer because this image reference is not supported by the annotation editor. Annotation source: {path}": "標註編輯器暫不支援編輯此圖片參照，已使用圖片檢視器開啟原圖。標註來源：{path}",
+  "Template output is not a regular file: {file}": "範本輸出不是一般檔案：{file}",
+  "Template output changed while being read: {file}": "讀取過程中範本輸出發生了變更：{file}",
+  "The enum file changed before publishing: {file}. Review the export options and try again.": "發佈前列舉檔案發生了變更：{file}。請重新確認匯出選項後再試一次。",
+  "Cannot safely publish templates to {path}: hard-link creation failed. Existing files were kept.": "無法安全地將範本發佈至 {path}：建立硬連結失敗。已保留現有檔案。",
+  "The enum file conflicts with an active Split template folder: {path}. Choose a different enum path.": "列舉檔案與目前使用的 Split 範本目錄衝突：{path}。請選擇其他列舉檔案路徑。"
 }

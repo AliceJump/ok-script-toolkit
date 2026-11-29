@@ -288,5 +288,10 @@
   "Could not read the project template configuration. Existing Split templates may override this Packed COCO export. Continue publishing?": "プロジェクトのテンプレート設定を読み取れません。既存の分割テンプレートが、今回公開する同名の統合 COCO テンプレートより優先される可能性があります。公開を続行しますか？",
   "Could not load Split templates from {path}: {error}": "{path} から分割テンプレートを読み込めません：{error}",
   "This resource changed since the gallery was loaded. Refresh the gallery and try again: {name}": "ギャラリーの読み込み後にこのリソースが変更されました。ギャラリーを更新して再試行してください：{name}",
-  "Opened the original in the image viewer because this image reference is not supported by the annotation editor. Annotation source: {path}": "この画像参照は注釈エディターでの編集に対応していないため、元画像を画像ビューアーで開きました。注釈のソース：{path}"
+  "Opened the original in the image viewer because this image reference is not supported by the annotation editor. Annotation source: {path}": "この画像参照は注釈エディターでの編集に対応していないため、元画像を画像ビューアーで開きました。注釈のソース：{path}",
+  "Template output is not a regular file: {file}": "テンプレートの出力先が通常のファイルではありません: {file}",
+  "Template output changed while being read: {file}": "読み取り中にテンプレートの出力が変更されました: {file}",
+  "The enum file changed before publishing: {file}. Review the export options and try again.": "公開前に列挙型ファイルが変更されました: {file}。エクスポート設定を確認して再試行してください。",
+  "Cannot safely publish templates to {path}: hard-link creation failed. Existing files were kept.": "{path} にテンプレートを安全に公開できません。ハードリンクの作成に失敗しました。既存のファイルは保持されています。",
+  "The enum file conflicts with an active Split template folder: {path}. Choose a different enum path.": "列挙型ファイルが使用中の Split テンプレートフォルダーと競合しています: {path}。別の列挙型ファイルのパスを選択してください。"
 }

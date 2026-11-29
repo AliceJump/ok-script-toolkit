@@ -288,5 +288,10 @@
   "Could not read the project template configuration. Existing Split templates may override this Packed COCO export. Continue publishing?": "No se pudo leer la configuración de plantillas del proyecto. Las plantillas divididas existentes podrían tener prioridad sobre esta exportación de COCO empaquetado. ¿Desea continuar publicando?",
   "Could not load Split templates from {path}: {error}": "No se pudieron cargar las plantillas divididas desde {path}: {error}",
   "This resource changed since the gallery was loaded. Refresh the gallery and try again: {name}": "Este recurso cambió después de cargar la galería. Actualiza la galería e inténtalo de nuevo: {name}",
-  "Opened the original in the image viewer because this image reference is not supported by the annotation editor. Annotation source: {path}": "Se abrió el original en el visor de imágenes porque el editor de anotaciones no admite editar esta referencia de imagen. Origen de las anotaciones: {path}"
+  "Opened the original in the image viewer because this image reference is not supported by the annotation editor. Annotation source: {path}": "Se abrió el original en el visor de imágenes porque el editor de anotaciones no admite editar esta referencia de imagen. Origen de las anotaciones: {path}",
+  "Template output is not a regular file: {file}": "La salida de plantilla no es un archivo normal: {file}",
+  "Template output changed while being read: {file}": "La salida de plantilla cambió durante la lectura: {file}",
+  "The enum file changed before publishing: {file}. Review the export options and try again.": "El archivo de enumeración cambió antes de publicar: {file}. Revisa las opciones de exportación e inténtalo de nuevo.",
+  "Cannot safely publish templates to {path}: hard-link creation failed. Existing files were kept.": "No se pueden publicar plantillas de forma segura en {path}: falló la creación de enlaces físicos. Se conservaron los archivos existentes.",
+  "The enum file conflicts with an active Split template folder: {path}. Choose a different enum path.": "El archivo de enumeración entra en conflicto con una carpeta de plantillas Split activa: {path}. Elige otra ruta para la enumeración."
 }

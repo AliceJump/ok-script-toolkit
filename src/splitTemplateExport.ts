@@ -1,10 +1,11 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { randomUUID } from 'crypto';
 import type { CocoData } from './cocoAnnotationData';
 import { decodeRgba, encodePngRgb } from './pngCrop';
 import { tr } from './localization';
 import { parseSplitTemplateFilename, roundTemplateCoordinate, splitTemplateFilenameKey } from './splitTemplateFormat';
+import { enumRevisionChanged, readTemplateFileRevision, requireEnumRevision, sameTemplateFileRevision, TemplateFileRevision } from './templateFileRevision';
+import { commitTemplateFile, prepareTemplateFileWorkspace, rollbackTemplateFile, TemplateFileMove } from './templateFileTransaction';
 
 export class SplitTemplateExportCancelledError extends Error {}
 
@@ -13,6 +14,7 @@ interface SplitTemplateExportOptions {
   sourceDirectory: string;
   targetDirectory: string;
   enumFile?: string;
+  expectedEnumRevision?: TemplateFileRevision;
   writeEnum?: (stagedFile: string, labels: string[]) => void;
   onProgress?: (done: number, total: number) => void;
   isCancelled?: () => boolean;
@@ -47,27 +49,13 @@ function existingCrops(directory: string): string[] {
   }).sort();
 }
 
-function fileStamp(file: string, includeChangeTime = true): string | undefined {
-  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-  if (!stat) return undefined;
-  if (!stat.isFile()) {
-    throw new Error(tr('Split template folder contains an unsupported file: {file}', { file: path.basename(file) }));
-  }
-  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}${includeChangeTime ? `:${stat.ctimeMs}` : ''}`;
-}
-
-type ExportMove = {
-  destination: string; staged?: string; backup: string; originalStamp: string | undefined;
-  hadOriginal: boolean; installedStamp?: string;
-};
-
 function outputChanged(): Error {
   return new Error(tr('The Split output changed during export. Retry after the other operation finishes.'));
 }
 
 /** Stage every crop and the optional enum before replacing any existing published file. */
 export async function exportSplitTemplates(options: SplitTemplateExportOptions): Promise<void> {
-  const { data, sourceDirectory, targetDirectory, enumFile, writeEnum, onProgress, isCancelled } = options;
+  const { data, sourceDirectory, targetDirectory, enumFile, expectedEnumRevision, writeEnum, onProgress, isCancelled } = options;
   const cancelled = () => {
     if (isCancelled?.()) throw new SplitTemplateExportCancelledError();
   };
@@ -80,8 +68,9 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
     throw new Error(tr('Enum file must be outside the split template and annotation source folders.'));
   }
   const oldFiles = existingCrops(targetDirectory);
-  const oldStamps = new Map(oldFiles.map(filename => [filename, fileStamp(path.join(targetDirectory, filename))]));
-  const originalEnumStamp = enumFile && writeEnum ? fileStamp(enumFile) : undefined;
+  const oldRevisions = new Map(oldFiles.map(filename => [filename, readTemplateFileRevision(path.join(targetDirectory, filename))]));
+  const originalEnumRevision = enumFile && writeEnum ? expectedEnumRevision ?? readTemplateFileRevision(enumFile) : undefined;
+  if (enumFile && originalEnumRevision) requireEnumRevision(enumFile, originalEnumRevision);
   const images = new Map(data.images.map(image => [image.id, image]));
   const categories = new Map(data.categories.map(category => [category.id, category.name]));
   // Group by source so multiple annotations decode the same full-size screenshot only once.
@@ -105,6 +94,7 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
   const stagedDirectory = path.join(stagingRoot, 'new');
   let enumStagingRoot: string | undefined;
   let preserveStaging = false;
+  const workspaces = new Map<string, string>();
   try {
     fs.mkdirSync(stagedDirectory);
     const seen = new Map<string, { filename: string; width: number; height: number }>();
@@ -179,76 +169,41 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
     // Rendering yields to the IDE, so another editor may have changed the output since validation.
     const currentFiles = existingCrops(targetDirectory);
     if (currentFiles.length !== oldFiles.length || currentFiles.some((filename, index) =>
-      filename !== oldFiles[index] || fileStamp(path.join(targetDirectory, filename)) !== oldStamps.get(filename))
-      || (enumFile && stagedEnum && fileStamp(enumFile) !== originalEnumStamp)) {
+      filename !== oldFiles[index] || !sameTemplateFileRevision(readTemplateFileRevision(path.join(targetDirectory, filename)), oldRevisions.get(filename)!))) {
       throw outputChanged();
     }
-    // New files inherit the destination folder's permissions. Renaming a private
-    // staging file directly into it would carry that staging ACL on Windows.
+    if (enumFile && originalEnumRevision) requireEnumRevision(enumFile, originalEnumRevision);
     const newFiles = new Set([...seen.values()].map(entry => entry.filename));
-    const moves: ExportMove[] = [...new Set([...oldFiles, ...newFiles])].map(filename => ({
+    const moves: TemplateFileMove[] = [...new Set([...oldFiles, ...newFiles])].map(filename => ({
       destination: path.join(targetDirectory, filename),
       staged: newFiles.has(filename) ? path.join(stagedDirectory, filename) : undefined,
       backup: path.join(stagingRoot, 'old', filename),
-      originalStamp: oldStamps.get(filename),
-      hadOriginal: false,
+      expected: oldRevisions.get(filename) ?? { exists: false },
+      changed: outputChanged,
     }));
     if (enumFile && stagedEnum) moves.push({
       destination: enumFile, staged: stagedEnum, backup: path.join(enumStagingRoot!, 'old', path.basename(enumFile)),
-      originalStamp: originalEnumStamp, hadOriginal: false,
+      expected: originalEnumRevision!, changed: () => enumRevisionChanged(enumFile),
     });
-    const pendingPublishPaths = new Set<string>();
+    // Preflight every target filesystem before moving any published file.
+    for (const move of moves) {
+      const directory = path.dirname(move.destination);
+      if (!workspaces.has(directory)) workspaces.set(directory, prepareTemplateFileWorkspace(directory));
+    }
     try {
       for (const move of moves) {
-        const currentStamp = fileStamp(move.destination);
-        if (currentStamp !== move.originalStamp) throw outputChanged();
-        if (currentStamp !== undefined) {
-          fs.mkdirSync(path.dirname(move.backup), { recursive: true });
-          fs.renameSync(move.destination, move.backup);
-          move.hadOriginal = true;
-        }
-        if (!move.staged) continue;
-        const publishPath = path.join(path.dirname(move.destination), `.ok-template-${randomUUID()}.tmp`);
-        const descriptor = fs.openSync(publishPath, 'wx');
-        pendingPublishPaths.add(publishPath);
-        try { fs.writeFileSync(descriptor, fs.readFileSync(move.staged)); }
-        finally { fs.closeSync(descriptor); }
-        // A hard link installs the completed file without ever replacing a competing entry.
-        // Capture identity before linking; link/unlink change ctime but not the file contents.
-        const installedStamp = fileStamp(publishPath, false)!;
-        try { fs.linkSync(publishPath, move.destination); }
-        catch (error) { if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw outputChanged(); else throw error; }
-        move.installedStamp = installedStamp;
-        fs.unlinkSync(publishPath);
-        pendingPublishPaths.delete(publishPath);
+        commitTemplateFile(move, workspaces.get(path.dirname(move.destination))!);
       }
     } catch (error) {
       const rollbackErrors: string[] = [];
       for (const move of [...moves].reverse()) {
-        try {
-          if (move.installedStamp !== undefined) {
-            const currentStamp = fileStamp(move.destination, false);
-            if (currentStamp !== undefined) {
-              if (currentStamp !== move.installedStamp
-                || !fs.readFileSync(move.destination).equals(fs.readFileSync(move.staged!))) throw outputChanged();
-              fs.unlinkSync(move.destination);
-            }
-          }
-          if (move.hadOriginal) {
-            // An external writer may have filled this path after the failed installation.
-            fs.linkSync(move.backup, move.destination);
-            fs.unlinkSync(move.backup);
-          }
-        } catch (rollbackError) { rollbackErrors.push(String(rollbackError)); }
-      }
-      for (const file of pendingPublishPaths) {
-        try { fs.unlinkSync(file); pendingPublishPaths.delete(file); }
-        catch (cleanupError) { rollbackErrors.push(String(cleanupError)); }
+        try { rollbackTemplateFile(move, workspaces.get(path.dirname(move.destination))!); }
+        catch (rollbackError) { rollbackErrors.push(String(rollbackError)); }
       }
       if (rollbackErrors.length) {
         preserveStaging = true;
         throw new Error(tr('Split export rollback failed; backups remain at {paths}: {error}', {
-          paths: [stagingRoot, enumStagingRoot, ...pendingPublishPaths].filter(Boolean).join(', '), error: rollbackErrors.join('; '),
+          paths: [stagingRoot, enumStagingRoot, ...workspaces.values()].filter(Boolean).join(', '), error: rollbackErrors.join('; '),
         }));
       }
       throw error;
@@ -258,6 +213,9 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
       try { fs.rmSync(stagingRoot, { recursive: true, force: true }); } catch { /* Keep the export result. */ }
       if (enumStagingRoot) {
         try { fs.rmSync(enumStagingRoot, { recursive: true, force: true }); } catch { /* Keep the export result. */ }
+      }
+      for (const workspace of workspaces.values()) {
+        try { fs.rmSync(workspace, { recursive: true, force: true }); } catch { /* Keep the export result. */ }
       }
     }
   }

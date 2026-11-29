@@ -17,6 +17,7 @@ The PNG itself is 160×48. Each template has its own image: reference dimensions
 - Names beginning with `box_` produce white images of the same crop size to retain region geometry.
 - Duplicate names are deduplicated only when filename, dimensions, and pixels agree. Other duplicates and case-folding collisions block export.
 - Re-export replaces current templates and removes obsolete crops while preserving subdirectories. Cancellation is available during validation and staging; once committing starts, publication finishes or attempts rollback. If rollback also fails, some new output may remain and the error identifies retained backups for recovery.
+- The filesystems holding Split output and enum files must support hard links. Publication checks each actual destination directory before changing existing output; a failed check preserves existing files and reports an error. External changes detected during commit stop replacement. Files that cannot be restored automatically are retained, with their locations included in the error.
 - Original screenshots, authoring COCO, and legacy runtime COCO assets remain intact. Enum files must stay outside both the Split directory and the authoring directory.
 
 The framework defaults to `assets/templates` for the main application. A project can declare its runtime path:
@@ -30,6 +31,8 @@ The framework defaults to `assets/templates` for the main application. A project
 IDE readers honor this declaration; explicit `None` or an empty string disables the main Split source. `ok_tasks/assets/templates` remains a separate custom-script source. Split overrides COCO within a source, and the main application takes precedence over custom scripts. The publishing dialog offers `assets` and `ok_tasks/assets`, and re-reads configuration before writing to verify the selected destination. If the main Split source is disabled or its declared path differs from `assets/templates`, choosing `assets` shows an explanation and returns to destination selection. Choose `ok_tasks/assets`, or first align the main project's configuration with the publication path.
 
 A failed configuration probe also blocks main-project Split publication rather than assuming the default path. Fix the interpreter or configuration, or select the fixed custom-script target. Every ordinary file in a Split source must satisfy the framework's rules, including hidden files. Invalid sources produce a diagnostic and their Split templates are not loaded; invalid files are not silently ignored.
+
+Both export formats check the enum path and prevent writes into an active main or custom-script Split directory. Publication uses the enum class name reviewed during configuration. If the enum file changes after confirmation, the flow asks you to review the export options again. JetBrains background publication loads the selected project and authoring directory independently, so a late refresh in another panel cannot replace the publication's source data.
 
 ## Originals, previews, and editing
 
