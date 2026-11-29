@@ -191,7 +191,9 @@ def _extract_value(node):
         ):
             parts = [_extract_value(arg) for arg in node.args]
             if parts and all(isinstance(p, str) and not p.startswith("<") for p in parts):
-                return "/".join(p.replace("\\", "/").strip("/") for p in parts if p.strip("/"))
+                # Use the same platform semantics as the project's config:
+                # absolute components replace earlier parts, and roots survive.
+                return os.path.join(*parts).replace("\\", "/")
         if isinstance(func, ast.Name) and func.id in ("str", "int", "float", "Path", "PurePath", "PurePosixPath"):
             if node.args and isinstance(node.args[0], ast.Constant):
                 return node.args[0].value

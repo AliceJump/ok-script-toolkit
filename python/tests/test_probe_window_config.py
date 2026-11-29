@@ -98,6 +98,31 @@ check(
     "文件名必须来自声明，不能被「默认值」顶替 —— 那正是本次要修的缺陷",
 )
 
+for parts, expected, description in (
+    (("/srv", "templates"), "/srv/templates", "首段绝对根不能丢失"),
+    (("ignored", "/srv", "templates"), "/srv/templates", "后续绝对段覆盖此前相对路径"),
+    (("/", "templates"), "/templates", "只有斜杠的根目录仍然保留"),
+    (("assets", "", "templates"), "assets/templates", "空中间段不改变相对路径"),
+    (("assets", ""), "assets/", "空末段保留目录分隔符"),
+):
+    expression = "os.path.join(" + ", ".join(repr(part) for part in parts) + ")"
+    result = probe('config = {"template_matching": {"template_folder": ' + expression +
+                   ', "coco_feature_json": ' + expression + '}}\n')
+    check(result.get("template_folder") == expected and result.get("coco_feature_json") == expected,
+          f"Split 与 COCO 的 join 保持相同路径语义：{description}")
+    check(result.get("template_folder_declared") is True, f"可解析的 join 路径仍是显式声明：{description}")
+
+if os.name == "nt":
+    for parts, expected in (
+        (("C:\\assets", "templates"), "C:/assets/templates"),
+        (("C:\\ignored", "D:\\templates"), "D:/templates"),
+        (("C:\\ignored", "\\templates"), "C:/templates"),
+        (("\\\\server\\share", "templates"), "//server/share/templates"),
+    ):
+        expression = "os.path.join(" + ", ".join(repr(part) for part in parts) + ")"
+        result = probe('config = {"template_matching": {"template_folder": ' + expression + '}}\n')
+        check(result.get("template_folder") == expected, f"Windows join 保留盘符与共享根：{expected}")
+
 # ── 2. 其它写法 ─────────────────────────────────────────────────────
 print("\n其它写法")
 
