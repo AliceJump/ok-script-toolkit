@@ -55,6 +55,8 @@ interface PendingLoadRequest {
   imagePath: string;
   mode: UnifiedAnnotationMode;
   snapshot: ModeSnapshot;
+  focusName?: string;
+  focusAnnotationId?: number;
 }
 
 type AnnotationWriteResult = 'saved' | 'changed' | 'failed';
@@ -111,6 +113,7 @@ class AnnotationController {
   private _imageList: string[] = [];
   private mode: UnifiedAnnotationMode;
   private focusName: string | undefined;
+  private focusAnnotationId: number | undefined;
   private readonly templateData: TemplateAssetData;
   private readonly boxData: TemplateAssetData;
 
@@ -275,6 +278,10 @@ class AnnotationController {
     if (this.pendingConflictSession?.mode === mode && this.pendingConflictSession.imagePath === imagePath) {
       this.pendingConflictSession = undefined;
     }
+    if (this.focusName === request.focusName && this.focusAnnotationId === request.focusAnnotationId) {
+      this.focusName = undefined;
+      this.focusAnnotationId = undefined;
+    }
   }
 
   private async processEditorSave(
@@ -369,11 +376,12 @@ class AnnotationController {
     });
   }
 
-  open(imagePath: string, imageList: string[], mode?: UnifiedAnnotationMode | boolean, focusName?: string): void {
+  open(imagePath: string, imageList: string[], mode?: UnifiedAnnotationMode | boolean, focusName?: string, focusAnnotationId?: number): void {
     if (this._currentImage && this._currentImage !== imagePath) this.resetMergeState();
     if (mode !== undefined) this.mode = normalizeAnnotationMode(mode);
     this._imageList = [...imageList];
     this.focusName = focusName;
+    this.focusAnnotationId = focusAnnotationId;
     this._currentImage = imagePath;
     this.sendConfig();
     void this.loadImage(imagePath);
@@ -385,6 +393,8 @@ class AnnotationController {
     this._currentImage = imagePath;
     const generation = ++this.generation;
     const loadingMode = this.mode;
+    const focusName = this.focusName;
+    const focusAnnotationId = this.focusAnnotationId;
     const snapshot = this.snapshotForMode(imagePath, loadingMode);
 
     let imageBase64 = '';
@@ -403,7 +413,7 @@ class AnnotationController {
     const requestId = ++this.loadRequestSequence;
     const expectedEditorVersion = this.editorVersions.get(this.editorStateKey(imagePath, loadingMode)) ?? 0;
     this.pendingLoadRequests.clear();
-    this.pendingLoadRequests.set(requestId, { requestId, generation, imagePath, mode: loadingMode, snapshot });
+    this.pendingLoadRequests.set(requestId, { requestId, generation, imagePath, mode: loadingMode, snapshot, focusName, focusAnnotationId });
     await this.webview.postMessage({
       type: 'load',
       loadRequestId: requestId,
@@ -419,7 +429,8 @@ class AnnotationController {
       currentIndex: this._imageList.indexOf(imagePath),
       totalImages: this._imageList.length,
       filename: path.basename(imagePath),
-      focusName: this.focusName,
+      focusName,
+      focusAnnotationId,
     });
   }
 
@@ -475,7 +486,6 @@ class AnnotationController {
         this.pendingLoadRequests.delete(msg.loadRequestId);
         this.noteEditorVersion(msg.imagePath, msg.mode, msg.editorVersion);
         this.commitAcceptedLoad(request);
-        this.focusName = undefined;
         break;
       }
       case 'loadRejected': {
@@ -787,13 +797,14 @@ export class AnnotationPanel {
     onSaved: (imagePath: string) => void,
     mode: UnifiedAnnotationMode | boolean = false,
     focusName?: string,
+    focusAnnotationId?: number,
   ): void {
     const initialMode = normalizeAnnotationMode(mode);
     const current = AnnotationPanel.current;
     if (current && current.controller.root !== data.root) current.panel.dispose();
     else if (current) {
       current.panel.reveal();
-      current.controller.open(imagePath, imageList, initialMode, focusName);
+      current.controller.open(imagePath, imageList, initialMode, focusName, focusAnnotationId);
       return;
     }
     const panel = vscode.window.createWebviewPanel(
@@ -817,7 +828,7 @@ export class AnnotationPanel {
     );
     const instance = new AnnotationPanel(panel, controller);
     AnnotationPanel.current = instance;
-    controller.open(imagePath, imageList, initialMode, focusName);
+    controller.open(imagePath, imageList, initialMode, focusName, focusAnnotationId);
   }
 
   private constructor(

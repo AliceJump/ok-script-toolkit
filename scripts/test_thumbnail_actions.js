@@ -34,7 +34,7 @@ const previewCases = [
     mode: 'template',
     resource: {
       name: 'button', width: 20, height: 30, bbox: [1, 2, 20, 30], imagePath: 'source.png',
-      kind: 'template', expression: 'fL.button',
+      kind: 'template', expression: 'fL.button', sourceIdentity: 'rendered-split-source',
     },
   },
   {
@@ -92,6 +92,8 @@ for (const { mode, resource } of previewCases) {
   flush();
   assert.strictEqual(sent.length, 1, 'source button cancels pending insertion and never copies the card');
   assert.strictEqual(sent[0].type, 'open');
+  assert.strictEqual(sent[0].imagePath, resource.imagePath, 'the source action carries the rendered image identity');
+  assert.strictEqual(sent[0].sourceIdentity, resource.sourceIdentity, 'Split source identity survives the real webview action');
 
   sent.length = 0;
   click(1); flush();

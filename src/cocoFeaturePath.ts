@@ -8,10 +8,13 @@
  * 而且每次刷新都会问一遍 —— 不可能在那里去 await 一个进程。
  * 所以探针在**激活时**与 **`config.py` 变化时**各跑一次，结果缓存在这里。
  *
- * **没探到之前一律按"没声明"处理**（退回探测两个候选 = 改动前的行为）——
- * 于是最坏情况只是"没拿到新行为"，不会坏掉；这也是它能安全地做成"纯增量"的原因。
+ * 首次探测尚未完成时沿用初始候选；后续刷新等待期间保留最近完成的状态。
+ * 探测完成但失败时，COCO 仍按既有候选回退；
+ * 主 Split 则标记为未知，由 FeatureData 停止加载并提示，固定 custom 来源不受影响。
  */
 import * as fs from 'fs';
+import * as path from 'path';
+import { resolveSplitFeatureFolders } from './splitFeaturePathPure';
 import {
   CocoFeaturePlan,
   cocoFeatureRelPaths as cocoFeatureRelPathsOfPlan,
@@ -22,35 +25,55 @@ import { templatesCocoAnnotationsSetting } from './projectConfig';
 import { getProjectConfig, probeWindowConfig } from './screenshotCapture';
 
 /** 探到的值 + 它是为哪个项目根探的（换项目后必须重探，否则会套用上一个项目的路径）。 */
-let probed: { rootDir: string; value?: string } | undefined;
-/** 并发去重：激活与配置变更可能同时触发，别拉起两个 Python 进程。 */
-let inFlight: Promise<void> | undefined;
+let probed: { rootDir: string; value?: string; templateFolder?: string | null; templateFolderDeclared?: boolean; templateFolderResolved?: boolean } | undefined;
+/** 同项目探测去重；切换项目时不能复用另一个根目录的结果。 */
+const inFlight = new Map<string, { promise: Promise<void>; refreshAgain: boolean }>();
+let latestRoot: string | undefined;
 
 /**
- * 重新探测一次。**失败静默** —— 这是纯增量信息，探不到就退回改动前的行为，
- * 不该给用户报错。
+ * 重新探测一次。失败时保留 COCO 候选回退，并记录主 Split 的未知状态供加载器诊断；
+ * 不能将失败与成功探测后省略 template_folder 的默认目录混为一谈。
  */
-export function refreshCocoFeaturePath(rootDir?: string): Promise<void> {
-  if (inFlight) return inFlight;
+export function refreshCocoFeaturePath(rootDir?: string, force = false): Promise<void> {
   const dir = rootDir ?? getProjectConfig().projectDir;
-  inFlight = (async () => {
+  latestRoot = dir;
+  const existing = inFlight.get(dir);
+  if (existing) {
+    if (force) existing.refreshAgain = true;
+    return existing.promise;
+  }
+  const pending = { promise: Promise.resolve(), refreshAgain: false };
+  inFlight.set(dir, pending);
+  pending.promise = (async () => {
     try {
-      const { pythonPath } = getProjectConfig();
-      const config = dir ? await probeWindowConfig(dir, pythonPath) : undefined;
-      probed = { rootDir: dir, value: config?.cocoFeatureJson };
-    } catch {
-      probed = { rootDir: dir };
+      do {
+        pending.refreshAgain = false;
+        try {
+          const { pythonPath } = getProjectConfig();
+          const config = dir ? await probeWindowConfig(dir, pythonPath) : undefined;
+          if (!pending.refreshAgain && latestRoot === dir && inFlight.get(dir) === pending) {
+            probed = { rootDir: dir, value: config?.cocoFeatureJson,
+              templateFolder: config?.templateFolder, templateFolderDeclared: config?.templateFolderDeclared,
+              templateFolderResolved: config ? (config.templateFolderResolved ?? true) : false };
+          }
+        } catch {
+          if (!pending.refreshAgain && latestRoot === dir && inFlight.get(dir) === pending) {
+            probed = { rootDir: dir, templateFolderResolved: false };
+          }
+        }
+      } while (pending.refreshAgain && latestRoot === dir && inFlight.get(dir) === pending);
     } finally {
-      inFlight = undefined;
+      if (inFlight.get(dir) === pending) inFlight.delete(dir);
     }
   })();
-  return inFlight;
+  return pending.promise;
 }
 
 /** 仅供测试：清掉缓存。 */
 export function clearCocoFeaturePathCache(): void {
   probed = undefined;
-  inFlight = undefined;
+  inFlight.clear();
+  latestRoot = undefined;
 }
 
 /**
@@ -96,4 +119,20 @@ export function cocoFeatureFiles(rootDir: string): string[] {
 export function cocoFeatureRelPaths(rootDir: string): string[] {
   if (!rootDir) return [];
   return cocoFeatureRelPathsOfPlan(cocoFeaturePlan(rootDir), rootDir);
+}
+
+/** Keep the main and custom-script sources separate, as FeatureSet does. */
+export function splitFeatureFolders(rootDir: string): { main?: string; custom: string; mainResolved: boolean } {
+  const config = probed?.rootDir === rootDir ? probed : undefined;
+  return resolveSplitFeatureFolders(rootDir, config?.templateFolder, config?.templateFolderDeclared, config?.templateFolderResolved);
+}
+
+/** Include not-yet-created folders so the first Split export refreshes the IDE. */
+export function splitFeatureRelPaths(rootDir: string): string[] {
+  if (!rootDir) return [];
+  const { main, custom } = splitFeatureFolders(rootDir);
+  return [...new Set([main, custom].filter((value): value is string => !!value))]
+    .map(folder => path.relative(rootDir, folder).replace(/\\/g, '/'))
+    .filter(rel => rel !== '..' && !rel.startsWith('../') && !path.isAbsolute(rel))
+    .map(rel => rel || '.');
 }

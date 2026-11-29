@@ -4,7 +4,7 @@ import * as vscode from 'vscode';
 import { setCaptureLogger, disposeCaptureWorker } from './screenshotCapture';
 import { LangData, poDirectorySetting } from './langData';
 import { tr } from './localization';
-import { cocoFeatureRelPaths, refreshCocoFeaturePath } from './cocoFeaturePath';
+import { cocoFeatureRelPaths, refreshCocoFeaturePath, splitFeatureRelPaths } from './cocoFeaturePath';
 import { effectsFileSetting, i18nLangDirectorySetting, resolveProjectDir, templatesDirectory } from './projectConfig';
 import { showConventionSources } from './conventionSources';
 import { FeatureData } from './featureData';
@@ -113,6 +113,9 @@ export function activate(context: vscode.ExtensionContext): void {
         const tplDir = templatesDirectory(targetRoot);
         for (const src of sources) {
           if (src === tplDir) {
+            // Refresh may already have removed a deleted or invalid Split entry.
+            // Repaint from the source event even when the rebuilt index is empty.
+            cacheInvalidated = true;
             const pngRe = /\.png$/i;
             const tplPrefix = `${tplDir}/`;
             const pngUris = changedUris.filter(u => {
@@ -123,7 +126,6 @@ export function activate(context: vscode.ExtensionContext): void {
               for (const ft of features.all()) {
                 if (ft.imagePath === uri.fsPath) {
                   removeTemplateThumbFile(ft.imagePath, ft.bbox, thumbDir);
-                  cacheInvalidated = true;
                 }
               }
               clearCropCacheForImage(uri.fsPath);
@@ -168,9 +170,17 @@ export function activate(context: vscode.ExtensionContext): void {
     const langGlob = i18nLangDirectorySetting().split('/').map(escapeGlobSeg).join('/');
     const effectsFile = effectsFileSetting();
     const cocoGlobs = cocoFeatureRelPaths(targetRoot)
-      .map((rel) => rel.split('/').map(escapeGlobSeg).join('/'))
-      .join(',');
-    return `**/{${langGlob}/*.json,${poGlob}/**/*.po,${cocoGlobs},${tplGlob}/coco_annotations.json,${tplGlob}/boxes.json,${tplGlob}/points.json,assets/images/*.png,ok_tasks/assets/images/*.png,${tplGlob}/*.png,${effectsFile},config.py}`;
+      .map((rel) => rel.split('/').map(escapeGlobSeg).join('/'));
+    const splitFolders = splitFeatureRelPaths(targetRoot);
+    const splitGlobs = splitFolders.filter(rel => rel !== '.')
+      .map(rel => `${rel.split('/').map(escapeGlobSeg).join('/')}/*`);
+    const recursive = [`${langGlob}/*.json`, `${poGlob}/**/*.po`, ...cocoGlobs, ...splitGlobs,
+      `${tplGlob}/coco_annotations.json`, `${tplGlob}/boxes.json`, `${tplGlob}/points.json`,
+      'assets/images/*.png', 'ok_tasks/assets/images/*.png', `${tplGlob}/*.png`, effectsFile, 'config.py'];
+    // VS Code's glob parser does not support nested brace groups.
+    return splitFolders.includes('.')
+      ? `{*.[pP][nN][gG],${recursive.map(glob => `**/${glob}`).join(',')}}`
+      : `**/{${recursive.join(',')}}`;
   };
 
   const getAffectedSources = (uri: vscode.Uri): RefreshTarget => {
@@ -183,12 +193,21 @@ export function activate(context: vscode.ExtensionContext): void {
     const poDir = poDirectorySetting();
     const effectsFile = effectsFileSetting();
     const langDir = i18nLangDirectorySetting();
+    const normalizeFile = (value: string) => {
+      const normalized = value.replace(/[\\/]+/g, '/');
+      return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+    };
+    const affected: RefreshTarget = {
+      ...empty,
+      effects: rel === effectsFile || !!targetRoot &&
+        normalizeFile(uri.fsPath) === normalizeFile(path.resolve(targetRoot, effectsFile)),
+    };
 
     if (rel.startsWith(`${langDir}/`) && rel.endsWith('.json')) {
-      return { ...empty, lang: true };
+      return { ...affected, lang: true };
     }
     if (rel.startsWith(`${poDir}/`) && rel.endsWith('.po')) {
-      return { ...empty, lang: true };
+      return { ...affected, lang: true };
     }
     const sourceDirectory = templatesDirectory(targetRoot);
     if ([
@@ -196,38 +215,29 @@ export function activate(context: vscode.ExtensionContext): void {
       `${sourceDirectory}/boxes.json`,
       `${sourceDirectory}/points.json`,
     ].includes(rel)) {
-      return { ...empty, annotations: true };
+      return { ...affected, annotations: true };
     }
     const pngRe = /\.png$/i;
-    if (cocoFeatureRelPaths(targetRoot).includes(rel)) {
-      return { ...empty, features: true };
-    }
+    // A configured Split directory may also contain config.py; configuration
+    // changes must re-probe before the broad runtime-directory match returns.
     if (rel === 'config.py' || rel === 'src/config.py') {
-      return { ...empty, coco: true };
+      return { ...affected, coco: true };
+    }
+    if (cocoFeatureRelPaths(targetRoot).includes(rel)) {
+      return { ...affected, features: true };
+    }
+    if (splitFeatureRelPaths(targetRoot).some(folder => folder === '.'
+      ? !rel.includes('/') && pngRe.test(rel) : rel.startsWith(`${folder}/`))) {
+      return { ...affected, features: true };
     }
     if (
       (rel.startsWith('assets/images/') && pngRe.test(rel)) ||
       (rel.startsWith('ok_tasks/assets/images/') && pngRe.test(rel)) ||
       (rel.startsWith(`${templatesDirectory(targetRoot)}/`) && pngRe.test(rel))
     ) {
-      return { ...empty, features: true };
+      return { ...affected, features: true };
     }
-    if (rel === effectsFile) {
-      return { ...empty, effects: true };
-    }
-    if (targetRoot) {
-      const sameFile = (a: string, b: string) => {
-        const na = a.replace(/[\\/]+/g, '/');
-        const nb = b.replace(/[\\/]+/g, '/');
-        return process.platform === 'win32'
-          ? na.toLowerCase() === nb.toLowerCase()
-          : na === nb;
-      };
-      if (sameFile(uri.fsPath, path.resolve(targetRoot, effectsFile))) {
-        return { ...empty, effects: true };
-      }
-    }
-    return empty;
+    return affected;
   };
 
   const dispatchRefresh = (target: RefreshTarget, uri?: vscode.Uri) => {
@@ -235,8 +245,10 @@ export function activate(context: vscode.ExtensionContext): void {
     if (target.lang) refreshLang();
     if (target.effects) refreshEffects();
     if (target.coco) {
-      void refreshCocoFeaturePath(targetRoot).then(() => {
+      const requestedRoot = targetRoot;
+      void refreshCocoFeaturePath(requestedRoot, true).then(() => {
         setTimeout(() => {
+          if (targetRoot !== requestedRoot) return;
           recreateWatcher();
           refreshFeatures(uri ? [uri] : undefined);
         }, 0);
@@ -258,7 +270,9 @@ export function activate(context: vscode.ExtensionContext): void {
     return watcher;
   };
   recreateWatcher();
-  void refreshCocoFeaturePath(targetRoot).then(() => {
+  const initialRoot = targetRoot;
+  void refreshCocoFeaturePath(initialRoot).then(() => {
+    if (targetRoot !== initialRoot) return;
     recreateWatcher();
     refreshFeatures([]);
   });
@@ -392,7 +406,12 @@ export function activate(context: vscode.ExtensionContext): void {
           features.setRoot(targetRoot);
           effects.setRoot(targetRoot);
           templateAssetData.setRoot(targetRoot);
-          void refreshCocoFeaturePath(targetRoot).then(() => refreshFeatures([]));
+          const requestedRoot = targetRoot;
+          void refreshCocoFeaturePath(requestedRoot, true).then(() => {
+            if (targetRoot !== requestedRoot) return;
+            recreateWatcher();
+            refreshFeatures([]);
+          });
           repaintAllAssetGalleries();
         }
         const nextTemplatesDir = templatesDirectory(targetRoot);

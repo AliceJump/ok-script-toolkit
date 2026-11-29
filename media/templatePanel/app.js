@@ -63,7 +63,7 @@
       ThumbnailActions.button('＋', t('insertExpression'), () => vscode.postMessage({ type: 'insert', expression: meta.expression })),
       ThumbnailActions.button('⧉', t('copyExpression'), () => vscode.postMessage({ type: 'copy', expression: meta.expression })),
       ThumbnailActions.button('👁', t('viewOriginal'), () => vscode.postMessage({
-        type: 'open', mode: meta.kind, name: meta.name,
+        type: 'open', mode: meta.kind, name: meta.name, imagePath: meta.imagePath, sourceIdentity: meta.sourceIdentity,
       })),
     );
     box.appendChild(actions);

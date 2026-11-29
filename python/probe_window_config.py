@@ -18,6 +18,7 @@ import json
 import os
 import re
 import sys
+from pathlib import PurePath, PurePosixPath, PureWindowsPath
 
 sys.stdout.reconfigure(encoding="utf-8")
 sys.stderr.reconfigure(encoding="utf-8")
@@ -32,8 +33,14 @@ WINDOWS_SUB_KEYS = ("exe", "title", "hwnd_class", "top_hwnd_class", "capture_met
 # `self.config.get('template_matching').get('coco_feature_json')`），
 # 实测 5/5 个 ok 系项目都声明了它，写法统一是
 # `os.path.join("assets", "coco_annotations.json")`。
-TEMPLATE_MATCHING_SUB_KEYS = ("coco_feature_json",)
+TEMPLATE_MATCHING_SUB_KEYS = ("coco_feature_json", "template_folder")
 TEMPLATE_TAB_SUB_KEYS = ("label_enum_relative_path",)
+_STATIC_PATH_TYPES = {
+    "Path": PurePath,
+    "PurePath": PurePath,
+    "PurePosixPath": PurePosixPath,
+    "PureWindowsPath": PureWindowsPath,
+}
 
 
 def _resolve_config_path_from_main(project_dir):
@@ -152,7 +159,46 @@ def _extract_template_tab_keys(config_path):
     return _extract_sub_dict(_find_config_dict(tree), "template_tab", TEMPLATE_TAB_SUB_KEYS)
 
 
-def _extract_value(node):
+_STATIC_MISSING = object()
+_STATIC_UNKNOWN = object()
+
+
+def _static_dict_item(node, name):
+    """Respect dict order without guessing what a variable key or unpack supplies."""
+    if not isinstance(node, ast.Dict):
+        return _STATIC_UNKNOWN
+    result = _STATIC_MISSING
+    for key, value in zip(node.keys, node.values):
+        if not isinstance(key, ast.Constant):
+            result = _STATIC_UNKNOWN
+        elif key.value == name:
+            result = value
+    return result
+
+
+def _template_folder_state(config_dict):
+    """Keep omitted/default, explicit disabled and statically unknown distinct."""
+    section = _static_dict_item(config_dict, "template_matching")
+    if section is _STATIC_MISSING:
+        return None, False, True
+    value_node = _static_dict_item(section, "template_folder")
+    if value_node is _STATIC_MISSING:
+        return None, False, True
+    if value_node is _STATIC_UNKNOWN:
+        return None, False, False
+    if isinstance(value_node, ast.Constant) and (value_node.value is None or isinstance(value_node.value, str)):
+        return value_node.value, True, True
+    value = _extract_value(value_node)
+    if isinstance(value, str) and not value.startswith("<"):
+        return value, True, True
+    return None, True, False
+
+
+def _static_path_part(value):
+    return isinstance(value, PurePath) or (isinstance(value, str) and not value.startswith("<"))
+
+
+def _extract_value(node, preserve_path=False):
     """递归提取 AST 节点的 Python 值。"""
     if isinstance(node, ast.Constant):
         return node.value
@@ -173,10 +219,29 @@ def _extract_value(node):
             and isinstance(func.value, ast.Attribute)
             and func.value.attr == "path"
         ):
-            parts = [_extract_value(arg) for arg in node.args]
-            if parts and all(isinstance(p, str) and not p.startswith("<") for p in parts):
-                return "/".join(p.replace("\\", "/").strip("/") for p in parts if p.strip("/"))
-        if isinstance(func, ast.Name) and func.id in ("str", "int", "float", "Path", "PurePath", "PurePosixPath"):
+            parts = [_extract_value(arg, preserve_path=True) for arg in node.args]
+            if parts and all(_static_path_part(part) for part in parts):
+                # Use the same platform semantics as the project's config:
+                # absolute components replace earlier parts, and roots survive.
+                joined = os.path.join(*parts)
+                return joined.replace("\\", "/") if os.name == "nt" else joined
+        path_name = func.id if isinstance(func, ast.Name) else (
+            func.attr if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
+            and func.value.id == "pathlib" else None
+        )
+        path_type = _STATIC_PATH_TYPES.get(path_name)
+        if path_type is not None and not node.keywords:
+            parts = [_extract_value(arg, preserve_path=True) for arg in node.args]
+            if all(_static_path_part(part) for part in parts):
+                value = path_type(*parts)
+                # Keep the flavour through nested constructors and division. Converting
+                # to a string here would lose Windows drive/root and POSIX semantics.
+                return value if preserve_path else value.as_posix()
+        if isinstance(func, ast.Name) and func.id == "str" and len(node.args) == 1 and not node.keywords:
+            value = _extract_value(node.args[0], preserve_path=True)
+            if _static_path_part(value):
+                return str(value)
+        if isinstance(func, ast.Name) and func.id in ("str", "int", "float"):
             if node.args and isinstance(node.args[0], ast.Constant):
                 return node.args[0].value
         if isinstance(func, ast.Name):
@@ -184,13 +249,14 @@ def _extract_value(node):
         if isinstance(func, ast.Attribute):
             return f"<call:{func.attr}>"
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-        left = _extract_value(node.left)
-        right = _extract_value(node.right)
+        left = _extract_value(node.left, preserve_path=True)
+        right = _extract_value(node.right, preserve_path=True)
         if (
-            isinstance(left, str) and isinstance(right, str)
-            and not left.startswith("<") and not right.startswith("<")
+            _static_path_part(left) and _static_path_part(right)
+            and (isinstance(left, PurePath) or isinstance(right, PurePath))
         ):
-            return left.replace("\\", "/").rstrip("/") + "/" + right.replace("\\", "/").lstrip("/")
+            value = left / right
+            return value if preserve_path else value.as_posix()
     if isinstance(node, ast.Dict):
         return {_extract_value(k): _extract_value(v) for k, v in zip(node.keys, node.values)}
     return None
@@ -228,12 +294,16 @@ def probe_project_config(project_dir):
     window_config = {k: _clean(v) for k, v in window_config.items()}
     coco_feature_json = _clean(template_matching.get("coco_feature_json"))
     label_enum_relative_path = _clean(template_tab.get("label_enum_relative_path"))
+    template_folder, template_folder_declared, template_folder_resolved = _template_folder_state(config_dict)
 
     return {
         "ok": True,
         "config_path": config_path,
         **window_config,
         "coco_feature_json": coco_feature_json,
+        "template_folder": template_folder,
+        "template_folder_declared": template_folder_declared,
+        "template_folder_resolved": template_folder_resolved,
         "label_enum_relative_path": label_enum_relative_path,
     }
 

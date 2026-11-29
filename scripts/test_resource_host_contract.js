@@ -51,6 +51,7 @@ const dependencies = {
   vscode,
   './localization': { tr: key => 'translated:' + key },
   './projectConfig': { templatesDirectory: () => 'ok_templates' },
+  './templateFileTransaction': { resolveTemplatePhysicalPath: file => path.resolve(file), templatePathLinkInside: () => undefined },
   './providers': { featureAliases: () => ['Features'] },
   './boxResourceStore': {
     boxAnnotationData: () => boxData,
@@ -66,7 +67,7 @@ function controller(file, className) {
   const exports = {};
   const filename = path.join(root, 'out', file + '.js');
   vm.runInNewContext(fs.readFileSync(filename, 'utf8') + `\nexports.Controller = ${className};`, {
-    exports,
+    exports, process,
     require: name => dependencies[name] || (name.startsWith('.') ? {} : require(name)),
   }, { filename });
   return exports.Controller.prototype;
@@ -76,7 +77,8 @@ const preview = controller('templatePanel', 'GalleryController');
 function plain(value) { return JSON.parse(JSON.stringify(value)); }
 (async () => {
   const effects = [];
-  let templatePlan = {};
+  const preparedTemplate = { projectRoot: workspaceRoot, targetFolder: path.join(workspaceRoot, 'assets'), format: 'packed', generateEnum: false };
+  let templatePlan = preparedTemplate;
   let positionPlan = {};
   let positionSuccess = true;
   const host = {
@@ -87,8 +89,12 @@ function plain(value) { return JSON.parse(JSON.stringify(value)); }
       assert.strictEqual(picked.point, selection.includes('point'));
       effects.push('configure positions'); return positionPlan;
     },
-    executePositionPublish: async () => { effects.push('write positions'); return positionSuccess; },
-    executeTemplatePublish: async () => { effects.push('write template'); },
+    validateCombinedPublish: async () => true,
+    executePositionPublish: async (_plan, beforeWrite) => {
+      if (beforeWrite && !(await beforeWrite())) return false;
+      effects.push('write positions'); return positionSuccess;
+    },
+    executeTemplatePublish: async () => { effects.push('write template'); return true; },
   };
   async function run(expected) {
     effects.length = 0;
@@ -101,7 +107,7 @@ function plain(value) { return JSON.parse(JSON.stringify(value)); }
   positionPlan = {};
   templatePlan = undefined;
   await run(['configure template']);
-  templatePlan = {};
+  templatePlan = preparedTemplate;
   positionSuccess = false;
   await run(['configure template', 'configure positions', 'write positions']);
   positionSuccess = true;

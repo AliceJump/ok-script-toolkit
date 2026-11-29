@@ -1,0 +1,303 @@
+import * as fs from 'fs';
+import * as path from 'path';
+import type { CocoData } from './cocoAnnotationData';
+import { decodeRgba, encodePngRgb } from './pngCrop';
+import { tr } from './localization';
+import { parseSplitTemplateFilename, roundTemplateCoordinate, splitTemplateFilenameKey } from './splitTemplateFormat';
+import { enumRevisionChanged, readTemplateFileRevision, requireEnumRevision, requireTemplateFileMetadata, TemplateFileRevision, TEMPLATE_FILE_READ_FLAGS } from './templateFileRevision';
+import { requireUnorientedSplitImage } from './imageDecode';
+import { commitTemplateFile, discardPreparedTemplateFile, prepareTemplateFileMove, prepareTemplateFileWorkspace, probeTemplateFileRestoration, rollbackTemplateFile, TemplateExportRolledBackError, TemplateFileMove, TemplateRollbackCapture, verifyTemplateBackups } from './templateFileTransaction';
+
+export class SplitTemplateExportCancelledError extends Error {}
+
+interface SplitTemplateExportOptions {
+  data: CocoData;
+  sourceDirectory: string;
+  targetDirectory: string;
+  enumFile?: string;
+  expectedEnumRevision?: TemplateFileRevision;
+  writeEnum?: (stagedFile: string, labels: string[]) => void;
+  onProgress?: (done: number, total: number) => void;
+  isCancelled?: () => boolean;
+  beforeCommit?: () => Promise<void>;
+}
+
+/** Resolve existing ancestors as well as the missing suffix, so symlink aliases cannot overlap sources. */
+function physicalPath(file: string): string {
+  let ancestor = path.resolve(file);
+  const suffix: string[] = [];
+  while (!fs.existsSync(ancestor)) {
+    const parent = path.dirname(ancestor);
+    if (parent === ancestor) break;
+    suffix.unshift(path.basename(ancestor));
+    ancestor = parent;
+  }
+  return path.join(fs.realpathSync(ancestor), ...suffix);
+}
+
+function within(directory: string, file: string): boolean {
+  const relative = path.relative(physicalPath(directory), physicalPath(file));
+  return relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`));
+}
+
+function existingCrops(directory: string): string[] {
+  if (!fs.existsSync(directory)) return [];
+  return fs.readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
+    if (entry.isDirectory()) return [];
+    if (!entry.isFile() || !parseSplitTemplateFilename(entry.name)) {
+      throw new Error(tr('Split template folder contains an unsupported file: {file}', { file: entry.name }));
+    }
+    return [entry.name];
+  }).sort();
+}
+
+function outputChanged(): Error {
+  return new Error(tr('The Split output changed during export. Retry after the other operation finishes.'));
+}
+
+function sourceVersion(stat: fs.BigIntStats): string {
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
+/** Read the validated inode, rejecting path redirects before touching its bytes. */
+function readSourceImage(source: string, resolved: string, expected: fs.BigIntStats, requestedRoot: string, sourceRoot: string): Buffer {
+  if (physicalPath(requestedRoot) !== sourceRoot || physicalPath(source) !== resolved) throw outputChanged();
+  const descriptor = fs.openSync(resolved, TEMPLATE_FILE_READ_FLAGS);
+  try {
+    const opened = fs.fstatSync(descriptor, { bigint: true });
+    if (!opened.isFile() || sourceVersion(opened) !== sourceVersion(expected)
+      || physicalPath(source) !== resolved || physicalPath(requestedRoot) !== sourceRoot) throw outputChanged();
+    const bytes = fs.readFileSync(descriptor);
+    const after = fs.fstatSync(descriptor, { bigint: true });
+    const current = fs.lstatSync(resolved, { bigint: true, throwIfNoEntry: false });
+    if (!current?.isFile() || sourceVersion(after) !== sourceVersion(expected) || sourceVersion(current) !== sourceVersion(expected)
+      || physicalPath(source) !== resolved || physicalPath(requestedRoot) !== sourceRoot) throw outputChanged();
+    return bytes;
+  } finally { fs.closeSync(descriptor); }
+}
+
+/** Stage every crop and the optional enum before replacing any existing published file. */
+export async function exportSplitTemplates(options: SplitTemplateExportOptions): Promise<void> {
+  const { data, sourceDirectory, targetDirectory: requestedDirectory, enumFile: requestedEnum, expectedEnumRevision, writeEnum, onProgress, isCancelled, beforeCommit } = options;
+  // Keep staging and cleanup anchored even if a requested alias is redirected while rendering.
+  const targetDirectory = physicalPath(requestedDirectory);
+  const enumFile = requestedEnum ? physicalPath(requestedEnum) : undefined;
+  const cancelled = () => {
+    if (isCancelled?.()) throw new SplitTemplateExportCancelledError();
+  };
+  const yieldToLoop = async () => { await new Promise<void>(resolve => setImmediate(resolve)); cancelled(); };
+  cancelled();
+  if (within(sourceDirectory, targetDirectory) || within(targetDirectory, sourceDirectory)) {
+    throw new Error(tr('Split template output must not overlap the annotation source folder.'));
+  }
+  if (enumFile && (within(targetDirectory, enumFile) || within(sourceDirectory, enumFile))) {
+    throw new Error(tr('Enum file must be outside the split template and annotation source folders.'));
+  }
+  const oldFiles = existingCrops(targetDirectory);
+  const oldRevisions = new Map(oldFiles.map(filename => [filename, readTemplateFileRevision(path.join(targetDirectory, filename))]));
+  const originalEnumRevision = requestedEnum && writeEnum ? expectedEnumRevision ?? readTemplateFileRevision(requestedEnum) : undefined;
+  if (requestedEnum && originalEnumRevision) requireEnumRevision(requestedEnum, originalEnumRevision);
+  const images = new Map(data.images.map(image => [image.id, image]));
+  const categories = new Map(data.categories.map(category => [category.id, category.name]));
+  const sourceRoot = physicalPath(sourceDirectory);
+  // Group by source so multiple annotations decode the same full-size screenshot only once.
+  const groups = new Map<string, { resolved: string; version: fs.BigIntStats; annotations: typeof data.annotations }>();
+  for (const annotation of data.annotations) {
+    const image = images.get(annotation.image_id);
+    if (!image || !categories.has(annotation.category_id)) {
+      throw new Error(tr('The annotation source is invalid. Fix the source file before saving or exporting.'));
+    }
+    const source = path.resolve(sourceDirectory, image.file_name);
+    if (!within(sourceDirectory, source) || !fs.existsSync(source)) {
+      throw new Error(tr('Could not read template source image: {file}', { file: image.file_name }));
+    }
+    let group = groups.get(source);
+    if (!group) {
+      const resolved = physicalPath(source);
+      const version = fs.lstatSync(resolved, { bigint: true });
+      if (!version.isFile()) throw new Error(tr('Could not read template source image: {file}', { file: image.file_name }));
+      group = { resolved, version, annotations: [] };
+      groups.set(source, group);
+    }
+    group.annotations.push(annotation);
+  }
+
+  fs.mkdirSync(targetDirectory, { recursive: true });
+  const stagingRoot = fs.mkdtempSync(path.join(targetDirectory, '.ok-toolkit-split-'));
+  const stagedDirectory = path.join(stagingRoot, 'new');
+  let enumStagingRoot: string | undefined;
+  let preserveStaging = false;
+  const workspaces = new Map<string, string>();
+  const moves: TemplateFileMove[] = [];
+  try {
+    fs.mkdirSync(stagedDirectory);
+    const seen = new Map<string, { filename: string; width: number; height: number }>();
+    const filenames = new Set<string>();
+    let completed = 0;
+    for (const [source, { resolved, version, annotations }] of groups) {
+      await yieldToLoop();
+      let decoded: ReturnType<typeof decodeRgba>;
+      let bytes: Buffer;
+      try {
+        bytes = readSourceImage(source, resolved, version, sourceDirectory, sourceRoot);
+      } catch {
+        throw new Error(tr('Could not read template source image: {file}', { file: path.basename(source) }));
+      }
+      requireUnorientedSplitImage(bytes);
+      try { decoded = decodeRgba(bytes); }
+      catch { throw new Error(tr('Could not read template source image: {file}', { file: path.basename(source) })); }
+      for (const annotation of annotations) {
+        await yieldToLoop();
+        const name = categories.get(annotation.category_id)!;
+        const [x, y, w, h] = annotation.bbox;
+        const [x1, y1, x2, y2] = [x, y, x + w, y + h].map(roundTemplateCoordinate);
+        if (!name || ![x, y, w, h, x1, y1, x2, y2].every(Number.isFinite)
+          || x1 < 0 || y1 < 0 || x2 > decoded.width || y2 > decoded.height || x2 <= x1 || y2 <= y1) {
+          throw new Error(tr('Invalid split template geometry: {name}', { name }));
+        }
+        const filename = `${name}_${decoded.width}x${decoded.height}_${x1}_${y1}.png`;
+        if (!parseSplitTemplateFilename(filename)) {
+          throw new Error(tr('Invalid split template filename: {file}', { file: filename }));
+        }
+        const width = x2 - x1;
+        const height = y2 - y1;
+        const pixels = Buffer.alloc(width * height * 4, 255);
+        if (!name.startsWith('box_')) {
+          for (let row = 0; row < height; row++) {
+            const offset = ((y1 + row) * decoded.width + x1) * 4;
+            decoded.rgba.copy(pixels, row * width * 4, offset, offset + width * 4);
+          }
+        }
+        // ok-script reads RGB, so alpha differences do not make distinct templates.
+        for (let alpha = 3; alpha < pixels.length; alpha += 4) pixels[alpha] = 255;
+        const previous = seen.get(name);
+        if (previous) {
+          if (previous.filename !== filename || previous.width !== width || previous.height !== height
+            || !decodeRgba(fs.readFileSync(path.join(stagedDirectory, filename))).rgba.equals(pixels)) {
+            throw new Error(tr('Multiple different split templates use the same name: {name}', { name }));
+          }
+        } else {
+          const folded = splitTemplateFilenameKey(filename);
+          if (filenames.has(folded)) {
+            throw new Error(tr('Split template filename collision: {name}', { name }));
+          }
+          const destination = path.join(targetDirectory, filename);
+          if (fs.existsSync(destination) && !fs.lstatSync(destination).isFile()) {
+            throw new Error(tr('Split template folder contains an unsupported file: {file}', { file: filename }));
+          }
+          filenames.add(folded);
+          seen.set(name, { filename, width, height });
+          fs.writeFileSync(path.join(stagedDirectory, filename), encodePngRgb(width, height, pixels));
+        }
+        onProgress?.(++completed, data.annotations.length);
+      }
+    }
+
+    let stagedEnum: string | undefined;
+    if (enumFile && writeEnum) {
+      fs.mkdirSync(path.dirname(enumFile), { recursive: true });
+      enumStagingRoot = fs.mkdtempSync(path.join(path.dirname(enumFile), '.ok-toolkit-enum-'));
+      stagedEnum = path.join(enumStagingRoot, 'new', path.basename(enumFile));
+      writeEnum(stagedEnum, [...seen.keys()].sort());
+    }
+    // Rendering yields to the IDE, so another editor may have changed the output since validation.
+    const currentFiles = existingCrops(targetDirectory);
+    if (currentFiles.length !== oldFiles.length || currentFiles.some((filename, index) =>
+      filename !== oldFiles[index])) {
+      throw outputChanged();
+    }
+    const newFiles = new Set([...seen.values()].map(entry => entry.filename));
+    const replacements = new Map<string, string>();
+    for (const filename of newFiles) {
+      if (oldRevisions.has(filename)) { replacements.set(filename, filename); continue; }
+      const current = readTemplateFileRevision(path.join(targetDirectory, filename));
+      if (!current.exists) continue;
+      // On case-insensitive filesystems the new spelling still names the old inode.
+      const original = oldFiles.find(old => {
+        const previous = oldRevisions.get(old)!;
+        return splitTemplateFilenameKey(old) === splitTemplateFilenameKey(filename) && previous.exists && previous.identity === current.identity;
+      });
+      if (original) replacements.set(original, filename);
+    }
+    for (const original of oldFiles) {
+      const replacement = replacements.get(original);
+      moves.push({
+        destination: path.join(targetDirectory, replacement ?? original), original: path.join(targetDirectory, original),
+        staged: replacement ? path.join(stagedDirectory, replacement) : undefined,
+        backup: path.join(stagingRoot, 'old', original), expected: oldRevisions.get(original)!, changed: outputChanged,
+      });
+    }
+    const replaced = new Set(replacements.values());
+    for (const filename of newFiles) if (!replaced.has(filename)) moves.push({
+      destination: path.join(targetDirectory, filename), staged: path.join(stagedDirectory, filename),
+      backup: path.join(stagingRoot, 'old', filename), expected: { exists: false }, changed: outputChanged,
+    });
+    if (enumFile && stagedEnum) moves.push({
+      destination: enumFile, staged: stagedEnum, backup: path.join(enumStagingRoot!, 'old', path.basename(enumFile)),
+      expected: originalEnumRevision!, changed: () => enumRevisionChanged(enumFile),
+    });
+    // Preflight every target filesystem before moving any published file.
+    for (const move of moves) {
+      const directory = path.dirname(move.destination);
+      if (!workspaces.has(directory)) workspaces.set(directory, prepareTemplateFileWorkspace(directory));
+    }
+    for (const move of moves) prepareTemplateFileMove(move, workspaces.get(path.dirname(move.destination))!);
+    for (const move of moves) {
+      if (move.expected.exists) probeTemplateFileRestoration(move.original ?? move.destination, workspaces.get(path.dirname(move.destination))!);
+    }
+    await beforeCommit?.();
+    cancelled();
+    if (physicalPath(requestedDirectory) !== targetDirectory) throw outputChanged();
+    if (requestedEnum && physicalPath(requestedEnum) !== enumFile) throw enumRevisionChanged(requestedEnum);
+    // Only short checks remain before capture; each captured backup is then fully hashed.
+    const readyFiles = existingCrops(targetDirectory);
+    if (readyFiles.length !== oldFiles.length || readyFiles.some((filename, index) => filename !== oldFiles[index])) throw outputChanged();
+    for (const move of moves) requireTemplateFileMetadata(move.original ?? move.destination, move.expected, move.changed);
+    try {
+      for (const move of moves) {
+        commitTemplateFile(move, workspaces.get(path.dirname(move.destination))!);
+      }
+      const publishedFiles = existingCrops(targetDirectory);
+      if (publishedFiles.length !== newFiles.size || publishedFiles.some(filename => !newFiles.has(filename))) throw outputChanged();
+    } catch (error) {
+      const rollbackErrors: string[] = [];
+      const retained: TemplateRollbackCapture[] = [];
+      for (const move of [...moves].reverse()) {
+        try {
+          const captured = rollbackTemplateFile(move, workspaces.get(path.dirname(move.destination))!);
+          if (captured) retained.push(captured);
+        }
+        catch (rollbackError) { rollbackErrors.push(String(rollbackError)); }
+      }
+      if (rollbackErrors.length) {
+        preserveStaging = true;
+        throw new Error(tr('Split export rollback failed; backups remain at {paths}: {error}', {
+          paths: [stagingRoot, enumStagingRoot, ...workspaces.values()].filter(Boolean).join(', '),
+          error: [...rollbackErrors, ...retained.map(item => `${item.file} → ${item.captured}`)].join('; '),
+        }));
+      }
+      if (retained.length) {
+        preserveStaging = true;
+        throw new TemplateExportRolledBackError(retained, error);
+      }
+      throw error;
+    }
+    // The new output is already installed. An old open descriptor can still edit a backup;
+    // preserve detected changes here instead of rolling published output back over them.
+    try {
+      verifyTemplateBackups(moves.filter(move => move.hadOriginal).map(move => ({ file: move.backup, expected: move.expected })),
+        [stagingRoot, enumStagingRoot, ...workspaces.values()].filter((value): value is string => value !== undefined));
+    } catch (error) { preserveStaging = true; throw error; }
+  } finally {
+    for (const move of moves) discardPreparedTemplateFile(move);
+    if (!preserveStaging) {
+      try { fs.rmSync(stagingRoot, { recursive: true, force: true }); } catch { /* Keep the export result. */ }
+      if (enumStagingRoot) {
+        try { fs.rmSync(enumStagingRoot, { recursive: true, force: true }); } catch { /* Keep the export result. */ }
+      }
+      for (const workspace of workspaces.values()) {
+        try { fs.rmSync(workspace, { recursive: true, force: true }); } catch { /* Keep the export result. */ }
+      }
+    }
+  }
+}

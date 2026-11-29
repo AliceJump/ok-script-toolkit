@@ -11,8 +11,9 @@
  *  - 内容未变时仍命中同一份缓存（不能误判为失效）
  *  - 内存 data URL 缓存同样按内容 hash 隔离
  *  - 图片被替换后 removeTemplateThumbFile 删掉的是「改动前」那份
- *  - purgeLegacyThumbFiles 只清旧命名（t_/a_），保留新命名（t2_/a2_）
+ *  - purgeLegacyThumbFiles 清理 t_/a_ 与旧解码器 t2_/a2_，保留当前 t3_/a3_
  *  - worker 落盘的文件名与主线程按内容 hash 算出的名字一致
+ *  - worker 实际消息入口保留 Adam7 / 16-bit / palette / tRNS 像素，拒绝损坏 CRC
  *
  * out/pngCrop.js 经 featureData 间接依赖 vscode（扩展宿主注入的模块），
  * Node 下 require 不到，这里做一个空壳桩顶上；被测函数只用 fs/path/crypto。
@@ -23,6 +24,7 @@ const path = require('path');
 
 const Module = require('module');
 const { makeTmpDir } = require('./test-tmp');
+const { pngWorkerFixtures, corruptPixelCrc, workerMessage } = require('./worker-image-fixtures');
 const stubDir = makeTmpDir('ok-vscode-stub');
 const VSCODE_STUB = path.join(stubDir, 'vscode.js');
 fs.writeFileSync(VSCODE_STUB, 'module.exports = {};\n');
@@ -110,22 +112,26 @@ async function main() {
   pngCrop.removeTemplateThumbFile(imgA, BBOX, thumbDir);
   assert.ok(!fs.existsSync(fileBeforeReplace), '旧内容对应的缩略图应被删除');
 
-  /* ---- 6. 旧命名清理只针对 t_/a_ ---- */
+  /* ---- 6. 清理旧命名及旧解码器缓存 ---- */
   const legacyDir = path.join(tmpRoot, 'legacy');
   fs.mkdirSync(path.join(legacyDir, 'assets'), { recursive: true });
   fs.mkdirSync(path.join(legacyDir, 'annotated'), { recursive: true });
   const files = {
     legacyThumb: path.join(legacyDir, 'assets', 't_0123456789abcdef.png'),
-    modernThumb: path.join(legacyDir, 'assets', 't2_0123456789abcdef.png'),
+    previousThumb: path.join(legacyDir, 'assets', 't2_0123456789abcdef.png'),
+    modernThumb: path.join(legacyDir, 'assets', 't3_0123456789abcdef.png'),
     legacyAnn: path.join(legacyDir, 'annotated', 'a_0123456789abcdef.png'),
-    modernAnn: path.join(legacyDir, 'annotated', 'a2_0123456789abcdef.png'),
+    previousAnn: path.join(legacyDir, 'annotated', 'a2_0123456789abcdef.png'),
+    modernAnn: path.join(legacyDir, 'annotated', 'a3_0123456789abcdef.png'),
   };
   for (const f of Object.values(files)) fs.writeFileSync(f, 'x');
   pngCrop.purgeLegacyThumbFiles(legacyDir);
   assert.ok(!fs.existsSync(files.legacyThumb), '旧 t_ 缩略图应被清理');
   assert.ok(!fs.existsSync(files.legacyAnn), '旧 a_ 标注图应被清理');
-  assert.ok(fs.existsSync(files.modernThumb), '新 t2_ 缩略图必须保留');
-  assert.ok(fs.existsSync(files.modernAnn), '新 a2_ 标注图必须保留');
+  assert.ok(!fs.existsSync(files.previousThumb), '旧解码器的 t2_ 缩略图应被清理');
+  assert.ok(fs.existsSync(files.modernThumb), '当前 t3_ 缩略图必须保留');
+  assert.ok(!fs.existsSync(files.previousAnn), '旧解码器的 a2_ 标注图应被清理');
+  assert.ok(fs.existsSync(files.modernAnn), '当前 a3_ 标注图必须保留');
 
   /* ---- 7. worker 落盘文件名必须与主线程一致 ---- */
   pngCrop.initCropWorkerPool(root, 1);
@@ -144,6 +150,48 @@ async function main() {
   } finally {
     pngCrop.disposeCropWorkerPool();
   }
+
+  // Direct messages guarantee these cases exercise the worker, not the synchronous cache-miss fallback.
+  for (const image of pngWorkerFixtures()) {
+    const imagePath = path.join(tmpRoot, 'worker-formats', `${image.name}.png`);
+    fs.mkdirSync(path.dirname(imagePath), { recursive: true });
+    fs.writeFileSync(imagePath, image.bytes);
+    const bbox = [0, 0, image.width, image.height];
+    const currentCache = pngCrop.templateThumbFilePath(imagePath, bbox, path.join(thumbDir, 'worker-formats'), image.height);
+    const oldCache = path.join(thumbDir, 'worker-formats', path.basename(currentCache).replace(/^t3_/, 't2_'));
+    fs.mkdirSync(path.dirname(oldCache), { recursive: true });
+    fs.writeFileSync(oldCache, 'obsolete decoder cache');
+    const reply = await workerMessage(path.join(root, 'out', 'pngCropWorker.js'), {
+      id: image.name, imagePath, bboxes: [{ bbox, targetHeight: image.height }],
+      thumbDir: path.join(thumbDir, 'worker-formats'),
+    });
+    assert.ok(!reply.error, `${image.name}: ${reply.error}`);
+    assert.strictEqual(reply.results.length, 1, `${image.name}: the actual worker returns a crop`);
+    assert.strictEqual(reply.results[0].fromDisk, false, `${image.name}: the worker decoded these pixels`);
+    const workerBytes = fs.readFileSync(reply.results[0].filePath);
+    const workerImage = pngCrop.decodeRgba(workerBytes);
+    assert.deepStrictEqual([workerImage.width, workerImage.height], [image.width, image.height]);
+    assert.deepStrictEqual(workerImage.rgba, image.expected, `${image.name}: worker output preserves the source samples`);
+    const inlineUrl = pngCrop.cropTemplateToDataUrlCached(imagePath, bbox, image.height);
+    assert.ok(inlineUrl);
+    assert.deepStrictEqual(workerBytes, Buffer.from(inlineUrl.split(',')[1], 'base64'),
+      `${image.name}: worker and synchronous crop pixels and encoding agree`);
+    const cachedReply = await workerMessage(path.join(root, 'out', 'pngCropWorker.js'), {
+      id: `${image.name}-cached`, imagePath, bboxes: [{ bbox, targetHeight: image.height }],
+      thumbDir: path.join(thumbDir, 'worker-formats'),
+    });
+    assert.strictEqual(cachedReply.results[0].fromDisk, true, 'the same current decoder version still reuses disk output');
+    assert.match(path.basename(reply.results[0].filePath), /^t3_/);
+  }
+  const corruptPath = path.join(tmpRoot, 'worker-formats', 'bad-pixel-crc.png');
+  fs.writeFileSync(corruptPath, corruptPixelCrc(solidPng(8, RED)));
+  const corruptReply = await workerMessage(path.join(root, 'out', 'pngCropWorker.js'), {
+    id: 'crc', imagePath: corruptPath, bboxes: [{ bbox: BBOX, targetHeight: 8 }],
+    thumbDir: path.join(thumbDir, 'worker-formats'),
+  });
+  assert.ok(corruptReply.error, 'the worker reports a damaged CRC instead of caching invalid pixels');
+  assert.deepStrictEqual(corruptReply.results, []);
+  console.log('ok  thumbnail worker PNG pixels: Adam7 / 16-bit / palette / tRNS + CRC rejection');
 
   /* ---- 8. 模板目录名可配：来源判定必须跟着注入值走 ---- */
   //

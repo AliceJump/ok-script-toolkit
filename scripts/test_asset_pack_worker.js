@@ -8,6 +8,7 @@
  *  4. renderPagesViaPool：并行完成 + 进度回调单调递增至 total
  *  5. 取消：cancelled() => true 抛 AssetPackCancelledError
  *  6. 池未初始化/已销毁：抛 AssetPackUnavailableError（调用方据此回退内联）
+ *  7. Adam7 / 16-bit / palette / tRNS 像素与主线程一致，损坏 CRC 的来源被跳过
  *
  * 运行：node scripts/test_asset_pack_worker.js（需先 npm run compile）
  */
@@ -17,10 +18,12 @@ const path = require('path');
 const zlib = require('zlib');
 const { Worker } = require('worker_threads');
 const { makeTmpDir } = require('./test-tmp');
+const { pngWorkerFixtures, corruptPixelCrc, workerMessage } = require('./worker-image-fixtures');
 
 const ROOT = path.join(__dirname, '..');
 const OUT = path.join(ROOT, 'out');
 const assetPack = require(path.join(OUT, 'assetPack.js'));
+const { decodeRgba } = require(path.join(OUT, 'imageDecode.js'));
 
 /* ---------- 测试用 PNG 编解码（RGB 8-bit，与 src/pngCrop.ts 语义一致） ---------- */
 
@@ -165,6 +168,34 @@ async function main() {
   const whitePage = decodeRgbPng(fs.readFileSync(missingPageOut));
   assert.deepStrictEqual(whitePage.px(3, 3), [255, 255, 255], '缺失源的 page 保持白底');
   console.log('ok  worker 直连回包协议（bytes/skipped/白底降级）');
+
+  /* -- 7. 真实 worker 消息入口不能绕开主线程完整 PNG 解码 -- */
+  for (const image of pngWorkerFixtures()) {
+    const imagePath = path.join(tmp, `${image.name}.png`);
+    const outPath = path.join(tmp, `${image.name}-packed.png`);
+    fs.writeFileSync(imagePath, image.bytes);
+    const inline = decodeRgba(image.bytes);
+    assert.deepStrictEqual(inline.rgba, image.expected, `${image.name}: reference samples match the inline decoder`);
+    const reply = await workerMessage(path.join(OUT, 'assetPackWorker.js'), {
+      id: image.name, W: image.width, H: image.height, outPath,
+      sources: [{ imagePath, rects: [[0, 0, image.width, image.height]] }],
+    });
+    assert.ok(!reply.error, `${image.name}: ${reply.error}`);
+    assert.deepStrictEqual(reply.skipped, [], `${image.name}: a valid PNG must not become an empty Packed page`);
+    assert.deepStrictEqual(fs.readFileSync(outPath), referenceEncodePngRgb(image.width, image.height, inline.rgba),
+      `${image.name}: worker pixels and RGB encoding match the inline path, including RGB beneath transparent alpha`);
+  }
+  const corruptPath = path.join(tmp, 'bad-pixel-crc.png');
+  const corruptOut = path.join(tmp, 'bad-pixel-crc-packed.png');
+  fs.writeFileSync(corruptPath, corruptPixelCrc(makeRgbPng(3, 2, () => [12, 34, 56])));
+  const corruptReply = await workerMessage(path.join(OUT, 'assetPackWorker.js'), {
+    id: 'crc', W: 3, H: 2, outPath: corruptOut,
+    sources: [{ imagePath: corruptPath, rects: [[0, 0, 3, 2]] }],
+  });
+  assert.ok(!corruptReply.error, 'source decode failures keep the existing Packed skip protocol');
+  assert.deepStrictEqual(corruptReply.skipped, [path.basename(corruptPath)]);
+  assert.deepStrictEqual(fs.readFileSync(corruptOut), referenceEncodePngRgb(3, 2, Buffer.alloc(3 * 2 * 4, 255)));
+  console.log('ok  worker PNG 像素一致：Adam7 / 16-bit / palette / tRNS + CRC 失败降级');
 
   /* -- 1/2/4. 池化渲染：字节级对齐 + 粘贴/裁剪正确性 + 进度 -- */
   assetPack.initAssetPackPool(ROOT, 2);

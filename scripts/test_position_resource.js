@@ -329,6 +329,117 @@ function makePublishFixture() {
   }
 }
 
+// A final gate may create a file after the initial overwrite check.
+for (const [relativeTarget, overwrite, expected] of [
+  ['generated/late.json', false, false],
+  ['generated/late.json', true, true],
+  [publishStore.DEFAULT_POSITION_JSON, false, true],
+]) {
+  const { root, directory } = makePublishFixture();
+  const target = path.join(root, relativeTarget);
+  const manual = '{"external":true}\n';
+  let gates = 0;
+  try {
+    const result = publishStore.publishPositionJson(root, directory, { rect: true, point: true }, relativeTarget, overwrite, files => {
+      gates++;
+      assert.deepStrictEqual(files, [target]);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, manual);
+      return true;
+    });
+    assert.strictEqual(gates, 1);
+    assert.strictEqual(result.ok, expected);
+    if (expected) {
+      assert.deepStrictEqual(result.errors, []);
+      assert.strictEqual(JSON.parse(fs.readFileSync(target, 'utf8')).positions.length, 2);
+    } else {
+      assert.deepStrictEqual(result.errors, ['manual']);
+      assert.deepStrictEqual(result.files, []);
+      assert.deepStrictEqual(result.protectedFiles, [target]);
+      assert.strictEqual(fs.readFileSync(target, 'utf8'), manual);
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}
+
+for (const changedName of ['ScreenRatio.py', 'PositionMap.py']) for (const initiallyGenerated of [false, true]) {
+  const { root, directory } = makePublishFixture();
+  const outputDir = path.join(root, 'generated');
+  const changed = path.join(outputDir, changedName);
+  const sibling = path.join(outputDir, changedName === 'ScreenRatio.py' ? 'PositionMap.py' : 'ScreenRatio.py');
+  const oldGenerated = `${publishStore.GENERATED_MARKER}\n# existing generated content\n`;
+  const manual = '# external handwritten content\n';
+  let gates = 0;
+  try {
+    fs.mkdirSync(outputDir);
+    fs.writeFileSync(sibling, oldGenerated);
+    if (initiallyGenerated) fs.writeFileSync(changed, oldGenerated);
+    const result = publishStore.publishPositionPython(root, directory, { rect: true, point: true }, 'generated', false, () => {
+      gates++;
+      fs.writeFileSync(changed, manual);
+      return true;
+    });
+    assert.strictEqual(gates, 1);
+    assert.strictEqual(result.ok, false);
+    assert.deepStrictEqual(result.errors, ['manual']);
+    assert.deepStrictEqual(result.files, []);
+    assert.deepStrictEqual(result.protectedFiles, [changed]);
+    assert.strictEqual(fs.readFileSync(changed, 'utf8'), manual);
+    assert.strictEqual(fs.readFileSync(sibling, 'utf8'), oldGenerated, 'neither Python output is written before confirmation');
+    const confirmed = publishStore.publishPositionPython(root, directory, { rect: true, point: true }, 'generated', true);
+    assert.strictEqual(confirmed.ok, true);
+    assert(fs.readFileSync(changed, 'utf8').startsWith(publishStore.GENERATED_MARKER));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}
+
+for (const confirmedName of ['ScreenRatio.py', 'PositionMap.py']) {
+  const { root, directory } = makePublishFixture();
+  const outputDir = path.join(root, 'confirmed-python');
+  const confirmedFile = path.join(outputDir, confirmedName);
+  const sibling = path.join(outputDir, confirmedName === 'ScreenRatio.py' ? 'PositionMap.py' : 'ScreenRatio.py');
+  const confirmedText = '# confirmed handwritten file\n', siblingText = '# new unconfirmed sibling\n';
+  const options = { rect: true, point: true, jsonTarget: 'unused.json', pythonTargetDir: 'confirmed-python',
+    confirmedManualFiles: [confirmedFile] };
+  try {
+    fs.mkdirSync(outputDir);
+    fs.writeFileSync(confirmedFile, confirmedText);
+    let gates = 0;
+    const blocked = publishStore.publishPositionsByFormat(root, directory, 'python', options, () => {
+      gates++;
+      fs.writeFileSync(sibling, siblingText);
+      return true;
+    });
+    assert.strictEqual(gates, 1, 'the approved file does not prevent reaching the final gate');
+    assert.strictEqual(blocked.ok, false);
+    assert.deepStrictEqual(blocked.errors, ['manual']);
+    assert.deepStrictEqual(blocked.protectedFiles, [sibling], 'the final scan reports only unconfirmed conflicts');
+    assert.strictEqual(fs.readFileSync(confirmedFile, 'utf8'), confirmedText);
+    assert.strictEqual(fs.readFileSync(sibling, 'utf8'), siblingText);
+    const allowed = publishStore.publishPositionsByFormat(root, directory, 'python', {
+      ...options, confirmedManualFiles: [confirmedFile, sibling],
+    });
+    assert.strictEqual(allowed.ok, true, 'confirmations accumulate across retries');
+    assert(fs.readFileSync(confirmedFile, 'utf8').startsWith(publishStore.GENERATED_MARKER));
+    assert(fs.readFileSync(sibling, 'utf8').startsWith(publishStore.GENERATED_MARKER));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}
+
+{
+  const { root, directory } = makePublishFixture();
+  try {
+    const result = publishStore.publishPositionsByFormat(root, directory, 'python', {
+      rect: true, point: true, jsonTarget: 'unused.json', pythonTargetDir: 'explicit-python', overwriteManual: true,
+    }, files => {
+      for (const file of files) {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, '# handwritten file created by the final gate\n');
+      }
+      return true;
+    });
+    assert.strictEqual(result.ok, true, 'direct explicit boolean approval retains its broad overwrite contract');
+    for (const file of result.files) assert(fs.readFileSync(file, 'utf8').startsWith(publishStore.GENERATED_MARKER));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}
+
 // The only user-facing Publish entry is in the original-image/annotation panel.
 // It must expose all three resource types as a multi-select; Resource Preview is preview-only.
 {
@@ -346,8 +457,8 @@ function makePublishFixture() {
   assert(host.includes("positionPublishTargetSetting('json', folderUri, root)"));
   const prepareTemplate = host.indexOf('await this.prepareTemplatePublish()');
   const preparePosition = host.indexOf('await this.preparePositionPublish(positionSelection)');
-  const executePosition = host.indexOf('await this.executePositionPublish(positionPlan)');
-  const executeTemplate = host.indexOf('await this.executeTemplatePublish(templatePlan)');
+  const executePosition = host.indexOf('await this.executePositionPublish(positionPlan');
+  const executeTemplate = host.indexOf('await this.executeTemplatePublish(templatePlan');
   assert(prepareTemplate >= 0 && preparePosition > prepareTemplate, 'unified publish gathers Template then Position plans before execution');
   assert(executePosition > preparePosition && executeTemplate > executePosition, 'unified publish executes only after both plans are gathered');
   assert(assetHtml.includes('id="saveBtn">Publish</button>'));

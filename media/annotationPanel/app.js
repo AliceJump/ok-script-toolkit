@@ -1153,7 +1153,9 @@
 
     function focusResource() {
       if (!msg.focusName || !img) return;
-      const index = annotations.findIndex(ann => ann.category === msg.focusName);
+      const matches = annotations.map((ann, index) => ann.category === msg.focusName &&
+        (msg.focusAnnotationId === undefined || ann.id === msg.focusAnnotationId) ? index : -1).filter(index => index >= 0);
+      const index = msg.focusAnnotationId !== undefined && matches.length !== 1 ? -1 : (matches[0] ?? -1);
       if (index < 0) return;
       const ann = annotations[index];
       hiddenSet().delete(ann.category);

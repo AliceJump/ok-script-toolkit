@@ -85,6 +85,7 @@ PyCharm / IntelliJ IDEA 用户请装 JetBrains 版：[ok-script Toolkit for JetB
 - **模板代码提示**：输入 `fL.` 或 `FeatureList.` 补全模板名称并显示尺寸，悬停显示缩略图预览、尺寸和来源信息。
 - 也可通过命令 **ok-script 工具箱: 在编辑器中打开模板面板** 在编辑器区打开更大的网格视图。
 - 支持侧边栏（模板面板和模板素材两个视图）和编辑器大窗口两种浏览方式。
+- **拆分模板导出**：发布 Template 时可选「拆分模板（推荐）」或原有 COCO 合图。拆分输出到 `assets/templates` 或 `ok_tasks/assets/templates`，每个模板一张 PNG，文件名保存原图尺寸与坐标，与 ok-script 的 Split 格式一致。原图和源 COCO 保留供继续标注、反查及编辑。详见 [模板导出与原图定位](docs/template-export.md)。
 - **交换标注**：在模板素材面板（标注管理）里，缩略图卡片右下角的 **⇄** 按钮可以把这张图与同一列表内另一张图的标注**整套互换** —— 修"标错了图 / 图片顺序反了"用。选择目标时按缩略图挑（模板名多是数字序号，光看名字选不出来）。两张图尺寸不同时，框坐标会**按比例缩放**，并在确认框里写明缩放前后的尺寸；交换是整体写盘、**不可撤销**的，所以落盘前一定会先确认。
 
 ```python
@@ -174,8 +175,10 @@ self.wait_click_feature(feature=fL.give_gift, time_out=10)
 | `i18n/<locale>/LC_MESSAGES/*.po` | gettext PO 数据（`okScriptToolkit.enablePoData` 控制，默认开启） |
 | `assets/coco_annotations.json` | 模板名称、原图和 `bbox` |
 | `assets/images/*.png` | 模板预览使用的原图 |
+| `assets/templates/*.png` | 拆分运行时模板；支持 `config.py` 中的 `template_matching.template_folder` 覆盖路径 |
 | `ok_tasks/assets/coco_annotations.json` | 可选，存在时一并读取 |
 | `ok_tasks/assets/images/*.png` | 可选，存在时一并读取 |
+| `ok_tasks/assets/templates/*.png` | 自定义脚本的拆分模板；同来源的拆分图优先于 COCO |
 | `src/data/effects.py` | 技能效果 ID 数据源（`EffectType` 枚举 + `EFFECT_DESCRIPTIONS` 中文描述） |
 | `assets/lang/effect_names.json` | 角色技能管理面板中的效果本地化名称；缺失时回退到效果描述和原始 ID |
 
