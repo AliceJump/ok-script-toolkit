@@ -13,7 +13,7 @@ export function resolveTemplatePhysicalPath(file: string): string {
     suffix.unshift(path.basename(ancestor));
     ancestor = parent;
   }
-  return path.join(fs.realpathSync(ancestor), ...suffix);
+  return path.join(fs.realpathSync.native(ancestor), ...suffix);
 }
 
 /** Find links in a replaced directory even when an outside alias points through them. */
@@ -30,11 +30,11 @@ export function templatePathLinkInside(file: string, directory: string): string 
     const stat = fs.lstatSync(entry, { throwIfNoEntry: false });
     if (!stat) return undefined;
     if (stat.isSymbolicLink()) {
-      const physicalEntry = path.join(fs.realpathSync(path.dirname(entry)), path.basename(entry));
+      const physicalEntry = path.join(fs.realpathSync.native(path.dirname(entry)), path.basename(entry));
       const relative = path.relative(directory, physicalEntry);
       if (relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))) return physicalEntry;
       // Let the platform report a cycle instead of following it indefinitely ourselves.
-      if (visited.has(physicalEntry)) fs.realpathSync(entry);
+      if (visited.has(physicalEntry)) fs.realpathSync.native(entry);
       visited.add(physicalEntry);
       const target = fs.readlinkSync(entry);
       const targetRoot = path.isAbsolute(target) ? path.parse(target).root : '';

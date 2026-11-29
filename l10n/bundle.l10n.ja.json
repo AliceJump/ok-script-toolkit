@@ -307,5 +307,6 @@
   "Change export format…": "エクスポート形式を変更…",
   "The position output conflicts with an active Split template folder: {path}. Choose a different position output path.": "位置データの出力先が有効な Split テンプレートフォルダーと競合しています：{path}。別の位置データ出力先を選択してください。",
   "The runtime template configuration could not be read. Fix the interpreter or configuration before publishing templates and positions together.": "実行時のテンプレート設定を読み取れませんでした。テンプレートと位置データをまとめて公開する前に、インタープリターまたは設定を修正してください。",
-  "The position output {position} conflicts with the template output {template}. Choose different output paths.": "位置データの出力先 {position} がテンプレートの出力先 {template} と競合しています。別の出力先を選択してください。"
+  "The position output {position} conflicts with the template output {template}. Choose different output paths.": "位置データの出力先 {position} がテンプレートの出力先 {template} と競合しています。別の出力先を選択してください。",
+  "Main Split template folder could not be determined statically from config.py. Use a literal path or a supported static path expression.": "config.py からメインプロジェクトの Split テンプレートフォルダーを静的に特定できません。パスのリテラルまたは対応する静的パス式を使用してください。"
 }

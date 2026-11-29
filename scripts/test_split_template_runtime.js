@@ -25,6 +25,7 @@ const { resolveSplitFeatureFolders } = require('../out/splitFeaturePathPure');
 const { parseSplitTemplateFilename } = require('../out/splitTemplateFormat');
 let configuredFolder;
 let declared = false;
+let folderResolved = true;
 let preferredCoco;
 const mainCoco = path.join(root, 'assets/coco_annotations.json');
 const customCoco = path.join(customRoot, 'assets/coco_annotations.json');
@@ -48,7 +49,7 @@ const featuresModule = load('featureData', {
   './cocoFeaturePath': {
     cocoFeatureFiles: () => (preferredCoco && fs.existsSync(preferredCoco) ? [preferredCoco] : [mainCoco, customCoco]).filter(file => fs.existsSync(file)),
     cocoFeaturePlan: () => ({ preferred: preferredCoco }),
-    splitFeatureFolders: project => resolveSplitFeatureFolders(project, configuredFolder, declared),
+    splitFeatureFolders: project => resolveSplitFeatureFolders(project, configuredFolder, declared, folderResolved),
   },
 });
 const png = load('pngCrop', { './featureData': featuresModule });
@@ -116,11 +117,16 @@ function writeCoco(file, imageFile, names, bbox = [10, 20, 4, 5]) {
 }
 try {
   assert.deepStrictEqual(resolveSplitFeatureFolders(root), {
-    main: path.join(root, 'assets/templates'), custom: path.join(customRoot, 'assets/templates'),
+    main: path.join(root, 'assets/templates'), custom: path.join(customRoot, 'assets/templates'), mainResolved: true,
   });
   assert.strictEqual(resolveSplitFeatureFolders(root, null, true).main, undefined);
   assert.strictEqual(resolveSplitFeatureFolders(root, null, false).main, path.join(root, 'assets/templates'));
   assert.strictEqual(resolveSplitFeatureFolders(root, 'runtime/crops', true).main, path.join(root, 'runtime/crops'));
+  for (const declared of [false, true]) {
+    assert.deepStrictEqual(resolveSplitFeatureFolders(root, null, declared, false), {
+      main: undefined, custom: path.join(customRoot, 'assets/templates'), mainResolved: false,
+    }, 'an unknown source cannot fall back to the default or disable the known custom source');
+  }
 
   const mainSplit = path.join(root, 'assets/templates/button_100x80_10_20.png');
   const customSplit = path.join(customRoot, 'assets/templates/button_100x80_40_30.png');
@@ -263,6 +269,22 @@ try {
   fs.writeFileSync(unreadable, 'not an image');
   assert.throws(() => readSplitTemplateSource(mainFolder), /Could not read.*broken/);
   fs.unlinkSync(unreadable);
+
+  const warningsBeforeUnknown = warnings.length;
+  configuredFolder = null; declared = true; folderResolved = false;
+  data.refresh(true);
+  assert.strictEqual(data.entry('button').imagePath, path.join(root, 'assets/images/1.png'),
+    'an unknown main Split folder preserves main COCO fallback');
+  assert.strictEqual(data.entry('main_only'), undefined, 'unknown is never interpreted as the default Split folder');
+  assert.strictEqual(data.entry('custom_only').imagePath, customOnly, 'the known custom Split source remains available');
+  assert.strictEqual(warnings.length, warningsBeforeUnknown + 1);
+  assert(warnings.at(-1).includes('could not be determined statically'));
+  data.refresh(true);
+  assert.strictEqual(warnings.length, warningsBeforeUnknown + 1, 'unchanged unknown configuration warns only once');
+  configuredFolder = undefined; declared = false; folderResolved = true;
+  data.refresh(true);
+  assert.strictEqual(data.entry('button').imagePath, mainSplit, 'a known omitted field restores the framework default');
+  assert.strictEqual(data.entry('main_only').imagePath, mainOnly);
 
   const validPixels = fs.readFileSync(mainSplit);
   const idatOffset = validPixels.indexOf(Buffer.from('IDAT'));

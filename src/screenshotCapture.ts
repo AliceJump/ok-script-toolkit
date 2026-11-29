@@ -36,6 +36,8 @@ export interface WindowConfig {
   /** Split runtime source. Explicit null disables the main project's source. */
   templateFolder?: string | null;
   templateFolderDeclared?: boolean;
+  /** False when static analysis cannot determine the main Split source. */
+  templateFolderResolved?: boolean;
   /** Project template tab's enum module path, without a required .py suffix. */
   labelEnumRelativePath?: string;
 }
@@ -52,6 +54,7 @@ interface ProbeWindowConfigResult {
   coco_feature_json?: string | null;
   template_folder?: string | null;
   template_folder_declared?: boolean;
+  template_folder_resolved?: boolean;
   label_enum_relative_path?: string | null;
 }
 
@@ -62,6 +65,7 @@ function windowConfigFromProbe(parsed: ProbeWindowConfigResult | undefined): Win
     cocoFeatureJson: parsed.coco_feature_json ?? undefined,
     templateFolder: parsed.template_folder,
     templateFolderDeclared: parsed.template_folder_declared === true,
+    templateFolderResolved: parsed.template_folder_resolved !== false,
     labelEnumRelativePath: parsed.label_enum_relative_path ?? undefined,
   };
 }

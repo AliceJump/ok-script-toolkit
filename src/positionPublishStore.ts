@@ -241,6 +241,9 @@ export function publishPositionJson(
     return { ok: false, errors: ['manual'], files: [], protectedFiles: [target] };
   }
   if (beforeWrite && !beforeWrite([target])) return { ok: false, errors: ['target'], files: [] };
+  if (positionJsonRequiresOverwriteConfirmation(relativeTarget, fs.existsSync(target)) && !overwriteExisting) {
+    return { ok: false, errors: ['manual'], files: [], protectedFiles: [target] };
+  }
   try {
     atomicWrite(target, serializePositionJson(projected.file));
     return { ok: true, errors: [], files: [target] };
@@ -271,6 +274,10 @@ export function publishPositionPython(
     return { ok: false, errors: ['manual'], files: [], protectedFiles };
   }
   if (beforeWrite && !beforeWrite([ratioFile, mapFile])) return { ok: false, errors: ['target'], files: [] };
+  const currentProtectedFiles = [ratioFile, mapFile].filter(file => !isGeneratedPython(file));
+  if (currentProtectedFiles.length && !overwriteManual) {
+    return { ok: false, errors: ['manual'], files: [], protectedFiles: currentProtectedFiles };
+  }
 
   let ratioBefore: FileSnapshot;
   let mapBefore: FileSnapshot;

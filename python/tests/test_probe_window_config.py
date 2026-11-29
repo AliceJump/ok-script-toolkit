@@ -195,7 +195,8 @@ for expression in (
     'str(os.path.join("assets", runtime_path))',
 ):
     result = probe('config = {"template_matching": {"template_folder": ' + expression + '}}\n')
-    check(result.get("template_folder") is None and result.get("template_folder_declared") is False,
+    check(result.get("template_folder") is None and result.get("template_folder_declared") is True
+          and result.get("template_folder_resolved") is False,
           f"动态或无效 pathlib 参数不被误认成静态目录：{expression}")
 
 with_variable = probe(
@@ -223,17 +224,51 @@ check(enum_variable.get("label_enum_relative_path") is None, "无法静态求值
 split_path = probe('config = {"template_matching": {"template_folder": os.path.join("assets", "templates")}}\n')
 check(split_path.get("template_folder") == "assets/templates", "Split 运行时目录支持 join 写法")
 check(split_path.get("template_folder_declared") is True, "能静态解析的 Split 路径属于显式声明")
+check(split_path.get("template_folder_resolved") is True, "静态路径具有明确的已解析状态")
 split_disabled = probe('config = {"template_matching": {"template_folder": None}}\n')
-check(split_disabled.get("template_folder") is None and split_disabled.get("template_folder_declared") is True,
+check(split_disabled.get("template_folder") is None and split_disabled.get("template_folder_declared") is True
+      and split_disabled.get("template_folder_resolved") is True,
       "显式 None 保留为禁用主项目 Split，而不是退回默认目录")
-check(absent.get("template_folder_declared") is False, "没有声明 Split 时由框架默认目录兜底")
-split_dynamic = probe('config = {"template_matching": {"template_folder": runtime_path}}\n')
-check(split_dynamic.get("template_folder_declared") is False, "无法静态求值不误判成显式禁用")
+split_empty = probe('config = {"template_matching": {"template_folder": ""}}\n')
+check(split_empty.get("template_folder") == "" and split_empty.get("template_folder_declared") is True
+      and split_empty.get("template_folder_resolved") is True, "显式空串仍是已知禁用")
+check(absent.get("template_folder_declared") is False and absent.get("template_folder_resolved") is True,
+      "没有声明 Split 时才由框架默认目录兜底")
+split_dynamic = probe('runtime_path = "assets/images"\n'
+                      'raise RuntimeError("the probe must not execute config.py")\n'
+                      'config = {"windows": {"exe": ["game.exe"]}, "template_matching": '
+                      '{"template_folder": runtime_path, "coco_feature_json": "data/coco.json"}}\n')
+check(split_dynamic.get("ok") is True and split_dynamic.get("template_folder_declared") is True
+      and split_dynamic.get("template_folder_resolved") is False and split_dynamic.get("template_folder") is None,
+      "已声明的变量目录明确未知，不执行配置，也不误判为默认或禁用")
+check(split_dynamic.get("exe") == ["game.exe"] and split_dynamic.get("coco_feature_json") == "data/coco.json",
+      "未知 Split 目录保留有效窗口与 COCO 信息")
+for config in (
+    '{"template_matching": runtime_matching}',
+    '{"template_matching": {**runtime_matching}}',
+    '{"template_matching": {"template_folder": None, **runtime_matching}}',
+    '{"template_matching": {runtime_key: "runtime/templates"}}',
+    '{"template_matching": {"template_folder": "known"}, **runtime_config}',
+    'make_config()',
+):
+    result = probe('config = ' + config + '\n')
+    check(result.get("ok") is True and result.get("template_folder_resolved") is False,
+          f"无法确定的字典内容不冒充省略字段：{config}")
+for config, expected, declared in (
+    ('{"template_matching": {}}', None, False),
+    ('{"template_matching": {**runtime_matching, "template_folder": None}}', None, True),
+    ('{"template_matching": {"template_folder": runtime_path, "template_folder": "runtime/templates"}}', "runtime/templates", True),
+    ('{**runtime_config, "template_matching": {"template_folder": ""}}', "", True),
+):
+    result = probe('config = ' + config + '\n')
+    check(result.get("template_folder_resolved") is True and result.get("template_folder_declared") is declared
+          and result.get("template_folder") == expected, f"后续明确字段按 Python 字典顺序覆盖：{config}")
 
 for expression in ('b"assets/templates"', 'b"\\xff"', '17', 'True', '["templates"]'):
     result = probe('config = {"windows": {"exe": ["game.exe"], "title": "game"}, '
                    '"template_matching": {"coco_feature_json": "assets/coco.json", "template_folder": ' + expression + '}}\n')
-    check(result.get("ok") is True and result.get("template_folder") is None and result.get("template_folder_declared") is False,
+    check(result.get("ok") is True and result.get("template_folder") is None and result.get("template_folder_declared") is True
+          and result.get("template_folder_resolved") is False,
           f"非字符串模板路径安全输出 null，且不误判成显式禁用：{expression}")
     check(result.get("exe") == ["game.exe"] and result.get("title") == "game" and result.get("coco_feature_json") == "assets/coco.json",
           f"非法模板目录类型不能破坏窗口与 COCO JSON 输出：{expression}")

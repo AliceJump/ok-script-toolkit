@@ -157,6 +157,19 @@ function crop(directory, name = cropName, bytes = png) {
   return file;
 }
 function clearDirectory(directory) { fs.rmSync(directory, { recursive: true, force: true }); }
+function unlinkIfPresent(file) {
+  try { fs.unlinkSync(file); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+}
+async function withFixtureCleanup(run, ...cleanups) {
+  const errors = [];
+  try { await run(); } catch (error) { errors.push(error); }
+  for (const cleanup of cleanups) {
+    try { cleanup(); } catch (error) { errors.push(error); }
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) throw new AggregateError(errors, 'Fixture and cleanup failed', { cause: errors[0] });
+}
 function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.from({ length: count }, () => [project, 'project-python'])); }
 (async () => {
   for (const format of ['split', 'packed']) {
@@ -213,6 +226,38 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
   reset({ enumPath: '', windowConfig: undefined, targets: ['ok_tasks/assets'] });
   assert.strictEqual((await prepare()).targetLabel, 'ok_tasks/assets');
   assert.strictEqual(state.warnings.length, 0, 'custom Split has a fixed source even when the main probe failed');
+  const unresolvedConfig = { exe: ['game.exe'], cocoFeatureJson: 'data/coco.json',
+    templateFolder: null, templateFolderDeclared: true, templateFolderResolved: false };
+  for (const [format, target, enumPath] of [
+    ['packed', 'assets', ''], ['packed', 'ok_tasks/assets', ''],
+    ['split', 'assets', ''], ['split', 'ok_tasks/assets', 'generated/Labels.py'],
+  ]) {
+    reset({ format, targets: [target], enumPath, windowConfig: unresolvedConfig });
+    assert.strictEqual(await prepare(), undefined, 'a statically unknown main source cannot be approved for a source-dependent export');
+    assert(state.warnings.some(warning => warning.message.includes('could not be determined statically')));
+    assert.strictEqual(state.writes.length, 0);
+  }
+  reset({ targets: ['ok_tasks/assets'], enumPath: '', windowConfig: unresolvedConfig });
+  assert.strictEqual(await execute(await prepare()), true, 'standalone custom Split without an enum retains its fixed-source exception');
+  assert.strictEqual(state.commits.length, 1);
+  reset({ targets: ['ok_tasks/assets'], enumPath: '', windowConfig: unresolvedConfig });
+  const unresolvedJoint = controller();
+  unresolvedJoint.preparePositionPublish = async () => ({ root: project, format: 'json',
+    options: { rect: false, point: true, jsonTarget: 'unresolved-positions/positions.json', pythonTargetDir: 'unused' } });
+  let unresolvedPositionWrites = 0;
+  state.positionPublish = () => { unresolvedPositionWrites++; throw new Error('unknown source cannot reach the Position writer'); };
+  await methods.handlePublish.call(unresolvedJoint);
+  assert.strictEqual(unresolvedPositionWrites, 0);
+  assert.strictEqual(state.writes.length, 0);
+  assert(state.warnings.some(warning => warning.message.includes('could not be determined statically')));
+  for (const format of ['split', 'packed']) {
+    reset({ format, enumPath: '' });
+    const plan = await prepare();
+    state.save = async () => { state.windowConfig = unresolvedConfig; };
+    assert.strictEqual(await execute(plan), false, 'becoming statically unknown during rendering stops the final commit');
+    assert.strictEqual(state.commits.length, 0);
+    assert(state.warnings.some(warning => warning.message.includes('could not be determined statically')));
+  }
   reset({ format: 'packed', windowConfig: undefined, targets: ['ok_tasks/assets', 'ok_tasks/assets'] });
   state.probeHook = () => { if (state.probes.length === 3) state.windowConfig = {}; };
   assert.strictEqual((await prepare()).targetLabel, 'ok_tasks/assets', 'Packed can resume when a fresh probe establishes non-overlapping sources');
@@ -500,6 +545,42 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
   }
   clearDirectory(packedImages);
   clearDirectory(preservedSplit);
+  const packedStore = path.join(project, 'packed-link-store');
+  const packedPages = path.join(packedStore, 'pages');
+  const siblingTemplates = path.join(packedStore, 'templates');
+  const siblingCrop = crop(siblingTemplates);
+  const sourceHop = path.join(project, 'packed-source-hop');
+  const sourceViaReplacedEntry = path.join(project, 'packed-source-via-entry');
+  fs.mkdirSync(packedPages, { recursive: true });
+  fs.mkdirSync(defaultSplit, { recursive: true });
+  await withFixtureCleanup(async () => {
+    try {
+      fs.symlinkSync(packedPages, packedImages, 'dir');
+      // Keep .. in the link contents: path.join would erase the dependency before the OS follows it.
+      fs.symlinkSync(`assets${path.sep}images${path.sep}..${path.sep}templates`, sourceHop, 'dir');
+      fs.symlinkSync(sourceHop, sourceViaReplacedEntry, 'dir');
+    } catch (error) { if (['EPERM', 'EACCES', 'ENOTSUP'].includes(error.code)) return; throw error; }
+    assert.strictEqual(fs.realpathSync.native(sourceViaReplacedEntry), fs.realpathSync.native(siblingTemplates),
+      'the active source resolves outside the physical images target through the replaced images entry');
+    assert.strictEqual(transactionExports.resolveTemplatePhysicalPath(sourceViaReplacedEntry), fs.realpathSync.native(siblingTemplates),
+      'publication identity follows the actual intermediate link before applying ..');
+    assert.strictEqual(transactionExports.resolveTemplatePhysicalPath(path.join(sourceViaReplacedEntry, 'not-yet-created')),
+      path.join(fs.realpathSync.native(siblingTemplates), 'not-yet-created'), 'a missing output suffix keeps the same native ancestor identity');
+    assert(fs.readFileSync(path.join(sourceViaReplacedEntry, cropName)).equals(png));
+    reset({ format: 'packed', enumPath: '', continuePacked: true, windowConfig: {
+      templateFolder: 'packed-source-via-entry', templateFolderDeclared: true } });
+    assert.strictEqual(await prepare(), undefined, 'Packed cannot remove a link entry traversed by the active source');
+    assert.strictEqual(state.writes.length, 0);
+    assert.strictEqual(state.warnings.filter(warning => warning.modal).length, 0, 'a replaced source link cannot be approved as ordinary Packed precedence');
+    assert(state.warnings.some(warning => warning.message.includes('Packed export would replace an active Split template folder')));
+    assert(fs.readFileSync(siblingCrop).equals(png));
+    reset({ format: 'packed', enumPath: '', continuePacked: true, windowConfig: {
+      templateFolder: siblingTemplates, templateFolderDeclared: true } });
+    assert.strictEqual(await execute(await prepare()), true, 'the same source reached directly does not depend on the replaced link entry');
+    assert.strictEqual(state.commits.length, 1);
+    assert(fs.readFileSync(siblingCrop).equals(png));
+  }, () => unlinkIfPresent(sourceViaReplacedEntry), () => unlinkIfPresent(sourceHop),
+  () => unlinkIfPresent(packedImages), () => clearDirectory(packedStore));
   crop(defaultSplit);
   reset({ format: 'packed', continuePacked: true });
   assert.strictEqual(await execute(await prepare()), true, 'the normal assets/templates and assets/images layout remains publishable');
@@ -591,8 +672,10 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
     // The first case targets the planned Split output; the others target an active source.
     if (jsonTarget.startsWith('assets/templates')) state.windowConfig = {};
     if (jsonTarget.startsWith('assets/templates')) state.targets = ['assets'];
-    state.positionPublish = () => { throw new Error('conflicting positions must not reach the writer'); };
+    let positionWriterCalls = 0;
+    state.positionPublish = () => { positionWriterCalls++; throw new Error('conflicting positions must not reach the writer'); };
     await methods.handlePublish.call(joint);
+    assert.strictEqual(positionWriterCalls, 0, 'conflicting positions must not reach the writer');
     assert.strictEqual(state.writes.length, 0);
     assert(state.warnings.some(warning => warning.message.includes('The position output conflicts with an active Split template folder')));
   }
@@ -609,8 +692,10 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
     const joint = controller();
     joint.preparePositionPublish = async () => ({ root: project, format,
       options: { rect: false, point: true, jsonTarget, pythonTargetDir } });
-    state.positionPublish = () => { throw new Error('overlapping template and position output must fail before any write'); };
+    let positionWriterCalls = 0;
+    state.positionPublish = () => { positionWriterCalls++; throw new Error('overlapping template and position output must fail before any write'); };
     await methods.handlePublish.call(joint);
+    assert.strictEqual(positionWriterCalls, 0, 'overlapping template and position output must fail before any write');
     assert.strictEqual(state.writes.length, 0);
     assert(state.warnings.some(warning => warning.message.includes('conflicts with the template output')));
   }
@@ -626,13 +711,14 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
       await methods.handlePublish.call(joint);
       assert.strictEqual(state.errors.length, 0);
       assert.strictEqual(state.writes.length, 1, 'different files in the same output directory remain supported');
+      assert.strictEqual(state.commits.length, 1, 'the Template export completes its final validation and commits');
       assert(fs.readFileSync(path.join(project, format === 'json' ? jsonTarget : `${pythonTargetDir}/PositionMap.py`), 'utf8').includes('button'));
       clearDirectory(path.join(project, 'combined-safe'));
     }
   }
 
   for (const format of ['json', 'python']) {
-    for (const phase of ['collect', 'overwrite']) for (const change of ['conflict', 'safe', 'disabled', 'unknown']) {
+    for (const phase of ['collect', 'overwrite']) for (const change of ['conflict', 'safe', 'disabled', 'unknown', 'unresolved']) {
       reset({ targets: ['ok_tasks/assets'], enumPath: '',
         windowConfig: { templateFolder: 'approved-position-source', templateFolderDeclared: true } });
       const joint = controller();
@@ -644,14 +730,19 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
       joint.preparePositionPublish = async () => ({ root: project, format,
         options: { rect: false, point: true, jsonTarget: `${relative}/positions.json`, pythonTargetDir: relative } });
       const changeConfig = () => {
-        state.windowConfig = change === 'unknown' ? undefined : {
+        state.windowConfig = change === 'unknown' ? undefined : change === 'unresolved' ? unresolvedConfig : {
           templateFolder: change === 'conflict' ? relative : change === 'disabled' ? null : 'another-safe-position-source',
           templateFolderDeclared: true,
         };
       };
-      let collected = 0, probesAfterCollect = 0, writerCalls = 0;
-      state.positionCollect = () => { collected++; if (phase === 'collect') changeConfig(); };
-      state.probeHook = () => { if (collected) probesAfterCollect++; };
+      let collected = 0, writerCalls = 0;
+      const snapshotEvents = [];
+      state.positionCollect = () => {
+        collected++;
+        snapshotEvents.push(`collect:${collected}`);
+        if (phase === 'collect') changeConfig();
+      };
+      state.probeHook = () => { if (collected) snapshotEvents.push(`probe:${collected}`); };
       state.warningHook = (_message, options, action) => {
         if (!options?.modal) return undefined;
         assert.strictEqual(action, 'Overwrite');
@@ -659,16 +750,23 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
         changeConfig();
         return action;
       };
-      state.positionPublish = (...args) => { writerCalls++; return realPositionStore.publishPositionsByFormat(...args); };
+      state.positionPublish = (...args) => {
+        writerCalls++;
+        snapshotEvents.push(`write:${collected}`);
+        return realPositionStore.publishPositionsByFormat(...args);
+      };
       try {
         await methods.handlePublish.call(joint);
         assert.strictEqual(collected, phase === 'collect' ? 1 : 2, `${format}/${phase}/${change}: each attempt collects only once`);
-        assert.strictEqual(probesAfterCollect, collected, 'each collected snapshot is followed by a fresh configuration probe');
+        assert.deepStrictEqual(snapshotEvents, phase === 'collect'
+          ? ['collect:1', 'probe:1']
+          : ['collect:1', 'probe:1', 'write:1', 'collect:2', 'probe:2'],
+        'each snapshot must be probed before its writer attempt or the next collection');
         assert.strictEqual(writerCalls, phase === 'collect' ? 0 : 1, 'changed or unknown sources stop before any actual write');
         assert.strictEqual(state.writes.length, 0);
         if (phase === 'overwrite') for (const name of names) assert.strictEqual(fs.readFileSync(path.join(directory, name), 'utf8'), `manual ${name}`);
         else assert.deepStrictEqual(fs.readdirSync(directory), []);
-        assert(state.warnings.some(warning => /publishing options changed|configuration could not be read/.test(warning.message)));
+        assert(state.warnings.some(warning => /publishing options changed|configuration could not be read|could not be determined statically/.test(warning.message)));
       } finally { clearDirectory(directory); }
     }
 
@@ -691,6 +789,7 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
     if (format === 'json') assert.deepStrictEqual(JSON.parse(fs.readFileSync(output, 'utf8')).positions[0].coordinates, [0.2, 0.3]);
     else assert(fs.readFileSync(output, 'utf8').includes('button = ScreenRatio(0.2, 0.3)'));
     assert.strictEqual(state.writes.length, 1);
+    assert.strictEqual(state.commits.length, 1, 'the prepared Position snapshot is followed by a completed Template commit');
     clearDirectory(path.join(project, relative));
 
     reset({ windowConfig: undefined });
@@ -721,12 +820,13 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
         joint.prepareTemplatePublish = async () => template;
         joint.preparePositionPublish = async () => ({ root: project, format,
           options: { rect: false, point: true, jsonTarget: 'position-output-alias/positions.json', pythonTargetDir: 'position-output-alias' } });
-        let changed = false;
+        let changed = false, ancestorRenamed = false;
         const retarget = () => {
           if (changed) return;
           changed = true;
           if (phase === 'physical-ancestor') {
             fs.renameSync(initialOutput, initialOutput + '-old');
+            ancestorRenamed = true;
             fs.symlinkSync(defaultSplit, initialOutput, 'junction');
           } else {
             fs.unlinkSync(outputAlias);
@@ -741,16 +841,18 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
         }
         else state.positionCollect = retarget;
         state.positionPublish = (...args) => realPositionStore.publishPositionsByFormat(...args);
-        try {
+        await withFixtureCleanup(async () => {
           await methods.handlePublish.call(joint);
           assert(changed);
           assert.strictEqual(state.writes.length, 0, `${format}/${phase}: templates stop after an output is retargeted`);
           assert.deepStrictEqual(fs.readdirSync(defaultSplit), [], `${format}/${phase}: no Position file enters the Split source`);
           assert(state.warnings.some(warning => /Split template folder|publishing options changed/.test(warning.message)));
-        } finally {
-          fs.unlinkSync(outputAlias);
-          if (phase === 'physical-ancestor' && changed) { fs.unlinkSync(initialOutput); fs.renameSync(initialOutput + '-old', initialOutput); }
-        }
+        }, () => unlinkIfPresent(outputAlias), () => {
+          if (ancestorRenamed) {
+            unlinkIfPresent(initialOutput);
+            fs.renameSync(initialOutput + '-old', initialOutput);
+          }
+        });
       }
       clearDirectory(initialOutput);
       clearDirectory(defaultSplit);
@@ -782,7 +884,7 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
         fs.unlinkSync(alias); fs.symlinkSync(second, alias, 'junction');
         return action;
       };
-      try {
+      await withFixtureCleanup(async () => {
         await methods.handlePublish.call(joint);
         assert(confirmed);
         assert.strictEqual(state.writes.length, 0, 'an overwrite confirmation cannot approve another physical Position destination');
@@ -790,7 +892,7 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
           assert.strictEqual(fs.readFileSync(path.join(directory, name), 'utf8'), `manual ${directory}/${name}`);
         }
         assert(state.warnings.some(warning => /publishing options changed|active Split template folder/.test(warning.message)));
-      } finally { fs.unlinkSync(alias); }
+      }, () => unlinkIfPresent(alias));
     }
     clearDirectory(first); clearDirectory(second);
   }
@@ -817,13 +919,13 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
         collected = true;
         fs.unlinkSync(sourceAlias); fs.symlinkSync(positionDirectory, sourceAlias, 'junction');
       };
-      try {
+      await withFixtureCleanup(async () => {
         await methods.handlePublish.call(joint);
         assert(collected);
         assert.strictEqual(state.writes.length, 0);
         assert.deepStrictEqual(fs.readdirSync(positionDirectory), [], `${source}: a newly redirected active source cannot receive Position files`);
         assert(state.warnings.some(warning => warning.message.includes('publishing options changed')));
-      } finally { fs.unlinkSync(sourceAlias); }
+      }, () => unlinkIfPresent(sourceAlias));
     }
     clearDirectory(originalSource); clearDirectory(positionDirectory);
   }

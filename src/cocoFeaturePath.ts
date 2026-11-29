@@ -24,7 +24,7 @@ import { templatesCocoAnnotationsSetting } from './projectConfig';
 import { getProjectConfig, probeWindowConfig } from './screenshotCapture';
 
 /** 探到的值 + 它是为哪个项目根探的（换项目后必须重探，否则会套用上一个项目的路径）。 */
-let probed: { rootDir: string; value?: string; templateFolder?: string | null; templateFolderDeclared?: boolean } | undefined;
+let probed: { rootDir: string; value?: string; templateFolder?: string | null; templateFolderDeclared?: boolean; templateFolderResolved?: boolean } | undefined;
 /** 同项目探测去重；切换项目时不能复用另一个根目录的结果。 */
 const inFlight = new Map<string, { promise: Promise<void>; refreshAgain: boolean }>();
 let latestRoot: string | undefined;
@@ -52,7 +52,8 @@ export function refreshCocoFeaturePath(rootDir?: string, force = false): Promise
           const config = dir ? await probeWindowConfig(dir, pythonPath) : undefined;
           if (!pending.refreshAgain && latestRoot === dir && inFlight.get(dir) === pending) {
             probed = { rootDir: dir, value: config?.cocoFeatureJson,
-              templateFolder: config?.templateFolder, templateFolderDeclared: config?.templateFolderDeclared };
+              templateFolder: config?.templateFolder, templateFolderDeclared: config?.templateFolderDeclared,
+              templateFolderResolved: config?.templateFolderResolved };
           }
         } catch {
           if (!pending.refreshAgain && latestRoot === dir && inFlight.get(dir) === pending) probed = { rootDir: dir };
@@ -118,9 +119,9 @@ export function cocoFeatureRelPaths(rootDir: string): string[] {
 }
 
 /** Keep the main and custom-script sources separate, as FeatureSet does. */
-export function splitFeatureFolders(rootDir: string): { main?: string; custom: string } {
+export function splitFeatureFolders(rootDir: string): { main?: string; custom: string; mainResolved: boolean } {
   const config = probed?.rootDir === rootDir ? probed : undefined;
-  return resolveSplitFeatureFolders(rootDir, config?.templateFolder, config?.templateFolderDeclared);
+  return resolveSplitFeatureFolders(rootDir, config?.templateFolder, config?.templateFolderDeclared, config?.templateFolderResolved);
 }
 
 /** Include not-yet-created folders so the first Split export refreshes the IDE. */

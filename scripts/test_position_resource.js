@@ -329,6 +329,68 @@ function makePublishFixture() {
   }
 }
 
+// A final gate may create a file after the initial overwrite check.
+for (const [relativeTarget, overwrite, expected] of [
+  ['generated/late.json', false, false],
+  ['generated/late.json', true, true],
+  [publishStore.DEFAULT_POSITION_JSON, false, true],
+]) {
+  const { root, directory } = makePublishFixture();
+  const target = path.join(root, relativeTarget);
+  const manual = '{"external":true}\n';
+  let gates = 0;
+  try {
+    const result = publishStore.publishPositionJson(root, directory, { rect: true, point: true }, relativeTarget, overwrite, files => {
+      gates++;
+      assert.deepStrictEqual(files, [target]);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, manual);
+      return true;
+    });
+    assert.strictEqual(gates, 1);
+    assert.strictEqual(result.ok, expected);
+    if (expected) {
+      assert.deepStrictEqual(result.errors, []);
+      assert.strictEqual(JSON.parse(fs.readFileSync(target, 'utf8')).positions.length, 2);
+    } else {
+      assert.deepStrictEqual(result.errors, ['manual']);
+      assert.deepStrictEqual(result.files, []);
+      assert.deepStrictEqual(result.protectedFiles, [target]);
+      assert.strictEqual(fs.readFileSync(target, 'utf8'), manual);
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}
+
+for (const changedName of ['ScreenRatio.py', 'PositionMap.py']) for (const initiallyGenerated of [false, true]) {
+  const { root, directory } = makePublishFixture();
+  const outputDir = path.join(root, 'generated');
+  const changed = path.join(outputDir, changedName);
+  const sibling = path.join(outputDir, changedName === 'ScreenRatio.py' ? 'PositionMap.py' : 'ScreenRatio.py');
+  const oldGenerated = `${publishStore.GENERATED_MARKER}\n# existing generated content\n`;
+  const manual = '# external handwritten content\n';
+  let gates = 0;
+  try {
+    fs.mkdirSync(outputDir);
+    fs.writeFileSync(sibling, oldGenerated);
+    if (initiallyGenerated) fs.writeFileSync(changed, oldGenerated);
+    const result = publishStore.publishPositionPython(root, directory, { rect: true, point: true }, 'generated', false, () => {
+      gates++;
+      fs.writeFileSync(changed, manual);
+      return true;
+    });
+    assert.strictEqual(gates, 1);
+    assert.strictEqual(result.ok, false);
+    assert.deepStrictEqual(result.errors, ['manual']);
+    assert.deepStrictEqual(result.files, []);
+    assert.deepStrictEqual(result.protectedFiles, [changed]);
+    assert.strictEqual(fs.readFileSync(changed, 'utf8'), manual);
+    assert.strictEqual(fs.readFileSync(sibling, 'utf8'), oldGenerated, 'neither Python output is written before confirmation');
+    const confirmed = publishStore.publishPositionPython(root, directory, { rect: true, point: true }, 'generated', true);
+    assert.strictEqual(confirmed.ok, true);
+    assert(fs.readFileSync(changed, 'utf8').startsWith(publishStore.GENERATED_MARKER));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}
+
 // The only user-facing Publish entry is in the original-image/annotation panel.
 // It must expose all three resource types as a multi-select; Resource Preview is preview-only.
 {

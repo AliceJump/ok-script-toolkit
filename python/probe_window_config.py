@@ -159,20 +159,39 @@ def _extract_template_tab_keys(config_path):
     return _extract_sub_dict(_find_config_dict(tree), "template_tab", TEMPLATE_TAB_SUB_KEYS)
 
 
-def _template_folder_is_declared(config_dict, template_matching):
-    """Distinguish an explicit None from a path that static analysis cannot resolve."""
-    value = template_matching.get("template_folder")
+_STATIC_MISSING = object()
+_STATIC_UNKNOWN = object()
+
+
+def _static_dict_item(node, name):
+    """Respect dict order without guessing what a variable key or unpack supplies."""
+    if not isinstance(node, ast.Dict):
+        return _STATIC_UNKNOWN
+    result = _STATIC_MISSING
+    for key, value in zip(node.keys, node.values):
+        if not isinstance(key, ast.Constant):
+            result = _STATIC_UNKNOWN
+        elif key.value == name:
+            result = value
+    return result
+
+
+def _template_folder_state(config_dict):
+    """Keep omitted/default, explicit disabled and statically unknown distinct."""
+    section = _static_dict_item(config_dict, "template_matching")
+    if section is _STATIC_MISSING:
+        return None, False, True
+    value_node = _static_dict_item(section, "template_folder")
+    if value_node is _STATIC_MISSING:
+        return None, False, True
+    if value_node is _STATIC_UNKNOWN:
+        return None, False, False
+    if isinstance(value_node, ast.Constant) and (value_node.value is None or isinstance(value_node.value, str)):
+        return value_node.value, True, True
+    value = _extract_value(value_node)
     if isinstance(value, str) and not value.startswith("<"):
-        return True
-    if config_dict:
-        for key, section in zip(config_dict.keys, config_dict.values):
-            if isinstance(key, ast.Constant) and key.value == "template_matching" and isinstance(section, ast.Dict):
-                return any(
-                    isinstance(k, ast.Constant) and k.value == "template_folder"
-                    and isinstance(v, ast.Constant) and v.value is None
-                    for k, v in zip(section.keys, section.values)
-                )
-    return False
+        return value, True, True
+    return None, True, False
 
 
 def _static_path_part(value):
@@ -275,9 +294,7 @@ def probe_project_config(project_dir):
     window_config = {k: _clean(v) for k, v in window_config.items()}
     coco_feature_json = _clean(template_matching.get("coco_feature_json"))
     label_enum_relative_path = _clean(template_tab.get("label_enum_relative_path"))
-    template_folder = _clean(template_matching.get("template_folder"))
-    if not isinstance(template_folder, str):
-        template_folder = None
+    template_folder, template_folder_declared, template_folder_resolved = _template_folder_state(config_dict)
 
     return {
         "ok": True,
@@ -285,7 +302,8 @@ def probe_project_config(project_dir):
         **window_config,
         "coco_feature_json": coco_feature_json,
         "template_folder": template_folder,
-        "template_folder_declared": _template_folder_is_declared(config_dict, template_matching),
+        "template_folder_declared": template_folder_declared,
+        "template_folder_resolved": template_folder_resolved,
         "label_enum_relative_path": label_enum_relative_path,
     }
 

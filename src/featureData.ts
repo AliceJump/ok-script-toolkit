@@ -127,6 +127,7 @@ export class FeatureData {
   private sourceSignature = '';
   private lastScanMs = 0;
   private reportedSplitErrors = new Map<string, string>();
+  private reportedUnresolvedSplit = false;
   private decodedImageSizes = new Map<string, DecodedImageVersion>();
 
   constructor(root: vscode.WorkspaceFolder | string | undefined) {
@@ -139,6 +140,7 @@ export class FeatureData {
     this.sourceSignature = '';
     this.lastScanMs = 0;
     this.reportedSplitErrors.clear();
+    this.reportedUnresolvedSplit = false;
     this.decodedImageSizes.clear();
   }
 
@@ -157,6 +159,10 @@ export class FeatureData {
     if (!force && now - this.lastScanMs < ACCESSOR_SCAN_INTERVAL_MS) return;
     this.lastScanMs = now;
     const folders = splitFeatureFolders(this.rootDir);
+    if (folders.mainResolved === false && !this.reportedUnresolvedSplit) {
+      void vscode.window.showWarningMessage(tr('Main Split template folder could not be determined statically from config.py. Use a literal path or a supported static path expression.'));
+    }
+    this.reportedUnresolvedSplit = folders.mainResolved === false;
     const customRoot = path.join(this.rootDir, 'ok_tasks');
     const customCoco = path.join(customRoot, 'assets', 'coco_annotations.json');
     const preferredCoco = cocoFeaturePlan(this.rootDir).preferred;

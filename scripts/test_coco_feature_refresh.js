@@ -146,6 +146,41 @@ function harness() {
 }
 
 const run = (async () => {
+  let probeJson = { ok: true, exe: ['game.exe'], coco_feature_json: 'data/coco.json',
+    template_folder: null, template_folder_declared: true, template_folder_resolved: false };
+  const realCapture = load('screenshotCapture', {
+    vscode: {}, './localization': { tr: value => value }, './projectConfig': {}, './screenshotWorker': {},
+    child_process: { execFile(_python, _args, _options, callback) { callback(null, JSON.stringify(probeJson), ''); } },
+  }, { __dirname: out });
+  const unresolved = await realCapture.probeWindowConfig(rootA, 'python');
+  assert.strictEqual(unresolved.templateFolderResolved, false, 'the actual probe parser retains unknown independently from null');
+  assert.strictEqual(unresolved.templateFolderDeclared, true);
+  assert.strictEqual(unresolved.cocoFeatureJson, 'data/coco.json');
+  assert.deepStrictEqual(Array.from(unresolved.exe), ['game.exe'], 'unknown Split configuration does not disable window matching');
+  for (const value of [null, '']) {
+    probeJson = { ok: true, template_folder: value, template_folder_declared: true, template_folder_resolved: true };
+    const disabled = await realCapture.probeWindowConfig(rootA, 'python');
+    assert.strictEqual(disabled.templateFolder, value);
+    assert.strictEqual(disabled.templateFolderResolved, true, 'explicit disabled values remain resolved');
+  }
+  probeJson = { ok: true };
+  assert.strictEqual((await realCapture.probeWindowConfig(rootA, 'python')).templateFolderResolved, true,
+    'old probe responses without the new flag retain their prior behavior');
+
+  const unknown = harness();
+  try {
+    const pending = unknown.featurePaths.refreshCocoFeaturePath(rootA);
+    unknown.requests[0].resolve(unresolved);
+    await pending;
+    await settle();
+    const folders = unknown.featurePaths.splitFeatureFolders(rootA);
+    assert.strictEqual(folders.main, undefined, 'the runtime cache never converts an unknown main source to the default');
+    assert.strictEqual(folders.mainResolved, false);
+    assert.strictEqual(folders.custom, path.join(rootA, 'ok_tasks/assets/templates'));
+    assert.strictEqual(unknown.featurePaths.probedCocoFeatureJson(rootA), 'data/coco.json');
+    assert.deepStrictEqual(Array.from(unknown.featurePaths.splitFeatureRelPaths(rootA)), ['ok_tasks/assets/templates']);
+  } finally { unknown.dispose(); }
+
   const current = harness();
   try {
     const pendingA = current.featurePaths.refreshCocoFeaturePath(rootA);

@@ -164,7 +164,12 @@ async function checkTemplatePublishTarget(
   for (;;) {
     const { pythonPath } = getProjectConfig();
     const config = await probeWindowConfig(projectRoot, pythonPath);
-    const sources = resolveSplitFeatureFolders(projectRoot, config?.templateFolder, config?.templateFolderDeclared);
+    const sources = resolveSplitFeatureFolders(projectRoot, config?.templateFolder, config?.templateFolderDeclared, config?.templateFolderResolved);
+    const mainTarget = sameAnnotationFile(targetFolder, path.join(projectRoot, 'assets'));
+    if (config?.templateFolderResolved === false && (format === 'packed' || mainTarget || enumFile || positionFiles)) {
+      void vscode.window.showWarningMessage(tr('Main Split template folder could not be determined statically from config.py. Use a literal path or a supported static path expression.'));
+      return { status: 'retry' };
+    }
     let positionProtectedPaths: readonly string[] | undefined;
     let positionSources: readonly string[] | undefined;
     if (format === 'packed' && !config) {
@@ -217,12 +222,12 @@ async function checkTemplatePublishTarget(
         return { status: 'retry' };
       }
     }
-    const mainTarget = sameAnnotationFile(targetFolder, path.join(projectRoot, 'assets'));
     if (format === 'packed') {
       const replacedPaths = ['images', 'coco_annotations.json'].map(name => path.join(targetFolder, name));
       const conflict = [sources.main, sources.custom].find(directory => directory &&
         replacedPaths.some(output => templatePublishPathsOverlap(output, directory) ||
-          templatePathLinkInside(directory, resolveTemplatePhysicalPath(output))));
+          templatePathLinkInside(directory, resolveTemplatePhysicalPath(output)) ||
+          templatePathLinkInside(directory, path.join(resolveTemplatePhysicalPath(path.dirname(output)), path.basename(output)))));
       if (conflict) {
         void vscode.window.showWarningMessage(tr('Packed export would replace an active Split template folder: {path}. Choose a different export target or runtime folder.', { path: conflict }));
         return { status: 'retry' };
