@@ -15,9 +15,10 @@ function reset(overrides = {}) {
   Object.assign(state, {
     format: 'split', cancelFormat: false, targets: ['assets'], picks: 0,
     enumPath: 'assets/Labels.py', windowConfig: {}, continuePacked: false,
-    probes: [], writes: [], warnings: [], notices: [], errors: [], settings: [], inputs: 0,
+    probes: [], writes: [], commits: [], warnings: [], notices: [], errors: [], settings: [], inputs: 0,
     save: undefined, probeHook: undefined, beforeProgress: undefined, warningHook: undefined,
     enumName: 'Labels',
+    resources: ['template', 'point'], positionPublish: undefined,
   }, overrides);
 }
 reset();
@@ -29,6 +30,7 @@ const vscode = {
   window: {
     showQuickPick: async items => {
       state.picks++;
+      if (items.some(item => item.resource)) return items.filter(item => state.resources.includes(item.resource));
       if (items.some(item => item.format)) {
         assert.deepStrictEqual(Array.from(items, item => item.format), ['split', 'packed']);
         return state.cancelFormat ? undefined : items.find(item => item.format === state.format);
@@ -53,6 +55,11 @@ vm.runInNewContext(fs.readFileSync(path.join(root, 'out/templateFileRevision.js'
   exports: revisionExports, Buffer,
   require: key => key === './localization' ? localization : require(key),
 });
+const transactionExports = {};
+vm.runInNewContext(fs.readFileSync(path.join(root, 'out/templateFileTransaction.js'), 'utf8'), {
+  exports: transactionExports, Buffer,
+  require: key => key === './localization' ? localization : key === './templateFileRevision' ? revisionExports : require(key),
+});
 const featureExports = {};
 const featureFilename = path.join(root, 'out/featureData.js');
 const featureRequire = createRequire(featureFilename);
@@ -69,6 +76,7 @@ const dependencies = {
   './splitFeaturePathPure': require('../out/splitFeaturePathPure'),
   './splitTemplateFormat': require('../out/splitTemplateFormat'),
   './templateFileRevision': revisionExports,
+  './templateFileTransaction': transactionExports,
   './labelEnumGuard': require('../out/labelEnumGuard'),
   './cocoAnnotationData': require('../out/cocoAnnotationData'),
   './screenshotCapture': {
@@ -78,9 +86,13 @@ const dependencies = {
   './projectConfig': {
     labelEnumPathSetting: () => state.enumPath, ideSetting: () => '',
     labelEnumClassName: () => state.enumName,
+    templatesDirectory: () => 'ok_templates',
     labelEnumPathInputError: () => undefined, normalizeLabelEnumPathInput: value => value,
     setIdeSetting: async (...args) => state.settings.push(args),
   },
+  './boxResourceStore': { boxAnnotationData: () => ({ readErrors: [], data: { annotations: [] } }) },
+  './pointResourceStore': { readPoints: () => ({ errors: [], file: { points: [{}] } }) },
+  './positionPublishStore': { publishPositionsByFormat: (...args) => state.positionPublish(...args) },
 };
 const exportsObject = {};
 vm.runInNewContext(fs.readFileSync(path.join(root, 'out/templateAssetPanel.js'), 'utf8') +
@@ -95,8 +107,14 @@ function controller() {
   return Object.assign(Object.create(methods), {
     data: {
       root: project, readErrors: [], load() {}, listImages: () => ['source.png'],
+      data: { annotations: [{}] },
       getAnnotationsForImage: () => [{}], ensureTemplateFolder() {},
-      saveToAssets: async (...args) => { state.writes.push(args); if (state.save) await state.save(...args); },
+      saveToAssets: async (...args) => {
+        state.writes.push(args);
+        if (state.save) await state.save(...args);
+        await args[9]?.();
+        state.commits.push(args);
+      },
     },
     confirmLabelEnumRename: async file => revisionExports.readTemplateFileRevision(file),
   });
@@ -330,6 +348,108 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
       assert.strictEqual(state.warnings.filter(warning => warning.modal).length, 1);
     }
   } finally { host.confirmLabelEnumRename = stubConfirmation; }
+
+  for (const target of ['assets', 'ok_tasks/assets']) {
+    for (const nested of ['images', 'images/runtime']) {
+      const source = `${target}/${nested}`;
+      const existing = crop(path.join(project, source));
+      reset({ format: 'packed', enumPath: '', targets: [target], continuePacked: true,
+        windowConfig: { templateFolder: source, templateFolderDeclared: true } });
+      assert.strictEqual(await prepare(), undefined, `Packed must not replace the active source ${source}`);
+      assert(state.warnings.some(warning => warning.message.includes('Packed export would replace an active Split template folder')));
+      assert.strictEqual(state.warnings.filter(warning => warning.modal).length, 0, 'a destructive overlap cannot be approved through the priority dialog');
+      assert(fs.readFileSync(existing).equals(png));
+      clearDirectory(path.join(project, target, 'images'));
+    }
+  }
+  crop(customSplit);
+  const packedImages = path.join(project, 'assets/images');
+  let packedAliasCreated = false;
+  try { fs.symlinkSync(customSplit, packedImages, 'junction'); packedAliasCreated = true; }
+  catch (error) { if (!['EPERM', 'EACCES', 'ENOTSUP'].includes(error.code)) throw error; }
+  if (packedAliasCreated) {
+    reset({ format: 'packed', enumPath: '', continuePacked: true });
+    assert.strictEqual(await prepare(), undefined, 'Packed protects another source reached through its images directory alias');
+    assert(state.warnings.some(warning => warning.message.includes(customSplit)));
+    fs.unlinkSync(packedImages);
+  }
+  clearDirectory(customSplit);
+  crop(defaultSplit);
+  reset({ format: 'packed', continuePacked: true });
+  assert.strictEqual(await execute(await prepare()), true, 'the normal assets/templates and assets/images layout remains publishable');
+  assert.strictEqual(state.warnings.filter(warning => warning.modal).length, 1, 'the unchanged source is confirmed only once, including the commit-time probe');
+  clearDirectory(defaultSplit);
+
+  for (const [format, templateFolder] of [['split', 'runtime/crops'], ['split', null], ['packed', 'assets/images/runtime']]) {
+    reset({ format });
+    const plan = await prepare();
+    state.targets = ['ok_tasks/assets'];
+    state.save = async () => {
+      if (state.writes.length === 1) state.windowConfig = { templateFolder, templateFolderDeclared: true };
+    };
+    assert.strictEqual(await execute(plan), true);
+    assert.strictEqual(state.writes.length, 2, 'a changed source aborts staging and configures a new destination');
+    assert.strictEqual(state.commits.length, 1, 'the obsolete staged destination never reaches its commit');
+    assert.strictEqual(state.commits[0][0], path.join(project, 'ok_tasks/assets'));
+  }
+
+  reset();
+  const publishedBackupPlan = await prepare();
+  state.save = async () => { throw new transactionExports.PublishedTemplateBackupsChangedError(['retained-backups'], ['changed.png']); };
+  assert.strictEqual(await execute(publishedBackupPlan), true, 'a completed publication with retained backups is not retried');
+  assert.strictEqual(state.writes.length, 1);
+  assert.strictEqual(state.errors.length, 0);
+  assert(state.warnings.some(warning => warning.message.includes('Templates were published') && warning.message.includes('retained-backups')));
+
+  const combinedOther = path.join(project, 'combined-other');
+  fs.mkdirSync(combinedOther, { recursive: true });
+  const jointEnum = path.join(project, 'joint/Labels.py');
+  fs.mkdirSync(path.dirname(jointEnum), { recursive: true });
+  for (const phase of ['position-picker', 'probe-root', 'manual-root', 'manual-enum', 'manual-config',
+    'after-position-root', 'after-position-config', 'after-position-packed']) {
+    reset({ format: phase === 'after-position-packed' ? 'packed' : 'split', enumPath: 'joint/Labels.py', continuePacked: true });
+    fs.writeFileSync(jointEnum, 'class Labels(str, Enum):\n    old = "old"\n');
+    const joint = controller();
+    const attempts = [], positionWrites = [];
+    joint.preparePositionPublish = async () => {
+      if (phase === 'position-picker') joint.data.root = combinedOther;
+      if (phase === 'probe-root') state.probeHook = () => { joint.data.root = combinedOther; };
+      return { root: project, format: 'json', options: { rect: false, point: true, jsonTarget: 'positions.json', pythonTargetDir: 'src/scene' } };
+    };
+    state.positionPublish = (root, _directory, _format, options) => {
+      attempts.push(options);
+      if (phase.startsWith('manual-') && !options.overwriteManual)
+        return { ok: false, errors: ['manual'], files: [], protectedFiles: [path.join(project, 'positions.json')] };
+      positionWrites.push(root);
+      if (phase === 'after-position-root') joint.data.root = combinedOther;
+      if (phase === 'after-position-config') state.windowConfig = { templateFolder: 'runtime/crops', templateFolderDeclared: true };
+      if (phase === 'after-position-packed') {
+        crop(configured);
+        state.windowConfig = config;
+      }
+      return { ok: true, errors: [], files: [path.join(root, 'positions.json')] };
+    };
+    state.warningHook = (_message, options, action) => {
+      if (!options?.modal) return undefined;
+      assert.strictEqual(action, 'Overwrite', 'after Position has published, no new Template confirmation is allowed');
+      if (phase === 'manual-root') joint.data.root = combinedOther;
+      if (phase === 'manual-enum') fs.writeFileSync(jointEnum, 'class ChangedLabels(str, Enum):\n    external = "external"\n');
+      if (phase === 'manual-config') state.windowConfig = { templateFolder: 'runtime/crops', templateFolderDeclared: true };
+      return action;
+    };
+    await methods.handlePublish.call(joint);
+    assert.strictEqual(state.writes.length, 0, `${phase}: Template must stop before staging`);
+    assert.strictEqual(state.picks, 3, `${phase}: the combined flow cannot reopen Template selection for another project`);
+    if (phase.startsWith('after-position-')) {
+      assert.deepStrictEqual(positionWrites, [project]);
+      assert(state.warnings.some(warning => warning.message.includes('Positions were published, but template publishing did not complete')));
+    } else {
+      assert.strictEqual(positionWrites.length, 0, `${phase}: a stale group must not publish positions`);
+      assert.strictEqual(attempts.length, phase.startsWith('manual-') ? 1 : 0, 'manual detection is read-only and no overwrite retry occurs');
+      assert(!state.warnings.some(warning => warning.message.includes('Positions were published')));
+    }
+    clearDirectory(configured);
+  }
 
   const sharedFolder = path.join(project, 'shared');
   fs.mkdirSync(sharedFolder);

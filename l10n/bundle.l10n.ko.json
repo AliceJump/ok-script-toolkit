@@ -293,5 +293,10 @@
   "Template output changed while being read: {file}": "읽는 동안 템플릿 출력이 변경되었습니다: {file}",
   "The enum file changed before publishing: {file}. Review the export options and try again.": "게시 전에 열거형 파일이 변경되었습니다: {file}. 내보내기 옵션을 확인한 후 다시 시도하세요.",
   "Cannot safely publish templates to {path}: hard-link creation failed. Existing files were kept.": "{path}에 템플릿을 안전하게 게시할 수 없습니다. 하드 링크 생성에 실패했습니다. 기존 파일은 유지되었습니다.",
-  "The enum file conflicts with an active Split template folder: {path}. Choose a different enum path.": "열거형 파일이 사용 중인 Split 템플릿 폴더와 충돌합니다: {path}. 다른 열거형 파일 경로를 선택하세요."
+  "The enum file conflicts with an active Split template folder: {path}. Choose a different enum path.": "열거형 파일이 사용 중인 Split 템플릿 폴더와 충돌합니다: {path}. 다른 열거형 파일 경로를 선택하세요.",
+  "Packed export would replace an active Split template folder: {path}. Choose a different export target or runtime folder.": "Packed 내보내기가 사용 중인 Split 템플릿 폴더를 교체하게 됩니다: {path}. 다른 내보내기 대상이나 런타임 폴더를 선택하세요.",
+  "The project changed before publishing. Start publishing again for the current project.": "게시 전에 프로젝트가 변경되었습니다. 현재 프로젝트에서 게시를 다시 시작하세요.",
+  "Template publishing options changed. Review the selected resources and publish again.": "템플릿 게시 옵션이 변경되었습니다. 선택한 리소스를 확인한 후 다시 게시하세요.",
+  "Positions were published, but template publishing did not complete. Review the project before publishing templates again.": "위치 리소스는 게시되었지만 템플릿 게시가 완료되지 않았습니다. 프로젝트를 확인한 후 템플릿을 다시 게시하세요.",
+  "Templates were published, but a backup changed or could not be verified. Backups were kept at {paths}: {error}": "템플릿은 게시되었지만 백업이 변경되었거나 확인할 수 없습니다. 백업 보관 위치: {paths}. 세부 정보: {error}"
 }

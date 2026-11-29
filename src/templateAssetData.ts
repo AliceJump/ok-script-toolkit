@@ -17,7 +17,7 @@ import { AUTHORING_FILE_NAME, parseBoxCoco } from './boxResourcePure';
 import { exportSplitTemplates, SplitTemplateExportCancelledError } from './splitTemplateExport';
 import { TemplateExportFormat } from './splitTemplateFormat';
 import { enumRevisionChanged, readTemplateFileRevision, requireEnumRevision, sameTemplateFileRevision, TemplateFileRevision } from './templateFileRevision';
-import { commitTemplateFile, prepareTemplateFileWorkspace, rollbackTemplateFile, TemplateFileMove } from './templateFileTransaction';
+import { commitTemplateFile, prepareTemplateFileWorkspace, probeTemplateFileRestoration, rollbackTemplateFile, TemplateFileMove, verifyTemplateBackups } from './templateFileTransaction';
 export { CocoImage, CocoAnnotation, CocoCategory, CocoData, filenameKey } from './cocoAnnotationData';
 
 const COCO_JSON = 'coco_annotations.json';
@@ -129,6 +129,7 @@ export class TemplateAssetData extends CocoAnnotationData {
     format: TemplateExportFormat = 'packed',
     expectedEnumRevision?: TemplateFileRevision,
     enumClassName?: string,
+    beforeCommit?: () => Promise<void>,
   ): Promise<void> {
     if (this.readErrors.length) throw new Error(tr('The annotation source is invalid. Fix the source file before saving or exporting.'));
     if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
@@ -155,6 +156,7 @@ export class TemplateAssetData extends CocoAnnotationData {
           writeEnum: (stagedFile, labels) => this.generateLabelEnum(stagedFile, labels, folderUri, enumFile, approvedEnumClassName),
           onProgress,
           isCancelled: () => cancellationToken?.isCancellationRequested ?? false,
+          beforeCommit,
         });
       } catch (error) {
         if (error instanceof SplitTemplateExportCancelledError) throw new vscode.CancellationError();
@@ -377,6 +379,7 @@ export class TemplateAssetData extends CocoAnnotationData {
       this.generateLabelEnum(stagedEnum, labels, folderUri, enumFile, approvedEnumClassName);
     }
     const installedNestedEnumRevision = enumInImages && stagedEnum ? readTemplateFileRevision(stagedEnum) : undefined;
+    await beforeCommit?.();
     if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
     if (enumFile && originalEnumRevision) requireEnumRevision(enumFile, originalEnumRevision);
 
@@ -389,6 +392,7 @@ export class TemplateAssetData extends CocoAnnotationData {
     if (enumFile && stagedEnum && !enumInImages) {
       const backup = path.join(enumStagingRoot!, 'old', path.basename(enumFile));
       enumWorkspace = prepareTemplateFileWorkspace(path.dirname(enumFile));
+      if (originalEnumRevision!.exists) probeTemplateFileRestoration(enumFile, enumWorkspace);
       moves.push({ destination: enumFile, staged: stagedEnum, backup, hadOriginal: false, installed: false,
         protectedFile: { destination: enumFile, staged: stagedEnum, backup, expected: originalEnumRevision!, changed: () => enumRevisionChanged(enumFile) } });
     }
@@ -438,6 +442,15 @@ export class TemplateAssetData extends CocoAnnotationData {
       }
       throw error;
     }
+    const enumBackups: Array<{ file: string; expected: TemplateFileRevision }> = [];
+    for (const move of moves) {
+      if (move.protectedFile?.hadOriginal) enumBackups.push({ file: move.backup, expected: move.protectedFile.expected });
+      if (enumInImages && move.destination === targetImagesDir && move.hadOriginal) {
+        enumBackups.push({ file: path.join(move.backup, path.relative(targetImagesDir, enumFile!)), expected: originalEnumRevision! });
+      }
+    }
+    try { verifyTemplateBackups(enumBackups, [stagingRoot, enumStagingRoot, enumWorkspace].filter((value): value is string => value !== undefined)); }
+    catch (error) { preserveStaging = true; throw error; }
     } finally {
       // 回滚不完整时保留旧产物备份，供人工恢复。
       if (!preserveStaging) {

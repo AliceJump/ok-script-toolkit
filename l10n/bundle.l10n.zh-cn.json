@@ -293,5 +293,10 @@
   "Template output changed while being read: {file}": "读取过程中模板输出发生了变化：{file}",
   "The enum file changed before publishing: {file}. Review the export options and try again.": "发布前枚举文件发生了变化：{file}。请重新确认导出选项后重试。",
   "Cannot safely publish templates to {path}: hard-link creation failed. Existing files were kept.": "无法安全地将模板发布到 {path}：创建硬链接失败。已有文件已保留。",
-  "The enum file conflicts with an active Split template folder: {path}. Choose a different enum path.": "枚举文件与当前使用的 Split 模板目录冲突：{path}。请选择其他枚举文件路径。"
+  "The enum file conflicts with an active Split template folder: {path}. Choose a different enum path.": "枚举文件与当前使用的 Split 模板目录冲突：{path}。请选择其他枚举文件路径。",
+  "Packed export would replace an active Split template folder: {path}. Choose a different export target or runtime folder.": "COCO 合图导出会替换当前使用的 Split 模板目录：{path}。请选择其他导出目标或运行时目录。",
+  "The project changed before publishing. Start publishing again for the current project.": "发布前项目已切换。请为当前项目重新发起发布。",
+  "Template publishing options changed. Review the selected resources and publish again.": "模板发布选项已变化。请重新检查所选资源后再发布。",
+  "Positions were published, but template publishing did not complete. Review the project before publishing templates again.": "位置资源已发布，但模板发布未完成。请检查项目后重新发布模板。",
+  "Templates were published, but a backup changed or could not be verified. Backups were kept at {paths}: {error}": "模板已发布，但备份发生变化或无法核实。备份已保留在 {paths}：{error}"
 }

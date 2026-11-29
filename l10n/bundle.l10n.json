@@ -293,5 +293,10 @@
   "Template output changed while being read: {file}": "Template output changed while being read: {file}",
   "The enum file changed before publishing: {file}. Review the export options and try again.": "The enum file changed before publishing: {file}. Review the export options and try again.",
   "Cannot safely publish templates to {path}: hard-link creation failed. Existing files were kept.": "Cannot safely publish templates to {path}: hard-link creation failed. Existing files were kept.",
-  "The enum file conflicts with an active Split template folder: {path}. Choose a different enum path.": "The enum file conflicts with an active Split template folder: {path}. Choose a different enum path."
+  "The enum file conflicts with an active Split template folder: {path}. Choose a different enum path.": "The enum file conflicts with an active Split template folder: {path}. Choose a different enum path.",
+  "Packed export would replace an active Split template folder: {path}. Choose a different export target or runtime folder.": "Packed export would replace an active Split template folder: {path}. Choose a different export target or runtime folder.",
+  "The project changed before publishing. Start publishing again for the current project.": "The project changed before publishing. Start publishing again for the current project.",
+  "Template publishing options changed. Review the selected resources and publish again.": "Template publishing options changed. Review the selected resources and publish again.",
+  "Positions were published, but template publishing did not complete. Review the project before publishing templates again.": "Positions were published, but template publishing did not complete. Review the project before publishing templates again.",
+  "Templates were published, but a backup changed or could not be verified. Backups were kept at {paths}: {error}": "Templates were published, but a backup changed or could not be verified. Backups were kept at {paths}: {error}"
 }

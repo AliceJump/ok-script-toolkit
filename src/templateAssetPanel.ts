@@ -3,7 +3,8 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { TemplateAssetData } from './templateAssetData';
 import { TemplateExportFormat } from './splitTemplateFormat';
-import { EnumRevisionChangedError, readTemplateFileRevision, sameTemplateFileRevision, TemplateFileRevision } from './templateFileRevision';
+import { EnumRevisionChangedError, readTemplateFileRevision, requireEnumRevision, sameTemplateFileRevision, TemplateFileRevision } from './templateFileRevision';
+import { PublishedTemplateBackupsChangedError } from './templateFileTransaction';
 import { resolveSplitFeatureFolders } from './splitFeaturePathPure';
 import { readSplitTemplateSource } from './featureData';
 import { AnnotationPanel } from './annotationPanel';
@@ -49,6 +50,10 @@ interface TemplatePublishPlan {
   enumClassName?: string;
   format: TemplateExportFormat;
   packedWarning?: string;
+}
+
+class TemplatePublishPlanChangedError extends Error {
+  constructor(readonly status: 'retry' | 'cancel') { super('Template publication options changed'); }
 }
 
 type PublishResource = 'template' | 'rect' | 'point';
@@ -102,9 +107,15 @@ function templatePublishResourcesOverlap(left: string, right: string): boolean {
     relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`)));
 }
 
+function publicationRootMatches(data: TemplateAssetData, root: string): boolean {
+  const current = data.root || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  return !!current && sameAnnotationFile(current, root);
+}
+
 async function checkTemplatePublishTarget(
   projectRoot: string, targetFolder: string, format: TemplateExportFormat, acceptedWarning?: string,
   enumFile?: string,
+  allowConfirmation = true,
 ): Promise<{ status: 'ready' | 'retry' | 'cancel'; packedWarning?: string }> {
   for (;;) {
     const { pythonPath } = getProjectConfig();
@@ -120,6 +131,15 @@ async function checkTemplatePublishTarget(
       }
     }
     const mainTarget = sameAnnotationFile(targetFolder, path.join(projectRoot, 'assets'));
+    if (format === 'packed') {
+      const replacedDirectory = templatePublishResourceKey(path.join(targetFolder, 'images'));
+      const conflict = [sources.main, sources.custom].find(directory => directory &&
+        templatePublishResourcesOverlap(replacedDirectory, templatePublishResourceKey(directory)));
+      if (conflict) {
+        void vscode.window.showWarningMessage(tr('Packed export would replace an active Split template folder: {path}. Choose a different export target or runtime folder.', { path: conflict }));
+        return { status: 'retry' };
+      }
+    }
     if (format === 'split' && mainTarget) {
       let warning: string | undefined;
       if (!config) warning = tr('Could not read the project template configuration. Choose ok_tasks/assets or fix the project interpreter/configuration before publishing Split templates.');
@@ -151,6 +171,7 @@ async function checkTemplatePublishTarget(
         }
       }
       if (warning && warningIdentity !== acceptedWarning) {
+        if (!allowConfirmation) return { status: 'retry' };
         const proceed = tr('Continue publishing');
         if (await vscode.window.showWarningMessage(warning, { modal: true }, proceed) !== proceed) return { status: 'cancel' };
         acceptedWarning = warningIdentity;
@@ -414,6 +435,7 @@ class AssetGalleryController {
       void vscode.window.showWarningMessage(tr('No workspace folder open.'));
       return;
     }
+    const selectedRoot = this.data.root || folder.uri.fsPath;
     const { resources: candidates, invalid } = publishableResourceItems(this.data, folder);
     if (!candidates.length) {
       if (invalid) void vscode.window.showErrorMessage(tr('The annotation source is invalid. Fix the source file before saving or exporting.'));
@@ -445,8 +467,37 @@ class AssetGalleryController {
     const positionPlan = wantsPosition ? await this.preparePositionPublish(positionSelection) : undefined;
     if (wantsPosition && !positionPlan) return;
 
-    if (positionPlan && !(await this.executePositionPublish(positionPlan))) return;
-    if (templatePlan) await this.executeTemplatePublish(templatePlan);
+    const combined = !!templatePlan && !!positionPlan;
+    const beforePositionWrite = combined
+      ? () => this.validateCombinedPublish(selectedRoot, templatePlan!, positionPlan!) : undefined;
+    if (positionPlan && !(await this.executePositionPublish(positionPlan, beforePositionWrite))) return;
+    if (templatePlan && !(await this.executeTemplatePublish(templatePlan, !combined)) && combined) {
+      void vscode.window.showWarningMessage(tr('Positions were published, but template publishing did not complete. Review the project before publishing templates again.'));
+    }
+  }
+
+  private async validateCombinedPublish(root: string, template: TemplatePublishPlan, positions: PositionPublishPlan): Promise<boolean> {
+    const matches = () => publicationRootMatches(this.data, root) &&
+      sameAnnotationFile(template.projectRoot, root) && sameAnnotationFile(positions.root, root);
+    if (!matches()) {
+      void vscode.window.showWarningMessage(tr('The project changed before publishing. Start publishing again for the current project.'));
+      return false;
+    }
+    try {
+      const status = await this.validateTemplatePublishPlan(template, true);
+      if (!matches()) {
+        void vscode.window.showWarningMessage(tr('The project changed before publishing. Start publishing again for the current project.'));
+        return false;
+      }
+      if (status === 'ready') return true;
+      if (status === 'retry') void vscode.window.showWarningMessage(tr('Template publishing options changed. Review the selected resources and publish again.'));
+    } catch (error) {
+      if (error instanceof EnumRevisionChangedError) void vscode.window.showWarningMessage(error.message);
+      else if (error instanceof vscode.CancellationError) {
+        void vscode.window.showWarningMessage(tr('The project changed before publishing. Start publishing again for the current project.'));
+      } else void vscode.window.showErrorMessage(tr('Save failed: {error}', { error: String(error) }));
+    }
+    return false;
   }
 
   private async handlePublishPositions(selection: { rect: boolean; point: boolean }): Promise<void> {
@@ -533,7 +584,14 @@ class AssetGalleryController {
     };
   }
 
-  private async executePositionPublish(plan: PositionPublishPlan): Promise<boolean> {
+  private async executePositionPublish(plan: PositionPublishPlan, beforeWrite?: () => Promise<boolean>): Promise<boolean> {
+    const rootStillMatches = () => {
+      if (publicationRootMatches(this.data, plan.root)) return true;
+      void vscode.window.showWarningMessage(tr('The project changed before publishing. Start publishing again for the current project.'));
+      return false;
+    };
+    if (beforeWrite && !(await beforeWrite())) return false;
+    if (!rootStillMatches()) return false;
     const directory = templatesDirectory(plan.root);
     let result = publishPositionsByFormat(plan.root, directory, plan.format, plan.options);
     if (!result.ok && result.errors.includes('manual') && result.protectedFiles?.length) {
@@ -544,6 +602,8 @@ class AssetGalleryController {
         tr('Overwrite'),
       );
       if (overwrite !== tr('Overwrite')) return false;
+      if (beforeWrite && !(await beforeWrite())) return false;
+      if (!rootStillMatches()) return false;
       result = publishPositionsByFormat(plan.root, directory, plan.format, {
         ...plan.options,
         overwriteManual: true,
@@ -715,7 +775,18 @@ class AssetGalleryController {
     };
   }
 
-  private async executeTemplatePublish(plan: TemplatePublishPlan): Promise<boolean> {
+  private async validateTemplatePublishPlan(plan: TemplatePublishPlan, allowConfirmation: boolean): Promise<'ready' | 'retry' | 'cancel'> {
+    const check = await checkTemplatePublishTarget(plan.projectRoot, plan.targetFolder, plan.format, plan.packedWarning,
+      plan.generateEnum ? plan.absEnumPath : undefined, allowConfirmation);
+    if (!publicationRootMatches(this.data, plan.projectRoot)) throw new vscode.CancellationError();
+    if (check.status === 'ready') {
+      if (plan.generateEnum && plan.absEnumPath && plan.expectedEnumRevision) requireEnumRevision(plan.absEnumPath, plan.expectedEnumRevision);
+      plan.packedWarning = check.packedWarning;
+    }
+    return check.status;
+  }
+
+  private async executeTemplatePublish(plan: TemplatePublishPlan, allowReconfigure = true): Promise<boolean> {
     let acquired: string[] = [];
     const currentRootMatches = () => {
       const root = this.data.root || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
@@ -724,20 +795,21 @@ class AssetGalleryController {
     try {
       for (;;) {
         if (!currentRootMatches()) {
+          if (!allowReconfigure) throw new vscode.CancellationError();
           const revised = await this.prepareTemplatePublish(plan.format);
           if (!revised) return false;
           plan = revised;
           continue;
         }
-        const check = await checkTemplatePublishTarget(plan.projectRoot, plan.targetFolder, plan.format, plan.packedWarning,
-          plan.generateEnum ? plan.absEnumPath : undefined);
-        if (!currentRootMatches()) continue;
-        if (check.status === 'ready') {
-          if (!plan.absEnumPath || !plan.expectedEnumRevision ||
-              sameTemplateFileRevision(plan.expectedEnumRevision, readTemplateFileRevision(plan.absEnumPath))) break;
-          void vscode.window.showWarningMessage(tr('The enum file changed before publishing: {file}. Review the export options and try again.', { file: plan.absEnumPath }));
+        let status: 'ready' | 'retry' | 'cancel';
+        try { status = await this.validateTemplatePublishPlan(plan, allowReconfigure); }
+        catch (error) {
+          if (error instanceof vscode.CancellationError && allowReconfigure && !currentRootMatches()) continue;
+          throw error;
         }
-        if (check.status === 'cancel') return false;
+        if (status === 'ready') break;
+        if (status === 'cancel') return false;
+        if (!allowReconfigure) throw new TemplatePublishPlanChangedError(status);
         const revised = await this.prepareTemplatePublish(plan.format);
         if (!revised) return false;
         plan = revised;
@@ -781,6 +853,13 @@ class AssetGalleryController {
             plan.format,
             plan.expectedEnumRevision,
             plan.enumClassName,
+            async () => {
+              // Recheck after rendering finishes, immediately before the exporter
+              // touches any published output. Reconfiguration happens only after cleanup.
+              if (publicationToken.isCancellationRequested) throw new vscode.CancellationError();
+              const status = await this.validateTemplatePublishPlan(plan, false);
+              if (status !== 'ready') throw new TemplatePublishPlanChangedError(status);
+            },
           );
         },
       );
@@ -789,8 +868,14 @@ class AssetGalleryController {
       }));
       return true;
     } catch (e) {
-      if (e instanceof EnumRevisionChangedError) {
+      if (e instanceof PublishedTemplateBackupsChangedError) {
+        void vscode.window.showWarningMessage(e.message);
+        return true;
+      } else if (e instanceof EnumRevisionChangedError) {
         void vscode.window.showWarningMessage(String(e.message));
+      } else if (e instanceof TemplatePublishPlanChangedError) {
+        if (e.status === 'cancel') return false;
+        void vscode.window.showWarningMessage(tr('Template publishing options changed. Review the selected resources and publish again.'));
       } else if (e instanceof vscode.CancellationError) {
         void vscode.window.showInformationMessage(tr('Save to assets cancelled.'));
         return false;
@@ -802,6 +887,7 @@ class AssetGalleryController {
       for (const resource of acquired) publishingTemplateResources.delete(resource);
     }
     // Release the old resource group before reopening configuration or publishing again.
+    if (!allowReconfigure) return false;
     const revised = await this.prepareTemplatePublish(plan.format);
     return revised ? this.executeTemplatePublish(revised) : false;
   }

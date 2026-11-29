@@ -20,12 +20,13 @@ Module._load = function (request, parent, isMain) {
   };
   return originalLoad.call(this, request, parent, isMain);
 };
-let TemplateAssetData, decodeRgba, encodePngRgb, format, readTemplateFileRevision, readSplitTemplateSource, EnumRevisionChangedError;
+let TemplateAssetData, decodeRgba, encodePngRgb, format, readTemplateFileRevision, readSplitTemplateSource, EnumRevisionChangedError, requireEnumRevision, PublishedTemplateBackupsChangedError;
 try {
   ({ TemplateAssetData } = require('../out/templateAssetData'));
   ({ decodeRgba, encodePngRgb } = require('../out/pngCrop'));
   format = require('../out/splitTemplateFormat');
-  ({ readTemplateFileRevision, EnumRevisionChangedError } = require('../out/templateFileRevision'));
+  ({ readTemplateFileRevision, EnumRevisionChangedError, requireEnumRevision } = require('../out/templateFileRevision'));
+  ({ PublishedTemplateBackupsChangedError } = require('../out/templateFileTransaction'));
   ({ readSplitTemplateSource } = require('../out/featureData'));
 } finally {
   Module._load = originalLoad;
@@ -79,7 +80,7 @@ async function fixture(callback) {
   };
   const publish = (extra = {}) => exporter().saveToAssets(
     extra.assets || assets, !!extra.enumFile, extra.enumFile, extra.progress, extra.token, undefined,
-    extra.format || 'split', extra.expectedEnumRevision, extra.enumClassName);
+    extra.format || 'split', extra.expectedEnumRevision, extra.enumClassName, extra.beforeCommit);
   try { await callback({ root, source, assets, target, sourceJson, image, data, write, exporter, publish }); }
   finally { fs.rmSync(root, { recursive: true, force: true }); }
 }
@@ -313,7 +314,9 @@ test('rollback retains externally changed installed files and keeps recoverable 
     const destination = fault === 'crop' ? crop : enumFile;
     const original = fs.readFileSync(destination);
     const link = fs.linkSync;
+    const temporaryFiles = new Set();
     fs.linkSync = (from, to) => {
+      if (path.basename(from).startsWith('.ok-template-')) temporaryFiles.add(from);
       if (to === enumFile && path.basename(from).startsWith('.ok-template-')) {
         fs.writeFileSync(destination, 'external content during commit');
         throw new Error('injected final installation failure');
@@ -328,7 +331,8 @@ test('rollback retains externally changed installed files and keeps recoverable 
     const stage = fs.readdirSync(stageParent).find(name => name.startsWith(stagePrefix));
     assert(stage, 'failed rollback must retain and report the recoverable original');
     assert.deepEqual(fs.readFileSync(path.join(stageParent, stage, 'old', path.basename(destination))), original);
-    assert(!fs.readdirSync(f.target).some(name => name.startsWith('.ok-template-')), 'remove uninstalled temporary files');
+    assert(temporaryFiles.size > 0, 'record the actual private installation paths');
+    for (const temporary of temporaryFiles) assert(!fs.existsSync(temporary), `remove the actual temporary file: ${temporary}`);
   });
 });
 
@@ -556,6 +560,212 @@ test('both formats keep a deep source snapshot when progress callbacks mutate an
     assert(enumeration.includes('class Labels('));
     assert(enumeration.includes('保存 button_1920x1080_10_20'));
     assert(!enumeration.includes('other-project-label'));
+  });
+});
+
+test('enum validation classifies disappearance between stat and open without masking permissions', () => fixture(async f => {
+  const enumFile = path.join(f.assets, 'Labels.py');
+  await f.publish({ enumFile });
+  for (const race of ['missing', 'replacement', 'unchanged', 'permission']) {
+    fs.writeFileSync(enumFile, 'approved enum');
+    const expected = readTemplateFileRevision(enumFile);
+    const open = fs.openSync;
+    const injected = Object.assign(new Error(`injected ${race}`), { code: race === 'permission' ? 'EACCES' : 'ENOENT' });
+    let intercepted = false;
+    fs.openSync = (file, flags, ...args) => {
+      if (file === enumFile && flags === 'r' && !intercepted) {
+        intercepted = true;
+        if (race === 'missing') fs.unlinkSync(enumFile);
+        else if (race === 'replacement') fs.writeFileSync(enumFile, 'replacement enum');
+        throw injected;
+      }
+      return open(file, flags, ...args);
+    };
+    try {
+      if (race === 'permission') assert.throws(() => requireEnumRevision(enumFile, expected), error => error === injected);
+      else if (race === 'unchanged') assert.doesNotThrow(() => requireEnumRevision(enumFile, expected));
+      else assert.throws(() => requireEnumRevision(enumFile, expected), EnumRevisionChangedError);
+    } finally { fs.openSync = open; }
+    assert(intercepted);
+  }
+}));
+
+test('last commit enum checks and captured backups classify confirmed races and preserve permission failures', async () => {
+  for (const format of ['packed', 'split']) for (const phase of ['entry', 'backup']) for (const permission of [false, true]) await fixture(async f => {
+    const enumFile = path.join(f.assets, 'Labels.py');
+    await f.publish({ enumFile, format });
+    const expected = snapshot(f.assets);
+    const open = fs.openSync;
+    const link = fs.linkSync;
+    const rename = fs.renameSync;
+    let armed = false;
+    let intercepted = false;
+    const failure = Object.assign(new Error('injected last enum read'), { code: permission ? 'EACCES' : 'ENOENT' });
+    fs.linkSync = (from, to) => {
+      const result = link(from, to);
+      if (format === 'split' && path.basename(from).startsWith('.ok-template-') && path.dirname(to) === f.target) armed = true;
+      return result;
+    };
+    fs.renameSync = (from, to) => {
+      const result = rename(from, to);
+      if (format === 'packed' && to === path.join(f.assets, 'coco_annotations.json') && path.basename(from) === 'coco_annotations.json') armed = true;
+      return result;
+    };
+    fs.openSync = (file, flags, ...args) => {
+      const matches = typeof file === 'string' && (phase === 'entry' ? file === enumFile && armed
+        : path.basename(file) === 'Labels.py' && path.basename(path.dirname(file)) === 'old');
+      if (flags === 'r' && matches && !intercepted) {
+        intercepted = true;
+        if (!permission) {
+          if (phase === 'entry') { fs.unlinkSync(file); delete expected['Labels.py']; }
+          else {
+            fs.writeFileSync(file, 'external replacement enum');
+            expected['Labels.py'] = Buffer.from('external replacement enum').toString('base64');
+          }
+        }
+        throw failure;
+      }
+      return open(file, flags, ...args);
+    };
+    try {
+      await assert.rejects(f.publish({ enumFile, format }), error => permission ? error === failure : error instanceof EnumRevisionChangedError);
+    } finally { fs.openSync = open; fs.linkSync = link; fs.renameSync = rename; }
+    assert(intercepted, `${format}: inject at ${phase} after the earlier output installs`);
+    assert.deepEqual(snapshot(f.assets), expected);
+  });
+});
+
+test('restoration probes use every actual original before any published output moves', async () => {
+  for (const format of ['packed', 'split']) await fixture(async f => {
+    const enumFile = path.join(f.assets, 'Labels.py');
+    await f.publish({ enumFile, format });
+    const before = snapshot(f.assets);
+    const link = fs.linkSync;
+    const rename = fs.renameSync;
+    let probedOriginal = false;
+    let moved = false;
+    fs.linkSync = (from, to) => {
+      if (from === enumFile && path.basename(to).startsWith('restore-probe-')) {
+        probedOriginal = true;
+        throw Object.assign(new Error('original owner forbids hard links'), { code: 'EPERM' });
+      }
+      return link(from, to);
+    };
+    fs.renameSync = (...args) => { moved = true; return rename(...args); };
+    try { await assert.rejects(f.publish({ enumFile, format }), /hard-link creation failed. Existing files were kept/); }
+    finally { fs.linkSync = link; fs.renameSync = rename; }
+    assert(probedOriginal, 'an owned workspace probe cannot replace checking the actual original');
+    assert.equal(moved, false);
+    assert.deepEqual(snapshot(f.assets), before);
+  });
+});
+
+test('both formats call fresh validation after all staging and recheck cancellation and enum versions afterwards', async () => {
+  for (const format of ['packed', 'split']) for (const action of ['reject', 'cancel', 'enum-change']) await fixture(async f => {
+    const enumFile = path.join(f.assets, 'Labels.py');
+    await f.publish({ enumFile, format });
+    const expected = snapshot(f.assets);
+    const token = { isCancellationRequested: false };
+    const denied = new Error('fresh project validation rejected the destination');
+    let called = 0;
+    let moved = false;
+    const rename = fs.renameSync;
+    fs.renameSync = (...args) => { moved = true; return rename(...args); };
+    const beforeCommit = async () => {
+      called++;
+      const stageParent = format === 'split' ? f.target : f.assets;
+      const stagePrefix = format === 'split' ? '.ok-toolkit-split-' : '.ok-toolkit-export-';
+      const stage = fs.readdirSync(stageParent).find(name => name.startsWith(stagePrefix));
+      assert(stage, 'rendered output exists before fresh validation');
+      assert(fs.readdirSync(path.join(stageParent, stage, format === 'split' ? 'new' : 'images')).length > 0);
+      const enumStage = fs.readdirSync(f.assets).find(name => name.startsWith('.ok-toolkit-enum-'));
+      assert(fs.existsSync(path.join(f.assets, enumStage, 'new', 'Labels.py')), 'enum rendering also finished');
+      await new Promise(resolve => setImmediate(resolve));
+      if (action === 'reject') throw denied;
+      if (action === 'cancel') token.isCancellationRequested = true;
+      if (action === 'enum-change') {
+        fs.writeFileSync(enumFile, 'changed while checking current project config');
+        expected['Labels.py'] = Buffer.from('changed while checking current project config').toString('base64');
+      }
+    };
+    try {
+      await assert.rejects(f.publish({ enumFile, format, token, beforeCommit }),
+        error => action === 'reject' ? error === denied : action === 'cancel' ? error instanceof CancellationError : error instanceof EnumRevisionChangedError);
+    } finally { fs.renameSync = rename; }
+    assert.equal(called, 1);
+    assert.equal(moved, false);
+    assert.deepEqual(snapshot(f.assets), expected);
+  });
+});
+
+test('successful publication retains changed or unreadable backups and keeps the new output installed', async () => {
+  for (const target of ['split-crop', 'split-enum', 'packed-enum', 'packed-nested-enum', 'unreadable-backup']) await fixture(async f => {
+    const format = target.startsWith('packed') ? 'packed' : 'split';
+    const enumFile = path.join(f.assets, ...(target === 'packed-nested-enum' ? ['images', 'Labels.py'] : ['Labels.py']));
+    await f.publish({ enumFile, format });
+    const crop = path.join(f.target, '保存 button_1920x1080_10_20_30x20_2_4.png');
+    const originalPath = target === 'split-crop' || target === 'unreadable-backup' ? crop : enumFile;
+    const originalBytes = fs.readFileSync(originalPath);
+    const descriptor = fs.openSync(originalPath, 'r+');
+    const link = fs.linkSync;
+    const rename = fs.renameSync;
+    const open = fs.openSync;
+    let committed = false;
+    let observedError;
+    const editOldDescriptor = () => {
+      committed = true;
+      if (target !== 'unreadable-backup') {
+        const bytes = Buffer.from('external edit through retained descriptor');
+        fs.writeSync(descriptor, bytes, 0, bytes.length, 0);
+        fs.ftruncateSync(descriptor, bytes.length);
+      }
+    };
+    fs.linkSync = (from, to) => {
+      const result = link(from, to);
+      if (to === enumFile && path.basename(from).startsWith('.ok-template-')) editOldDescriptor();
+      return result;
+    };
+    fs.renameSync = (from, to) => {
+      const result = rename(from, to);
+      if (target === 'packed-nested-enum' && to === path.join(f.assets, 'coco_annotations.json') && path.basename(from) === 'coco_annotations.json') editOldDescriptor();
+      return result;
+    };
+    fs.openSync = (file, flags, ...args) => {
+      if (target === 'unreadable-backup' && committed && flags === 'r' && path.basename(file) === path.basename(crop)
+        && path.basename(path.dirname(file)) === 'old') {
+        throw Object.assign(new Error('backup could not be inspected'), { code: 'EACCES' });
+      }
+      return open(file, flags, ...args);
+    };
+    f.data.categories[0].name = 'published replacement';
+    try {
+      await assert.rejects(f.publish({ enumFile, format }), error => {
+        observedError = error;
+        return error instanceof PublishedTemplateBackupsChangedError;
+      });
+    } finally { fs.linkSync = link; fs.renameSync = rename; fs.openSync = open; fs.closeSync(descriptor); }
+    assert(committed, 'change the old inode after its backup check, at the last successful installation');
+    assert(observedError.message.includes('Templates were published'));
+    assert(observedError.paths.length > 0);
+    const findBackup = directory => {
+      for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+        const file = path.join(directory, entry.name);
+        if (entry.isDirectory()) { const found = findBackup(file); if (found) return found; }
+        else if (entry.name === path.basename(originalPath) && ['old', 'old-images'].includes(path.basename(directory))) return file;
+      }
+    };
+    const backup = findBackup(f.assets);
+    assert(backup, 'the reported stage keeps the external version recoverable');
+    if (target === 'unreadable-backup') assert.deepEqual(fs.readFileSync(backup), originalBytes);
+    else assert.equal(fs.readFileSync(backup, 'utf8'), 'external edit through retained descriptor');
+    assert(fs.readFileSync(enumFile, 'utf8').includes('published replacement'), 'published enum is not rolled back');
+    if (format === 'split') {
+      assert(fs.existsSync(path.join(f.target, 'published replacement_30x20_2_4.png')));
+      assert(!fs.existsSync(crop), 'stale crop deletion remains published');
+    } else {
+      const coco = JSON.parse(fs.readFileSync(path.join(f.assets, 'coco_annotations.json'), 'utf8'));
+      assert(coco.categories.some(category => category.name === 'published replacement'));
+    }
   });
 });
 

@@ -87,7 +87,11 @@ function plain(value) { return JSON.parse(JSON.stringify(value)); }
       assert.strictEqual(picked.point, selection.includes('point'));
       effects.push('configure positions'); return positionPlan;
     },
-    executePositionPublish: async () => { effects.push('write positions'); return positionSuccess; },
+    validateCombinedPublish: async () => true,
+    executePositionPublish: async (_plan, beforeWrite) => {
+      if (beforeWrite && !(await beforeWrite())) return false;
+      effects.push('write positions'); return positionSuccess;
+    },
     executeTemplatePublish: async () => { effects.push('write template'); },
   };
   async function run(expected) {

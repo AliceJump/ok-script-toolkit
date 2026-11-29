@@ -18,6 +18,7 @@ The PNG itself is 160×48. Each template has its own image: reference dimensions
 - Duplicate names are deduplicated only when filename, dimensions, and pixels agree. Other duplicates and case-folding collisions block export.
 - Re-export replaces current templates and removes obsolete crops while preserving subdirectories. Cancellation is available during validation and staging; once committing starts, publication finishes or attempts rollback. If rollback also fails, some new output may remain and the error identifies retained backups for recovery.
 - The filesystems holding Split output and enum files must support hard links. Publication checks each actual destination directory before changing existing output; a failed check preserves existing files and reports an error. External changes detected during commit stop replacement. Files that cannot be restored automatically are retained, with their locations included in the error.
+- After committing, old crop and enum backups are checked again before cleanup. Changed or unverifiable backups are retained with a warning that templates have already been published; the new output is not rolled back. Pause external tools that keep old file handles open for writing during publication. Arbitrarily late writes after the final check cannot be coordinated atomically and are outside this commit boundary's protection.
 - Original screenshots, authoring COCO, and legacy runtime COCO assets remain intact. Enum files must stay outside both the Split directory and the authoring directory.
 
 The framework defaults to `assets/templates` for the main application. A project can declare its runtime path:
@@ -34,6 +35,8 @@ A failed configuration probe also blocks main-project Split publication rather t
 
 Both export formats check the enum path and prevent writes into an active main or custom-script Split directory. Publication uses the enum class name reviewed during configuration. If the enum file changes after confirmation, the flow asks you to review the export options again. JetBrains background publication loads the selected project and authoring directory independently, so a late refresh in another panel cannot replace the publication's source data.
 
+Runtime configuration is probed again after all staging finishes and before published files are replaced, so a source changed during rendering stops the old destination's commit. Combined Template and position publication checks the whole group's project and options before the first write and after a position overwrite confirmation. If templates become invalid after positions have published, the remaining publication stops with an explicit partial-completion message; templates are never independently switched to another project. Combined publication does not provide cross-resource rollback.
+
 ## Originals, previews, and editing
 
 Runtime previews crop `[0, 0, crop width, crop height]` from the exported PNG. They never apply original screenshot coordinates a second time. Original-image navigation and annotation editing resolve the feature name against current authoring COCO.
@@ -48,7 +51,9 @@ VS Code can edit the matched authoring directory. References outside that direct
 
 **Packed COCO (legacy)** still creates `images/*.png` and one `coco_annotations.json` for existing COCO consumers or older framework versions. Selecting a format does not rewrite game code, framework configuration, or authoring data.
 
-Publishing Packed COCO does not delete existing Split files. If the selected source's runtime Split directory contains templates, the dialog explains that matching Split names still take precedence and offers to continue or cancel. Conversely, after publishing Split, names missing from Split may still load from COCO while that legacy source remains enabled. A complete migration requires adjusting `coco_feature_json` as appropriate for the project.
+With the default directory layout, Packed COCO leaves the separate Split directory intact. Publication is blocked if any active Split source overlaps the `images` directory that Packed replaces, including path aliases. Choose another target or adjust the runtime source. For example, `template_folder = 'assets/images/runtime'` prevents Packed publication into `assets`. When the directories do not overlap and the selected Split source contains templates, the dialog explains that matching Split names still take precedence and offers to continue or cancel. Conversely, after publishing Split, names missing from Split may still load from COCO while that legacy source remains enabled. A complete migration requires adjusting `coco_feature_json` as appropriate for the project.
+
+Packed also preflights hard-link support and restoration of an existing enum when generating the optional enum outside `images`, such as the default `assets/LabelEnum.py`. A failed check stops publication and preserves old output. Leave the enum path empty to skip enum generation and this preflight. Existing configurations that install the enum with the `images` directory also skip that hard-link preflight, while still checking the reviewed enum version.
 
 If the main configuration probe fails, Packed publishing warns that Split precedence cannot be verified and allows continuing or cancelling. A known invalid active Split directory must be repaired first; it is not treated as an absent Split source.
 

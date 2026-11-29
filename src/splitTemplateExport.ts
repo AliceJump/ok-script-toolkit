@@ -5,7 +5,7 @@ import { decodeRgba, encodePngRgb } from './pngCrop';
 import { tr } from './localization';
 import { parseSplitTemplateFilename, roundTemplateCoordinate, splitTemplateFilenameKey } from './splitTemplateFormat';
 import { enumRevisionChanged, readTemplateFileRevision, requireEnumRevision, sameTemplateFileRevision, TemplateFileRevision } from './templateFileRevision';
-import { commitTemplateFile, prepareTemplateFileWorkspace, rollbackTemplateFile, TemplateFileMove } from './templateFileTransaction';
+import { commitTemplateFile, prepareTemplateFileWorkspace, probeTemplateFileRestoration, rollbackTemplateFile, TemplateFileMove, verifyTemplateBackups } from './templateFileTransaction';
 
 export class SplitTemplateExportCancelledError extends Error {}
 
@@ -18,6 +18,7 @@ interface SplitTemplateExportOptions {
   writeEnum?: (stagedFile: string, labels: string[]) => void;
   onProgress?: (done: number, total: number) => void;
   isCancelled?: () => boolean;
+  beforeCommit?: () => Promise<void>;
 }
 
 /** Resolve existing ancestors as well as the missing suffix, so symlink aliases cannot overlap sources. */
@@ -55,7 +56,7 @@ function outputChanged(): Error {
 
 /** Stage every crop and the optional enum before replacing any existing published file. */
 export async function exportSplitTemplates(options: SplitTemplateExportOptions): Promise<void> {
-  const { data, sourceDirectory, targetDirectory, enumFile, expectedEnumRevision, writeEnum, onProgress, isCancelled } = options;
+  const { data, sourceDirectory, targetDirectory, enumFile, expectedEnumRevision, writeEnum, onProgress, isCancelled, beforeCommit } = options;
   const cancelled = () => {
     if (isCancelled?.()) throw new SplitTemplateExportCancelledError();
   };
@@ -165,6 +166,7 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
       stagedEnum = path.join(enumStagingRoot, 'new', path.basename(enumFile));
       writeEnum(stagedEnum, [...seen.keys()].sort());
     }
+    await beforeCommit?.();
     cancelled();
     // Rendering yields to the IDE, so another editor may have changed the output since validation.
     const currentFiles = existingCrops(targetDirectory);
@@ -190,6 +192,9 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
       const directory = path.dirname(move.destination);
       if (!workspaces.has(directory)) workspaces.set(directory, prepareTemplateFileWorkspace(directory));
     }
+    for (const move of moves) {
+      if (move.expected.exists) probeTemplateFileRestoration(move.destination, workspaces.get(path.dirname(move.destination))!);
+    }
     try {
       for (const move of moves) {
         commitTemplateFile(move, workspaces.get(path.dirname(move.destination))!);
@@ -208,6 +213,12 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
       }
       throw error;
     }
+    // The new output is already installed. An old open descriptor can still edit a backup;
+    // preserve detected changes here instead of rolling published output back over them.
+    try {
+      verifyTemplateBackups(moves.filter(move => move.hadOriginal).map(move => ({ file: move.backup, expected: move.expected })),
+        [stagingRoot, enumStagingRoot, ...workspaces.values()].filter((value): value is string => value !== undefined));
+    } catch (error) { preserveStaging = true; throw error; }
   } finally {
     if (!preserveStaging) {
       try { fs.rmSync(stagingRoot, { recursive: true, force: true }); } catch { /* Keep the export result. */ }

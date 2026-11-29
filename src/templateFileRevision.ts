@@ -48,6 +48,26 @@ export function enumRevisionChanged(file: string): Error {
   return new EnumRevisionChangedError(file);
 }
 
+export function requireTemplateFileRevision(file: string, expected: TemplateFileRevision, changed: () => Error): TemplateFileRevision {
+  let current: TemplateFileRevision;
+  try { current = readTemplateFileRevision(file); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    // The file can disappear between lstat and open. Confirm its current state instead
+    // of disguising permission or unrelated I/O failures as a changed user selection.
+    try { current = readTemplateFileRevision(file); }
+    catch (retryError) {
+      if ((retryError as NodeJS.ErrnoException).code === 'ENOENT' && !fs.lstatSync(file, { throwIfNoEntry: false })) {
+        throw changed();
+      }
+      throw retryError;
+    }
+    if (!current.exists) throw changed();
+  }
+  if (!sameTemplateFileRevision(current, expected)) throw changed();
+  return current;
+}
+
 export function requireEnumRevision(file: string, expected: TemplateFileRevision): void {
-  if (!sameTemplateFileRevision(readTemplateFileRevision(file), expected)) throw enumRevisionChanged(file);
+  requireTemplateFileRevision(file, expected, () => enumRevisionChanged(file));
 }

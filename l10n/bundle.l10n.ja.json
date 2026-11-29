@@ -293,5 +293,10 @@
   "Template output changed while being read: {file}": "読み取り中にテンプレートの出力が変更されました: {file}",
   "The enum file changed before publishing: {file}. Review the export options and try again.": "公開前に列挙型ファイルが変更されました: {file}。エクスポート設定を確認して再試行してください。",
   "Cannot safely publish templates to {path}: hard-link creation failed. Existing files were kept.": "{path} にテンプレートを安全に公開できません。ハードリンクの作成に失敗しました。既存のファイルは保持されています。",
-  "The enum file conflicts with an active Split template folder: {path}. Choose a different enum path.": "列挙型ファイルが使用中の Split テンプレートフォルダーと競合しています: {path}。別の列挙型ファイルのパスを選択してください。"
+  "The enum file conflicts with an active Split template folder: {path}. Choose a different enum path.": "列挙型ファイルが使用中の Split テンプレートフォルダーと競合しています: {path}。別の列挙型ファイルのパスを選択してください。",
+  "Packed export would replace an active Split template folder: {path}. Choose a different export target or runtime folder.": "Packed エクスポートにより、使用中の Split テンプレートフォルダーが置き換えられます: {path}。別のエクスポート先または実行時フォルダーを選択してください。",
+  "The project changed before publishing. Start publishing again for the current project.": "公開前にプロジェクトが切り替わりました。現在のプロジェクトで公開をやり直してください。",
+  "Template publishing options changed. Review the selected resources and publish again.": "テンプレートの公開設定が変更されました。選択したリソースを確認してから再度公開してください。",
+  "Positions were published, but template publishing did not complete. Review the project before publishing templates again.": "位置リソースは公開されましたが、テンプレートの公開は完了していません。プロジェクトを確認してからテンプレートを再度公開してください。",
+  "Templates were published, but a backup changed or could not be verified. Backups were kept at {paths}: {error}": "テンプレートは公開されましたが、バックアップが変更されたか、確認できませんでした。バックアップの保存先: {paths}。詳細: {error}"
 }
