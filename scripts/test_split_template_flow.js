@@ -16,7 +16,7 @@ function reset(overrides = {}) {
     format: 'split', cancelFormat: false, targets: ['assets'], picks: 0,
     enumPath: 'assets/Labels.py', windowConfig: {}, continuePacked: false,
     probes: [], writes: [], warnings: [], notices: [], errors: [], settings: [], inputs: 0,
-    save: undefined,
+    save: undefined, probeHook: undefined, beforeProgress: undefined,
   }, overrides);
 }
 reset();
@@ -35,7 +35,7 @@ const vscode = {
       return items.find(item => item.target && item.label === target);
     },
     showInputBox: async () => { state.inputs++; return ''; },
-    withProgress: async (_, run) => run({ report() {} }, { isCancellationRequested: false }),
+    withProgress: async (_, run) => { state.beforeProgress?.(); return run({ report() {} }, { isCancellationRequested: false }); },
     showInformationMessage: message => state.notices.push(message),
     showWarningMessage: async (message, options, action) => {
       state.warnings.push({ message, modal: options?.modal === true, action });
@@ -63,7 +63,7 @@ const dependencies = {
   './cocoAnnotationData': require('../out/cocoAnnotationData'),
   './screenshotCapture': {
     getProjectConfig: () => ({ root: project, pythonPath: 'project-python' }),
-    probeWindowConfig: async (...args) => { state.probes.push(args); return state.windowConfig; },
+    probeWindowConfig: async (...args) => { state.probes.push(args); state.probeHook?.(...args); return state.windowConfig; },
   },
   './projectConfig': {
     labelEnumPathSetting: () => state.enumPath, ideSetting: () => '',
@@ -325,6 +325,39 @@ function assertProbes(count = 2) { assert.deepStrictEqual(state.probes, Array.fr
   assert.strictEqual(state.writes.length, 1);
   clearDirectory(configured);
 
+  const otherProject = path.join(project, 'other-project');
+  fs.mkdirSync(otherProject, { recursive: true });
+  for (const phase of ['before-probe', 'during-probe', 'before-save', 'during-save']) {
+    reset();
+    host.data.root = project;
+    const oldPlan = await prepare();
+    state.targets = ['assets'];
+    if (phase === 'before-probe') host.data.root = otherProject;
+    if (phase === 'during-probe') state.probeHook = current => {
+      if (current === project) host.data.root = otherProject;
+    };
+    if (phase === 'before-save') state.beforeProgress = () => { host.data.root = otherProject; };
+    if (phase === 'during-save') state.save = async (...args) => {
+      const cancellation = args[4];
+      assert.strictEqual(cancellation.isCancellationRequested, false);
+      host.data.root = otherProject;
+      assert.strictEqual(cancellation.isCancellationRequested, true, 'a switched project cancels a staged publication before its commit');
+      throw new vscode.CancellationError();
+    };
+    try {
+      const saved = await execute(oldPlan);
+      if (phase === 'before-probe' || phase === 'during-probe') {
+        assert.strictEqual(saved, true);
+        assert.strictEqual(state.writes.length, 1);
+        assert.strictEqual(state.writes[0][0], path.join(otherProject, 'assets'), 'a different project needs a newly configured target');
+      } else {
+        assert.strictEqual(saved, false);
+        assert.strictEqual(state.writes.length, phase === 'before-save' ? 0 : 1);
+        assert.strictEqual(state.notices.at(-1), 'Save to assets cancelled.');
+      }
+    } finally { host.data.root = project; }
+  }
+
   // Parent directories can differ while their Split subdirectories alias one another.
   fs.mkdirSync(customSplit, { recursive: true });
   let linked = false;
@@ -342,6 +375,18 @@ function assertProbes(count = 2) { assert.deepStrictEqual(state.probes, Array.fr
       assert.strictEqual(await execute({ ...aliasedMain, targetFolder: path.join(project, 'ok_tasks/assets'), targetLabel: 'ok_tasks/assets' }), false);
       assert.strictEqual(state.writes.length, 1, 'physical Split directory aliases conflict even without an enum');
     } finally { finish(); await first; }
+    state.save = undefined;
+    crop(customSplit);
+    reset({ format: 'packed', continuePacked: true });
+    const confirmedAlias = await prepare();
+    const replacementSource = path.join(project, 'replacement-split');
+    crop(replacementSource);
+    fs.unlinkSync(defaultSplit);
+    fs.symlinkSync(replacementSource, defaultSplit, 'junction');
+    state.continuePacked = false;
+    assert.strictEqual(await execute(confirmedAlias), false, 'redirecting an accepted logical folder requires confirmation for the new physical source');
+    assert.strictEqual(state.writes.length, 0);
+    assert.strictEqual(state.warnings.length, 2);
     fs.unlinkSync(defaultSplit);
   }
 

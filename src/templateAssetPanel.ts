@@ -120,29 +120,32 @@ async function checkTemplatePublishTarget(
       }
     }
     let warning: string | undefined;
+    let warningIdentity: string | undefined;
     if (format === 'packed') {
       const directory = mainTarget ? sources.main : sources.custom;
       if (mainTarget && !config) {
         warning = tr('Could not read the project template configuration. Existing Split templates may override this Packed COCO export. Continue publishing?');
+        warningIdentity = 'unknown-config';
       } else if (directory) {
         try {
           if (readSplitTemplateSource(directory).size > 0) {
             warning = tr('Split templates in {path} take precedence over Packed COCO templates with the same names. Continue publishing Packed COCO while keeping those Split files?', { path: directory });
+            warningIdentity = JSON.stringify(['active-split', templatePublishResourceKey(directory)]);
           }
         } catch (error) {
           void vscode.window.showErrorMessage(tr('Could not load Split templates from {path}: {error}', { path: directory, error: String(error) }));
           return { status: 'retry' };
         }
       }
-      if (warning && warning !== acceptedWarning) {
+      if (warning && warningIdentity !== acceptedWarning) {
         const proceed = tr('Continue publishing');
         if (await vscode.window.showWarningMessage(warning, { modal: true }, proceed) !== proceed) return { status: 'cancel' };
-        acceptedWarning = warning;
+        acceptedWarning = warningIdentity;
         // Configuration may have changed while the confirmation was open.
         continue;
       }
     }
-    return { status: 'ready', packedWarning: warning };
+    return { status: 'ready', packedWarning: warningIdentity };
   }
 }
 
@@ -689,9 +692,20 @@ class AssetGalleryController {
 
   private async executeTemplatePublish(plan: TemplatePublishPlan): Promise<boolean> {
     let acquired: string[] = [];
+    const currentRootMatches = () => {
+      const root = this.data.root || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+      return !!root && sameAnnotationFile(root, plan.projectRoot);
+    };
     try {
       for (;;) {
+        if (!currentRootMatches()) {
+          const revised = await this.prepareTemplatePublish(plan.format);
+          if (!revised) return false;
+          plan = revised;
+          continue;
+        }
         const check = await checkTemplatePublishTarget(plan.projectRoot, plan.targetFolder, plan.format, plan.packedWarning);
+        if (!currentRootMatches()) continue;
         if (check.status === 'ready') break;
         if (check.status === 'cancel') return false;
         const revised = await this.prepareTemplatePublish(plan.format);
@@ -718,6 +732,11 @@ class AssetGalleryController {
           cancellable: true,
         },
         async (progress, token) => {
+          if (!currentRootMatches()) throw new vscode.CancellationError();
+          const publicationToken: vscode.CancellationToken = {
+            get isCancellationRequested() { return token.isCancellationRequested || !currentRootMatches(); },
+            onCancellationRequested: token.onCancellationRequested,
+          };
           await this.data.saveToAssets(
             plan.targetFolder,
             plan.generateEnum,
@@ -727,7 +746,7 @@ class AssetGalleryController {
                 ? tr('Exporting templates {done}/{total}…', { done, total })
                 : tr('Packing pages {done}/{total}…', { done, total }) });
             },
-            token,
+            publicationToken,
             plan.folderUri,
             plan.format,
           );
