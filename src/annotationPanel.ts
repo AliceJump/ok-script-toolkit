@@ -55,6 +55,8 @@ interface PendingLoadRequest {
   imagePath: string;
   mode: UnifiedAnnotationMode;
   snapshot: ModeSnapshot;
+  focusName?: string;
+  focusAnnotationId?: number;
 }
 
 type AnnotationWriteResult = 'saved' | 'changed' | 'failed';
@@ -276,6 +278,10 @@ class AnnotationController {
     if (this.pendingConflictSession?.mode === mode && this.pendingConflictSession.imagePath === imagePath) {
       this.pendingConflictSession = undefined;
     }
+    if (this.focusName === request.focusName && this.focusAnnotationId === request.focusAnnotationId) {
+      this.focusName = undefined;
+      this.focusAnnotationId = undefined;
+    }
   }
 
   private async processEditorSave(
@@ -387,6 +393,8 @@ class AnnotationController {
     this._currentImage = imagePath;
     const generation = ++this.generation;
     const loadingMode = this.mode;
+    const focusName = this.focusName;
+    const focusAnnotationId = this.focusAnnotationId;
     const snapshot = this.snapshotForMode(imagePath, loadingMode);
 
     let imageBase64 = '';
@@ -405,7 +413,7 @@ class AnnotationController {
     const requestId = ++this.loadRequestSequence;
     const expectedEditorVersion = this.editorVersions.get(this.editorStateKey(imagePath, loadingMode)) ?? 0;
     this.pendingLoadRequests.clear();
-    this.pendingLoadRequests.set(requestId, { requestId, generation, imagePath, mode: loadingMode, snapshot });
+    this.pendingLoadRequests.set(requestId, { requestId, generation, imagePath, mode: loadingMode, snapshot, focusName, focusAnnotationId });
     await this.webview.postMessage({
       type: 'load',
       loadRequestId: requestId,
@@ -421,8 +429,8 @@ class AnnotationController {
       currentIndex: this._imageList.indexOf(imagePath),
       totalImages: this._imageList.length,
       filename: path.basename(imagePath),
-      focusName: this.focusName,
-      focusAnnotationId: this.focusAnnotationId,
+      focusName,
+      focusAnnotationId,
     });
   }
 
@@ -478,8 +486,6 @@ class AnnotationController {
         this.pendingLoadRequests.delete(msg.loadRequestId);
         this.noteEditorVersion(msg.imagePath, msg.mode, msg.editorVersion);
         this.commitAcceptedLoad(request);
-        this.focusName = undefined;
-        this.focusAnnotationId = undefined;
         break;
       }
       case 'loadRejected': {

@@ -45,6 +45,7 @@ interface TemplatePublishPlan {
   generateEnum: boolean;
   absEnumPath?: string;
   format: TemplateExportFormat;
+  packedWarning?: string;
 }
 
 type PublishResource = 'template' | 'rect' | 'point';
@@ -96,6 +97,53 @@ function templatePublishResourceKey(file: string): string {
 function templatePublishResourcesOverlap(left: string, right: string): boolean {
   return [path.relative(left, right), path.relative(right, left)].some(relative =>
     relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`)));
+}
+
+async function checkTemplatePublishTarget(
+  projectRoot: string, targetFolder: string, format: TemplateExportFormat, acceptedWarning?: string,
+): Promise<{ status: 'ready' | 'retry' | 'cancel'; packedWarning?: string }> {
+  for (;;) {
+    const { pythonPath } = getProjectConfig();
+    const config = await probeWindowConfig(projectRoot, pythonPath);
+    const sources = resolveSplitFeatureFolders(projectRoot, config?.templateFolder, config?.templateFolderDeclared);
+    const mainTarget = sameAnnotationFile(targetFolder, path.join(projectRoot, 'assets'));
+    if (format === 'split' && mainTarget) {
+      let warning: string | undefined;
+      if (!config) warning = tr('Could not read the project template configuration. Choose ok_tasks/assets or fix the project interpreter/configuration before publishing Split templates.');
+      else if (!sources.main) warning = tr('The main Split source is disabled. Choose ok_tasks/assets or enable template_matching.template_folder before publishing Split templates.');
+      else if (!sameAnnotationFile(sources.main, path.join(targetFolder, 'templates'))) {
+        warning = tr('The main project reads Split templates from {path}. Choose ok_tasks/assets or set template_matching.template_folder to assets/templates before publishing here.', { path: sources.main });
+      }
+      if (warning) {
+        void vscode.window.showWarningMessage(warning);
+        return { status: 'retry' };
+      }
+    }
+    let warning: string | undefined;
+    if (format === 'packed') {
+      const directory = mainTarget ? sources.main : sources.custom;
+      if (mainTarget && !config) {
+        warning = tr('Could not read the project template configuration. Existing Split templates may override this Packed COCO export. Continue publishing?');
+      } else if (directory) {
+        try {
+          if (readSplitTemplateSource(directory).size > 0) {
+            warning = tr('Split templates in {path} take precedence over Packed COCO templates with the same names. Continue publishing Packed COCO while keeping those Split files?', { path: directory });
+          }
+        } catch (error) {
+          void vscode.window.showErrorMessage(tr('Could not load Split templates from {path}: {error}', { path: directory, error: String(error) }));
+          return { status: 'retry' };
+        }
+      }
+      if (warning && warning !== acceptedWarning) {
+        const proceed = tr('Continue publishing');
+        if (await vscode.window.showWarningMessage(warning, { modal: true }, proceed) !== proceed) return { status: 'cancel' };
+        acceptedWarning = warning;
+        // Configuration may have changed while the confirmation was open.
+        continue;
+      }
+    }
+    return { status: 'ready', packedWarning: warning };
+  }
 }
 
 /**
@@ -503,7 +551,7 @@ class AssetGalleryController {
     if (plan) await this.executeTemplatePublish(plan);
   }
 
-  private async prepareTemplatePublish(): Promise<TemplatePublishPlan | undefined> {
+  private async prepareTemplatePublish(selectedFormat?: TemplateExportFormat): Promise<TemplatePublishPlan | undefined> {
     this.data.load();
     if (this.data.readErrors.length) {
       void vscode.window.showErrorMessage(tr('The annotation source is invalid. Fix the source file before saving or exporting.'));
@@ -519,7 +567,7 @@ class AssetGalleryController {
       return undefined;
     }
     const projectRoot = this.data.root || folder.uri.fsPath;
-    const formatPick = await vscode.window.showQuickPick([
+    const formatPick = selectedFormat ? { format: selectedFormat } : await vscode.window.showQuickPick([
       { label: tr('Split templates (recommended)'),
         description: tr('One cropped PNG per template; geometry is stored in its filename.'), format: 'split' as const },
       { label: tr('Packed COCO (legacy)'),
@@ -529,7 +577,6 @@ class AssetGalleryController {
     const format = formatPick.format;
     const { pythonPath } = getProjectConfig();
     const windowConfig = await probeWindowConfig(projectRoot, pythonPath);
-    const splitSources = resolveSplitFeatureFolders(projectRoot, windowConfig?.templateFolder, windowConfig?.templateFolderDeclared);
     const targets: SaveTarget[] = [
       { label: 'assets', description: tr('saveToAssetsStandaloneApp'), folder: path.join(projectRoot, 'assets') },
       { label: 'ok_tasks/assets', description: tr('saveToAssetsCustomScripts'), folder: path.join(projectRoot, 'ok_tasks', 'assets') },
@@ -553,6 +600,7 @@ class AssetGalleryController {
 
     let targetFolder = '';
     let targetLabel = '';
+    let packedWarning: string | undefined;
     let enumPathDecided = false;
     for (;;) {
       const quickPickItems = saveToAssetsItems({
@@ -575,42 +623,10 @@ class AssetGalleryController {
       if (!pick) return undefined;
       if (pick.separator) continue;
       if (pick.target) {
-        const mainTarget = sameAnnotationFile(pick.target, path.join(projectRoot, 'assets'));
-        if (format === 'split' && mainTarget) {
-          if (!windowConfig) {
-            void vscode.window.showWarningMessage(tr('Could not read the project template configuration. Choose ok_tasks/assets or fix the project interpreter/configuration before publishing Split templates.'));
-            continue;
-          }
-          if (!splitSources.main) {
-            void vscode.window.showWarningMessage(tr('The main Split source is disabled. Choose ok_tasks/assets or enable template_matching.template_folder before publishing Split templates.'));
-            continue;
-          }
-          if (!sameAnnotationFile(splitSources.main, path.join(pick.target, 'templates'))) {
-            void vscode.window.showWarningMessage(tr('The main project reads Split templates from {path}. Choose ok_tasks/assets or set template_matching.template_folder to assets/templates before publishing here.', { path: splitSources.main }));
-            continue;
-          }
-        }
-        if (format === 'packed') {
-          const splitDirectory = mainTarget ? splitSources.main : splitSources.custom;
-          let warning: string | undefined;
-          if (mainTarget && !windowConfig) {
-            warning = tr('Could not read the project template configuration. Existing Split templates may override this Packed COCO export. Continue publishing?');
-          } else if (splitDirectory) {
-            try {
-              if (readSplitTemplateSource(splitDirectory).size > 0) {
-                warning = tr('Split templates in {path} take precedence over Packed COCO templates with the same names. Continue publishing Packed COCO while keeping those Split files?', { path: splitDirectory });
-              }
-            } catch (error) {
-              void vscode.window.showErrorMessage(tr('Could not load Split templates from {path}: {error}', { path: splitDirectory, error: String(error) }));
-              continue;
-            }
-          }
-          if (warning) {
-            const proceed = tr('Continue publishing');
-            const choice = await vscode.window.showWarningMessage(warning, { modal: true }, proceed);
-            if (choice !== proceed) return undefined;
-          }
-        }
+        const check = await checkTemplatePublishTarget(projectRoot, pick.target, format);
+        if (check.status === 'retry') continue;
+        if (check.status === 'cancel') return undefined;
+        packedWarning = check.packedWarning;
         targetFolder = pick.target;
         targetLabel = pick.label;
         break;
@@ -667,15 +683,25 @@ class AssetGalleryController {
       generateEnum,
       absEnumPath,
       format,
+      packedWarning,
     };
   }
 
   private async executeTemplatePublish(plan: TemplatePublishPlan): Promise<boolean> {
     let acquired: string[] = [];
     try {
+      for (;;) {
+        const check = await checkTemplatePublishTarget(plan.projectRoot, plan.targetFolder, plan.format, plan.packedWarning);
+        if (check.status === 'ready') break;
+        if (check.status === 'cancel') return false;
+        const revised = await this.prepareTemplatePublish(plan.format);
+        if (!revised) return false;
+        plan = revised;
+      }
       const enumFile = plan.generateEnum
         ? path.resolve(plan.projectRoot, plan.absEnumPath || path.join(plan.targetFolder, 'LabelEnum.py')) : undefined;
-      const resources = [...new Set([plan.targetFolder, ...(enumFile ? [enumFile] : [])].map(templatePublishResourceKey))].sort();
+      const splitDirectory = plan.format === 'split' ? [path.join(plan.targetFolder, 'templates')] : [];
+      const resources = [...new Set([plan.targetFolder, ...splitDirectory, ...(enumFile ? [enumFile] : [])].map(templatePublishResourceKey))].sort();
       const busy = resources.find(resource => [...publishingTemplateResources].some(held => templatePublishResourcesOverlap(resource, held)));
       if (busy) {
         void vscode.window.showWarningMessage(tr('Templates are already being published to {path}. Wait for that export to finish.', { path: busy }));

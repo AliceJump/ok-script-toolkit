@@ -31,6 +31,7 @@ function harness() {
   const timers = new Map();
   const requests = [];
   const watchers = [];
+  const refreshes = { features: 0, effects: 0 };
   const capture = {
     getProjectConfig: () => ({ projectDir: selectedRoot, pythonPath: `${selectedRoot}/python` }),
     probeWindowConfig: (root, python) => new Promise((resolve, reject) => {
@@ -88,7 +89,8 @@ function harness() {
     vscode, './cocoFeaturePath': featurePaths, './projectConfig': projectConfig,
     './screenshotCapture': capture, './localization': { tr: value => value },
     './langData': { LangData: Stub, poDirectorySetting: () => 'i18n' },
-    './featureData': { FeatureData: Stub }, './effectData': { EffectData: Stub },
+    './featureData': { FeatureData: class extends Stub { refresh() { refreshes.features++; } } },
+    './effectData': { EffectData: class extends Stub { refresh() { refreshes.effects++; } } },
     './providers': { LangCompletionProvider: Stub, LangHoverProvider: Stub, LangInlayHintsProvider: Stub },
     './effectProvider': { EffectCompletionProvider: Stub, EffectHoverProvider: Stub, EffectInlayHintsProvider: Stub },
     './templatePanel': { TemplateGalleryPanel: Stub, TemplateGalleryViewProvider: Stub, repaintAllGalleries: noop },
@@ -111,11 +113,11 @@ function harness() {
   };
   extension.activate(context);
   return {
-    featurePaths, requests, watchers,
+    featurePaths, requests, watchers, refreshes,
     switchTo(root) { selectedRoot = root; onConfiguration({ affectsConfiguration: () => true }); },
-    runImmediateTimers() {
+    runImmediateTimers(includeDelayed = false) {
       for (const [id, timer] of timers) {
-        if (timer.delay !== 0) continue;
+        if (timer.delay !== 0 && !includeDelayed) continue;
         timers.delete(id);
         timer.callback();
       }
@@ -124,7 +126,7 @@ function harness() {
   };
 }
 
-(async () => {
+const run = (async () => {
   const current = harness();
   try {
     const pendingA = current.featurePaths.refreshCocoFeaturePath(rootA);
@@ -167,8 +169,12 @@ function harness() {
     returned.switchTo(rootB);
     const pendingB = returned.featurePaths.refreshCocoFeaturePath(rootB);
     returned.switchTo(rootA);
-    assert.strictEqual(returned.requests.length, 2, 'switching back to pending A reuses its own probe');
-    returned.requests[0].resolve({ templateFolder: 'returned/crops', templateFolderDeclared: true });
+    assert.strictEqual(returned.requests.length, 2, 'switching back queues a fresh A probe after its pending read');
+    returned.requests[0].resolve({ templateFolder: 'stale/crops', templateFolderDeclared: true });
+    await settle();
+    assert.strictEqual(returned.requests.length, 3, 'returning to A must re-read changes made while B owned the watcher');
+    assert.strictEqual(returned.requests[2].root, rootA);
+    returned.requests[2].resolve({ templateFolder: 'returned/crops', templateFolderDeclared: true });
     await pendingA;
     await settle();
     const count = returned.watchers.length;
@@ -190,6 +196,15 @@ function harness() {
     await settle();
     const watcher = edited.watchers.at(-1);
     assert(watcher.pattern.pattern.includes('src/*'));
+    const beforeEffects = edited.refreshes.effects;
+    watcher.change({ fsPath: path.join(rootA, 'src/data/effects.py') });
+    edited.runImmediateTimers(true);
+    assert.strictEqual(edited.refreshes.effects, beforeEffects + 1, 'an enclosing Split folder must not consume Effect changes');
+    const beforeFeatures = edited.refreshes.features;
+    watcher.change({ fsPath: path.join(rootA, 'src/button_100x100_0_0.png') });
+    edited.runImmediateTimers(true);
+    assert.strictEqual(edited.refreshes.features, beforeFeatures + 1, 'ordinary Split changes still refresh features');
+    assert.strictEqual(edited.refreshes.effects, beforeEffects + 1);
     watcher.change({ fsPath: path.join(rootA, 'src/config.py') });
     assert.strictEqual(edited.requests.length, 2, 'config.py wins over a containing Split directory');
     const refresh = edited.featurePaths.refreshCocoFeaturePath(rootA);
@@ -214,4 +229,10 @@ function harness() {
     edited.dispose();
   }
   console.log('COCO/Split probes: root-specific requests, stale-result protection, and project/config watcher refresh passed');
-})().catch(error => { console.error(error); process.exitCode = 1; });
+})();
+let completionTimer;
+const deadline = new Promise((_, reject) => {
+  completionTimer = setTimeout(() => reject(new Error('COCO/Split refresh test did not finish; a probe may be unexpectedly pending')), 10000);
+});
+Promise.race([run, deadline]).catch(error => { console.error(error); process.exitCode = 1; })
+  .finally(() => clearTimeout(completionTimer));

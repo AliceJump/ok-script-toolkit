@@ -286,5 +286,7 @@
   "Templates are already being published to {path}. Wait for that export to finish.": "Ya se están publicando plantillas en {path}. Espere a que finalice esa exportación.",
   "Could not read the project template configuration. Choose ok_tasks/assets or fix the project interpreter/configuration before publishing Split templates.": "No se pudo leer la configuración de plantillas del proyecto. Seleccione ok_tasks/assets o corrija el intérprete y la configuración del proyecto antes de publicar plantillas divididas.",
   "Could not read the project template configuration. Existing Split templates may override this Packed COCO export. Continue publishing?": "No se pudo leer la configuración de plantillas del proyecto. Las plantillas divididas existentes podrían tener prioridad sobre esta exportación de COCO empaquetado. ¿Desea continuar publicando?",
-  "Could not load Split templates from {path}: {error}": "No se pudieron cargar las plantillas divididas desde {path}: {error}"
+  "Could not load Split templates from {path}: {error}": "No se pudieron cargar las plantillas divididas desde {path}: {error}",
+  "This resource changed since the gallery was loaded. Refresh the gallery and try again: {name}": "Este recurso cambió después de cargar la galería. Actualiza la galería e inténtalo de nuevo: {name}",
+  "Opened the original in the image viewer because this image reference is not supported by the annotation editor. Annotation source: {path}": "Se abrió el original en el visor de imágenes porque el editor de anotaciones no admite editar esta referencia de imagen. Origen de las anotaciones: {path}"
 }

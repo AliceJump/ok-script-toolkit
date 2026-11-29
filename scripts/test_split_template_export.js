@@ -237,19 +237,111 @@ test('cancelled export retains the exact crops and enum', () => fixture(async f 
   assert.deepEqual(snapshot(f.assets), before);
 }));
 
+test('staging initialization failures remove the temporary directory', () => fixture(async f => {
+  await f.publish();
+  const before = snapshot(f.assets);
+  const mkdir = fs.mkdirSync;
+  fs.mkdirSync = (directory, ...args) => {
+    if (path.basename(directory) === 'new' && path.basename(path.dirname(directory)).startsWith('.ok-toolkit-split-')) {
+      throw new Error('injected staging initialization failure');
+    }
+    return mkdir(directory, ...args);
+  };
+  try { await assert.rejects(f.publish(), /injected staging initialization failure/); }
+  finally { fs.mkdirSync = mkdir; }
+  assert.deepEqual(snapshot(f.assets), before);
+}));
+
+test('enum creation removal and edits during staging abort before any output changes', async () => {
+  for (const fault of ['created', 'removed', 'edited']) await fixture(async f => {
+    const enumFile = path.join(f.assets, 'Labels.py');
+    await f.publish({ enumFile });
+    if (fault === 'created') fs.unlinkSync(enumFile);
+    const expected = snapshot(f.assets);
+    const exporter = f.exporter();
+    const generate = exporter.generateLabelEnum;
+    exporter.generateLabelEnum = function (...args) {
+      generate.apply(this, args);
+      if (fault === 'removed') {
+        fs.unlinkSync(enumFile);
+        delete expected['Labels.py'];
+      } else {
+        fs.writeFileSync(enumFile, `external ${fault} enum`);
+        expected['Labels.py'] = Buffer.from(`external ${fault} enum`).toString('base64');
+      }
+    };
+    await assert.rejects(exporter.saveToAssets(f.assets, true, enumFile, undefined, undefined, undefined, 'split'),
+      /Split output changed during export/);
+    assert.deepEqual(snapshot(f.assets), expected, `${fault}: preserve the external enum and every existing crop`);
+  });
+});
+
+test('new destinations created after commit checks are never replaced and previous moves roll back', async () => {
+  for (const fault of ['crop', 'enum']) await fixture(async f => {
+    await f.publish();
+    const expected = snapshot(f.assets);
+    const enumFile = path.join(f.assets, 'Labels.py');
+    f.data.categories[0].name = 'replacement';
+    const newCrop = 'replacement_30x20_2_4.png';
+    const destination = fault === 'crop' ? path.join(f.target, newCrop) : enumFile;
+    let collided = false;
+    const link = fs.linkSync;
+    fs.linkSync = (from, to) => {
+      if (to === destination && path.basename(from).startsWith('.ok-template-')) {
+        fs.writeFileSync(destination, 'external content');
+        collided = true;
+      }
+      return link(from, to);
+    };
+    try { await assert.rejects(f.publish({ enumFile }), /Split output changed during export/); }
+    finally { fs.linkSync = link; }
+    assert(collided, 'create the competing entry after its final existence check');
+    if (fault === 'crop') expected.templates[newCrop] = Buffer.from('external content').toString('base64');
+    else expected['Labels.py'] = Buffer.from('external content').toString('base64');
+    assert.deepEqual(snapshot(f.assets), expected, `${fault}: preserve external entry and roll back every installed crop`);
+  });
+});
+
+test('rollback retains externally changed installed files and keeps recoverable original backups', async () => {
+  for (const fault of ['crop', 'enum']) await fixture(async f => {
+    const enumFile = path.join(f.assets, 'Labels.py');
+    await f.publish({ enumFile });
+    const crop = path.join(f.target, 'box_area_30x20_15_8.png');
+    const destination = fault === 'crop' ? crop : enumFile;
+    const original = fs.readFileSync(destination);
+    const link = fs.linkSync;
+    fs.linkSync = (from, to) => {
+      if (to === enumFile && path.basename(from).startsWith('.ok-template-')) {
+        fs.writeFileSync(destination, 'external content during commit');
+        throw new Error('injected final installation failure');
+      }
+      return link(from, to);
+    };
+    try { await assert.rejects(f.publish({ enumFile }), /Split export rollback failed; backups remain at/); }
+    finally { fs.linkSync = link; }
+    assert.equal(fs.readFileSync(destination, 'utf8'), 'external content during commit');
+    const stageParent = fault === 'crop' ? f.target : f.assets;
+    const stagePrefix = fault === 'crop' ? '.ok-toolkit-split-' : '.ok-toolkit-enum-';
+    const stage = fs.readdirSync(stageParent).find(name => name.startsWith(stagePrefix));
+    assert(stage, 'failed rollback must retain and report the recoverable original');
+    assert.deepEqual(fs.readFileSync(path.join(stageParent, stage, 'old', path.basename(destination))), original);
+    assert(!fs.readdirSync(f.target).some(name => name.startsWith('.ok-template-')), 'remove uninstalled temporary files');
+  });
+});
+
 test('commit failures roll back every crop, stale deletion and enum together', () => fixture(async f => {
   const enumFile = path.join(f.assets, 'Labels.py');
   await f.publish({ enumFile });
   const before = snapshot(f.assets);
   f.data.annotations = f.data.annotations.slice(0, 1);
   f.data.categories[0].name = 'replacement';
-  const rename = fs.renameSync;
-  fs.renameSync = (from, to) => {
+  const link = fs.linkSync;
+  fs.linkSync = (from, to) => {
     if (to === enumFile && path.basename(from).startsWith('.ok-template-')) throw new Error('injected enum installation failure');
-    return rename(from, to);
+    return link(from, to);
   };
   try { await assert.rejects(f.publish({ enumFile }), /injected enum installation failure/); }
-  finally { fs.renameSync = rename; }
+  finally { fs.linkSync = link; }
   assert.deepEqual(snapshot(f.assets), before);
 }));
 

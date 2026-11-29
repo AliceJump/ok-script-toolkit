@@ -286,5 +286,7 @@
   "Templates are already being published to {path}. Wait for that export to finish.": "正在向 {path} 發佈範本，請等待目前的匯出完成。",
   "Could not read the project template configuration. Choose ok_tasks/assets or fix the project interpreter/configuration before publishing Split templates.": "無法讀取專案的範本設定。請選擇 ok_tasks/assets，或修復專案直譯器／設定後再發佈拆分範本。",
   "Could not read the project template configuration. Existing Split templates may override this Packed COCO export. Continue publishing?": "無法讀取專案的範本設定。現有拆分範本可能覆蓋本次 COCO 合圖匯出的同名範本。是否繼續發佈？",
-  "Could not load Split templates from {path}: {error}": "無法從 {path} 載入拆分範本：{error}"
+  "Could not load Split templates from {path}: {error}": "無法從 {path} 載入拆分範本：{error}",
+  "This resource changed since the gallery was loaded. Refresh the gallery and try again: {name}": "此資源在圖庫載入後已發生變更，請重新整理圖庫後再試：{name}",
+  "Opened the original in the image viewer because this image reference is not supported by the annotation editor. Annotation source: {path}": "標註編輯器暫不支援編輯此圖片參照，已使用圖片檢視器開啟原圖。標註來源：{path}"
 }

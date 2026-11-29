@@ -286,5 +286,7 @@
   "Templates are already being published to {path}. Wait for that export to finish.": "Templates are already being published to {path}. Wait for that export to finish.",
   "Could not read the project template configuration. Choose ok_tasks/assets or fix the project interpreter/configuration before publishing Split templates.": "Could not read the project template configuration. Choose ok_tasks/assets or fix the project interpreter/configuration before publishing Split templates.",
   "Could not read the project template configuration. Existing Split templates may override this Packed COCO export. Continue publishing?": "Could not read the project template configuration. Existing Split templates may override this Packed COCO export. Continue publishing?",
-  "Could not load Split templates from {path}: {error}": "Could not load Split templates from {path}: {error}"
+  "Could not load Split templates from {path}: {error}": "Could not load Split templates from {path}: {error}",
+  "This resource changed since the gallery was loaded. Refresh the gallery and try again: {name}": "This resource changed since the gallery was loaded. Refresh the gallery and try again: {name}",
+  "Opened the original in the image viewer because this image reference is not supported by the annotation editor. Annotation source: {path}": "Opened the original in the image viewer because this image reference is not supported by the annotation editor. Annotation source: {path}"
 }

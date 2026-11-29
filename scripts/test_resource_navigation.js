@@ -22,9 +22,12 @@ class MarkdownString {
   appendMarkdown(value) { this.value += value; }
 }
 const notices = [];
+const viewed = [];
 const vscode = { CompletionItem, MarkdownString, CompletionItemKind: { Field: 1, Value: 2 },
   Hover: class { constructor(contents) { this.contents = contents; } },
   window: { showWarningMessage: message => notices.push(message) },
+  Uri: { file: fsPath => ({ fsPath }) },
+  commands: { executeCommand: async (...args) => viewed.push(args) },
 };
 const project = fs.mkdtempSync(path.join(os.tmpdir(), 'ok-resource-navigation-'));
 const folder = path.join(project, 'ok_templates');
@@ -71,7 +74,8 @@ function write(kind, name, bbox, file = 'source.png') {
       './pngCrop': { annotatedImageToDataUrlCached: () => { renders++; return 'data:image/png;base64,preview'; } },
     }, '', true);
     const runtimeFeatures = new Map();
-    const features = { root: project, entry: name => name === 'screen' ? { name } : runtimeFeatures.get(name) };
+    const features = { root: project, refresh() {}, all: () => [...runtimeFeatures.values()],
+      entry: name => name === 'screen' ? { name } : runtimeFeatures.get(name) };
     const provider = new providers.LangCompletionProvider({}, features);
     const items = text => provider.provideCompletionItems({ lineAt: () => ({ text }) }, { line: 0, character: text.length });
     const namespace = items('self.pos.')[0];
@@ -101,6 +105,8 @@ function write(kind, name, bbox, file = 'source.png') {
 
     // Runtime atlas geometry and a stale card must never decide which image gets edited.
     write('coco_annotations', 'button', [20, 30, 40, 50], 'next.png');
+    runtimeFeatures.set('button', { name: 'button', imagePath: path.join(project, 'assets/images/1.png'),
+      bbox: [0, 0, 1, 1], width: 1, height: 1 });
     const opened = [];
     const gallery = load('templatePanel', {
       vscode, './providers': { featureAliases: () => ['Features'] }, './resourceAuthoring': resources,
@@ -108,44 +114,65 @@ function write(kind, name, bbox, file = 'source.png') {
       './splitTemplateFormat': require('../out/splitTemplateFormat'),
       './pythonEditor': {}, './pngCrop': {}, './projectConfig': config, './webviewHtml': {},
       './boxResourceStore': {}, './pointResourceStore': {},
-      './localization': { tr: key => key },
+      './localization': { tr: (key, args = {}) => key.replace(/\{(\w+)\}/g, (_, name) => args[name] ?? `{${name}}`) },
       './annotationPanel': { AnnotationPanel: { show: (...args) => opened.push(args) } },
-      './templateAssetData': { TemplateAssetData: class {
-        constructor(root) { this.root = root; }
-        load() {}
-        listImages() { return this.root === project ? [image, nextImage] : [customImage]; }
+      './templateAssetData': { TemplateAssetData: class extends require('../out/cocoAnnotationData').CocoAnnotationData {
+        constructor(root) { super(root, 'ok_templates'); }
       } },
       './cocoAnnotationData': require('../out/cocoAnnotationData'),
     }, '\nexports.Controller = GalleryController;', true).Controller.prototype;
     const host = { features, mode: 'template', thumbDir: folder, extensionUri: {}, openOriginal: gallery.openOriginal };
-    host.metas = () => [{ name: 'button', kind: 'template', imagePath: image, bbox: [0, 0, 1, 1] }];
-    await gallery.onMessage.call(host, { type: 'open', name: 'button', imagePath: 'forged.png' });
+    const renderedTemplate = () => gallery.templateMetas.call(host).find(item => item.name === 'button');
+    const openRenderedTemplate = meta => gallery.onMessage.call(host, { type: 'open', mode: meta.kind,
+      name: meta.name, imagePath: meta.imagePath, sourceIdentity: meta.sourceIdentity });
+    const openCurrentTemplate = () => openRenderedTemplate(renderedTemplate());
+    await openRenderedTemplate({ ...renderedTemplate(), imagePath: 'forged.png' });
+    assert.strictEqual(opened.length, 0, 'a mismatched card image is rejected before resolving another source');
+    await openCurrentTemplate();
     assert.strictEqual(opened[0][3], nextImage);
     assert.strictEqual(opened[0][6], 'template'); assert.strictEqual(opened[0][7], 'button');
     write('coco_annotations', 'renamed', [20, 30, 40, 50], 'next.png');
-    await gallery.onMessage.call(host, { type: 'open', name: 'button' });
+    await openCurrentTemplate();
     assert.strictEqual(opened.length, 1, 'removed resource does not open stale atlas coordinates');
-    assert.strictEqual(notices.length, 1);
+    assert.strictEqual(notices.length, 2);
 
     write('coco_annotations', 'button', [20, 30, 40, 50], 'next.png');
     runtimeFeatures.set('button', { name: 'button', sourceRoot: path.join(project, 'ok_tasks'),
       imagePath: path.join(project, 'ok_tasks/assets/templates/button_1000x800_20_30.png'), bbox: [0, 0, 40, 50],
+      width: 40, height: 50,
       referenceGeometry: { name: 'button', referenceWidth: 1000, referenceHeight: 800, x: 20, y: 30 } });
     writeImage(nextImage, 1000, 800);
     writeImage(runtimeFeatures.get('button').imagePath, 40, 50);
-    await gallery.onMessage.call(host, { type: 'open', name: 'button', imagePath: 'forged.png' });
+    await openCurrentTemplate();
     assert.strictEqual(opened.length, 2);
     assert.strictEqual(opened[1][3], nextImage,
       'Split published to custom assets still edits the unique main-project authoring source');
     assert.strictEqual(opened[1][8], 1, 'Split navigation forwards the selected source annotation ID');
 
+    const splitEntry = runtimeFeatures.get('button');
+    const oldSplitCard = renderedTemplate();
+    runtimeFeatures.set('button', { ...splitEntry, referenceGeometry: undefined });
+    await openRenderedTemplate(oldSplitCard);
+    assert.strictEqual(opened.length, 2,
+      'a stale Split card cannot become Packed navigation even with the same image path and crop geometry');
+    assert(notices.at(-1).includes('Refresh the gallery'), 'a stale source gives an explicit refresh instruction');
+    runtimeFeatures.set('button', { ...splitEntry, referenceGeometry: undefined,
+      imagePath: path.join(project, 'ok_tasks/assets/images/1.png'), bbox: [20, 30, 40, 50] });
+    await openRenderedTemplate(oldSplitCard);
+    assert.strictEqual(opened.length, 2, 'a same-name Packed fallback at another path cannot hijack the old Split card');
+    runtimeFeatures.set('button', splitEntry);
+
     const authoringPath = path.join(folder, 'coco_annotations.json');
     const duplicated = JSON.parse(fs.readFileSync(authoringPath, 'utf8'));
     duplicated.annotations.push({ ...duplicated.annotations[0], id: 2 });
     fs.writeFileSync(authoringPath, JSON.stringify(duplicated));
-    await gallery.onMessage.call(host, { type: 'open', name: 'button' });
+    await openCurrentTemplate();
+    assert.strictEqual(opened.length, 2, 'different annotation rows remain ambiguous even when their rounded crops are identical');
+    duplicated.annotations.pop();
+    fs.writeFileSync(authoringPath, JSON.stringify(duplicated));
+    await openCurrentTemplate();
     assert.strictEqual(opened.length, 3);
-    assert.strictEqual(opened[2][3], nextImage, 'identical source rows remain editable after Split export deduplicates them');
+    assert.strictEqual(opened[2][3], nextImage, 'removing the duplicate restores an exact editable annotation identity');
 
     duplicated.images.push({ id: 2, file_name: 'source.png', width: 1000, height: 800 });
     duplicated.annotations.push({ ...duplicated.annotations[0], id: 3, image_id: 2, bbox: [60, 70, 40, 50] });
@@ -155,15 +182,15 @@ function write(kind, name, bbox, file = 'source.png') {
     writeImage(runtimeFeatures.get('button').imagePath, 40, 50);
     assert.strictEqual(resources.findAuthoringResource(project, 'template', 'button'), undefined,
       'the ordinary name-only editor lookup still rejects multiple distinct source annotations');
-    await gallery.onMessage.call(host, { type: 'open', name: 'button' });
+    await openCurrentTemplate();
     assert.strictEqual(opened.length, 4);
     assert.strictEqual(opened[3][3], nextImage,
       'Split geometry selects the right screenshot among same-name images in one authoring root');
 
-    duplicated.annotations[2].bbox = [20, 30, 40, 50];
+    duplicated.annotations.find(annotation => annotation.id === 3).bbox = [20, 30, 40, 50];
     const ambiguousSource = JSON.stringify(duplicated);
     fs.writeFileSync(authoringPath, ambiguousSource);
-    await gallery.onMessage.call(host, { type: 'open', name: 'button' });
+    await openCurrentTemplate();
     assert.strictEqual(opened.length, 4, 'two different originals with identical geometry do not open a guessed image');
     assert.strictEqual(fs.readFileSync(authoringPath, 'utf8'), ambiguousSource, 'source navigation never changes duplicate rows');
 
@@ -176,7 +203,7 @@ function write(kind, name, bbox, file = 'source.png') {
       ],
     };
     fs.writeFileSync(authoringPath, JSON.stringify(exactSource));
-    await gallery.onMessage.call(host, { type: 'open', name: 'button' });
+    await openCurrentTemplate();
     const exactJump = opened.at(-1);
     assert.strictEqual(opened.length, 5);
     assert.strictEqual(exactJump[3], nextImage);
@@ -184,8 +211,16 @@ function write(kind, name, bbox, file = 'source.png') {
 
     // Exercise the real host show/open/load chain and its unrounded authoring snapshot.
     const coco = require('../out/cocoAnnotationData');
+    let delayImageRead = false;
+    let releaseImageRead;
+    const editorFs = { ...fs, promises: { ...fs.promises, readFile: (...args) => {
+      if (!delayImageRead) return fs.promises.readFile(...args);
+      return new Promise((resolve, reject) => {
+        releaseImageRead = () => fs.promises.readFile(...args).then(resolve, reject);
+      });
+    } } };
     const annotationModule = load('annotationPanel', {
-      vscode, './templateAssetData': {}, './boxResourceStore': {}, './boxResourcePure': {},
+      vscode, fs: editorFs, './templateAssetData': {}, './boxResourceStore': {}, './boxResourcePure': {},
       './cocoAnnotationData': coco, './localization': { tr: key => key },
       './annotationLocalization': {}, './webviewHtml': {}, './pointResourceStore': {}, './annotationMergePure': {},
     }, '\nexports.Controller = AnnotationController;', true);
@@ -196,6 +231,9 @@ function write(kind, name, bbox, file = 'source.png') {
     const editor = {
       root: project, generation: 0, disposed: false, loadRequestSequence: 0,
       editorVersions: new Map(), pendingLoadRequests: new Map(),
+      sourceRevisions: {}, baseSnapshots: {}, localSnapshots: {}, pendingExternal: new Set(),
+      commitAcceptedLoad: annotationMethods.commitAcceptedLoad, noteEditorVersion: annotationMethods.noteEditorVersion,
+      readSourceRevision: () => fs.readFileSync(authoringPath, 'utf8'),
       dataForMode: () => authoringData, snapshotForMode: annotationMethods.snapshotForMode,
       positionOccupancy: () => ({}), editorStateKey: () => nextImage, sendConfig() {},
       webview: { postMessage: async message => loads.push(message) },
@@ -211,11 +249,35 @@ function write(kind, name, bbox, file = 'source.png') {
     assert.strictEqual(focusedLoad.annotations[1].x, 20.5, 'authoring snapshots preserve fractional source geometry');
     assert.strictEqual(focusedLoad.annotations[1].w, 39.5);
 
+    // A's load is already posted. B starts another exact jump on the same image,
+    // but its image read is still pending when A's delayed acknowledgement arrives.
+    delayImageRead = true;
+    editor.open(nextImage, [nextImage], 'template', 'button', 11);
+    assert.strictEqual(editor.pendingLoadRequests.has(focusedLoad.loadRequestId), true);
+    await annotationMethods.onMessage.call(editor, { type: 'loadAccepted', loadRequestId: focusedLoad.loadRequestId,
+      imagePath: nextImage, mode: 'template', editorVersion: 0 });
+    assert.strictEqual(editor.focusName, 'button', 'A cannot consume the focus for the newer pending B jump');
+    assert.strictEqual(editor.focusAnnotationId, 11, 'A cannot clear B\'s exact annotation ID before its load is posted');
+    assert.strictEqual(editor.sourceRevisions.template, undefined, 'A\'s stale acknowledgement cannot commit its snapshot');
+    releaseImageRead();
+    await pendingLoad;
+    delayImageRead = false;
+    const secondFocusedLoad = loads.at(-1);
+    assert.strictEqual(secondFocusedLoad.focusName, 'button');
+    assert.strictEqual(secondFocusedLoad.focusAnnotationId, 11, 'B carries its own focus after the delayed image read');
+    const pendingFocus = editor.pendingLoadRequests.get(secondFocusedLoad.loadRequestId);
+    assert.strictEqual(pendingFocus.focusAnnotationId, 11, 'the pending request records exactly the focus it delivered');
+    await annotationMethods.onMessage.call(editor, { type: 'loadAccepted', loadRequestId: secondFocusedLoad.loadRequestId,
+      imagePath: nextImage, mode: 'template', editorVersion: 0 });
+    assert.strictEqual(editor.focusName, undefined);
+    assert.strictEqual(editor.focusAnnotationId, undefined, 'only B\'s current acknowledgement consumes B\'s focus');
+    assert.strictEqual(editor.baseSnapshots.template[1].id, 73, 'the current accepted load still commits its canonical snapshot');
+
     write('coco_annotations', 'button', [20, 30, 40, 50], 'next.png');
     runtimeFeatures.set('button', { name: 'button', imagePath: path.join(project, 'assets/images/button_1000x800_20_30.png'),
       bbox: [20, 30, 40, 50], width: 40, height: 50 });
     writeImage(runtimeFeatures.get('button').imagePath, 1000, 800);
-    await gallery.onMessage.call(host, { type: 'open', name: 'button' });
+    await openCurrentTemplate();
     assert.strictEqual(opened.length, 6, 'a Packed page with a Split-shaped filename retains ordinary source navigation');
     assert.strictEqual(opened.at(-1)[3], nextImage);
     assert.strictEqual(opened.at(-1)[8], undefined, 'legacy Packed focus remains name-only');
@@ -224,8 +286,43 @@ function write(kind, name, bbox, file = 'source.png') {
     customSource.images[0].file_name = 'custom.png';
     fs.writeFileSync(path.join(customFolder, 'coco_annotations.json'), JSON.stringify(customSource));
     write('coco_annotations', 'renamed', [20, 30, 40, 50], 'next.png');
-    await gallery.onMessage.call(host, { type: 'open', name: 'button' });
+    await openCurrentTemplate();
     assert.strictEqual(opened.length, 6, 'Packed gallery lookup retains its main-authoring scope instead of jumping to custom');
+
+    // A custom COCO may reference the main screenshot by relative path. The editor
+    // uses basename entries, so removing its image-list check would target another row.
+    runtimeFeatures.set('button', splitEntry);
+    const customCocoPath = path.join(customFolder, 'coco_annotations.json');
+    const outsideSource = JSON.parse(JSON.stringify(customSource));
+    outsideSource.images[0].file_name = '../../ok_templates/next.png';
+    outsideSource.images.push({ id: 2, file_name: 'next.png', width: 1000, height: 800 });
+    outsideSource.categories.push({ id: 2, name: 'local_only', supercategory: '' });
+    outsideSource.annotations.push({ id: 2, image_id: 2, category_id: 2,
+      bbox: [60, 70, 40, 50], area: 2000, iscrowd: 0 });
+    writeImage(path.join(customFolder, 'next.png'), 1000, 800);
+    fs.writeFileSync(customCocoPath, JSON.stringify(outsideSource));
+    const sourceBytes = [authoringPath, customCocoPath].map(file => fs.readFileSync(file, 'utf8'));
+    const externalData = new coco.CocoAnnotationData(path.join(project, 'ok_tasks'), 'ok_templates');
+    externalData.load();
+    assert.strictEqual(externalData.getAnnotationsForImage(nextImage, true)[0].categoryName, 'local_only',
+      'the real basename reader demonstrates why passing the external path to the editor is unsafe');
+    await openCurrentTemplate();
+    assert.strictEqual(opened.length, 6, 'external references never enter a basename-based editing session');
+    assert.strictEqual(viewed.length, 1);
+    assert.strictEqual(viewed[0][0], 'vscode.open');
+    assert.strictEqual(viewed[0][1].fsPath, nextImage, 'the viewer opens the actual relative-path original');
+    assert(notices.at(-1).includes(customCocoPath), 'the fallback identifies the owning COCO source');
+    assert.deepStrictEqual([authoringPath, customCocoPath].map(file => fs.readFileSync(file, 'utf8')), sourceBytes,
+      'viewer fallback leaves both authoring sources unchanged');
+
+    // Even a reference resolving inside the image list can be unsupported by the
+    // basename reader. Do not substitute a different same-name image record.
+    outsideSource.images[0].file_name = './next.png';
+    fs.writeFileSync(customCocoPath, JSON.stringify(outsideSource));
+    await openCurrentTemplate();
+    assert.strictEqual(opened.length, 6);
+    assert.strictEqual(viewed.at(-1)[1].fsPath, path.join(customFolder, 'next.png'));
+    assert.strictEqual(viewed.length, 2, 'membership alone cannot authorize a different COCO image row');
 
     write('points', 'screen.panel', [90, 80, 0, 0]);
     const ambiguous = items('self.pos.screen.').find(item => item.label === 'panel');

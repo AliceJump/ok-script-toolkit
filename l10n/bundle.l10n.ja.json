@@ -286,5 +286,7 @@
   "Templates are already being published to {path}. Wait for that export to finish.": "{path} へのテンプレートの公開が進行中です。エクスポートが完了するまでお待ちください。",
   "Could not read the project template configuration. Choose ok_tasks/assets or fix the project interpreter/configuration before publishing Split templates.": "プロジェクトのテンプレート設定を読み取れません。ok_tasks/assets を選ぶか、プロジェクトのインタープリターと設定を修正してから分割テンプレートを公開してください。",
   "Could not read the project template configuration. Existing Split templates may override this Packed COCO export. Continue publishing?": "プロジェクトのテンプレート設定を読み取れません。既存の分割テンプレートが、今回公開する同名の統合 COCO テンプレートより優先される可能性があります。公開を続行しますか？",
-  "Could not load Split templates from {path}: {error}": "{path} から分割テンプレートを読み込めません：{error}"
+  "Could not load Split templates from {path}: {error}": "{path} から分割テンプレートを読み込めません：{error}",
+  "This resource changed since the gallery was loaded. Refresh the gallery and try again: {name}": "ギャラリーの読み込み後にこのリソースが変更されました。ギャラリーを更新して再試行してください：{name}",
+  "Opened the original in the image viewer because this image reference is not supported by the annotation editor. Annotation source: {path}": "この画像参照は注釈エディターでの編集に対応していないため、元画像を画像ビューアーで開きました。注釈のソース：{path}"
 }

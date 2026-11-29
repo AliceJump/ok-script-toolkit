@@ -222,6 +222,7 @@ export interface OkTemplateCocoEntry {
   bbox: [number, number, number, number]; // [x, y, w, h] — ok_templates COCO 中的标注坐标
   sourceRoot: string;
   sourceCocoPath: string;
+  sourceAnnotationIndex: number;
   annotationId?: number;
 }
 
@@ -276,7 +277,7 @@ function getOkTemplateCocoIndex(rootDir: string, includeCustom: boolean, splitGe
           categoryMap.set(cat.id, cat.name);
         }
       }
-      for (const ann of data['annotations'] ?? []) {
+      for (const [sourceAnnotationIndex, ann] of (data['annotations'] ?? []).entries()) {
         const name = categoryMap.get(ann?.category_id);
         const imagePath = imageMap.get(ann?.image_id);
         if (!name || !imagePath || !Array.isArray(ann?.bbox) || ann.bbox.length < 4) continue;
@@ -289,7 +290,7 @@ function getOkTemplateCocoIndex(rootDir: string, includeCustom: boolean, splitGe
           : [bx, by, bw, bh].map(Math.round);
         if ((splitGeometry && (x < 0 || y < 0)) || w <= 0 || h <= 0) continue;
         const entries = byName.get(name) ?? [];
-        entries.push({ imagePath, bbox: [x, y, w, h], sourceRoot, sourceCocoPath: cocoPath,
+        entries.push({ imagePath, bbox: [x, y, w, h], sourceRoot, sourceCocoPath: cocoPath, sourceAnnotationIndex,
           annotationId: Number.isInteger(ann.id) ? ann.id : undefined });
         byName.set(name, entries);
       }
@@ -342,9 +343,9 @@ export function findRuntimeTemplateSource(
   const candidates = (getOkTemplateCocoIndex(rootDir, true, true).get(name) ?? []).filter(entry => {
     try {
       if (!fs.statSync(entry.imagePath).isFile()) return false;
-      // Sharing pixels and a box does not make rows from different COCO files
-      // the same editable source. Only aliases of one authoring file can collapse.
-      const key = JSON.stringify([fs.realpathSync(entry.sourceCocoPath), fs.realpathSync(entry.imagePath), entry.bbox]);
+      // A rounded crop does not identify an authoring row. Only repeated reads
+      // of the same row through aliases of its COCO and image can collapse.
+      const key = JSON.stringify([fs.realpathSync(entry.sourceCocoPath), entry.sourceAnnotationIndex, fs.realpathSync(entry.imagePath)]);
       if (seen.has(key)) return false;
       seen.add(key);
       return true;

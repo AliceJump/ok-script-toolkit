@@ -215,16 +215,39 @@ try {
   data.refresh(true);
 
   const duplicatedSource = JSON.parse(sourceBytes);
-  duplicatedSource.annotations.push({ ...duplicatedSource.annotations[0], id: 99 });
-  fs.writeFileSync(mainAuthoring, JSON.stringify(duplicatedSource));
-  assert.strictEqual(findRuntimeTemplateSource(root, 'button', mainSplit).imagePath, mainSource,
-    'identical annotation rows for one original are one candidate, as in Split export deduplication');
-  assert(png.openAnnotatedImage(mainSplit, 'button', [0, 0, 4, 6], path.join(root, 'thumbs'), root));
+  duplicatedSource.annotations.push({ ...duplicatedSource.annotations[0] });
+  for (const id of [99, duplicatedSource.annotations[0].id]) {
+    duplicatedSource.annotations[duplicatedSource.annotations.length - 1].id = id;
+    fs.writeFileSync(mainAuthoring, JSON.stringify(duplicatedSource));
+    assert.strictEqual(findRuntimeTemplateSource(root, 'button', mainSplit), undefined,
+      'distinct annotation rows remain ambiguous even when their image, raw box and IDs are equal');
+    assert.strictEqual(png.openAnnotatedImage(mainSplit, 'button', [0, 0, 4, 6], path.join(root, 'thumbs'), root), undefined);
+  }
   duplicatedSource.annotations[duplicatedSource.annotations.length - 1].bbox = [60, 30, 4, 5];
   fs.writeFileSync(mainAuthoring, JSON.stringify(duplicatedSource));
   assert.deepStrictEqual(plain(findOkTemplateCocoEntry(root, 'button').bbox), [11, 21, 4, 5],
     'packed reverse lookup keeps the first matching annotation when later same-name rows differ');
   fs.writeFileSync(mainAuthoring, sourceBytes);
+
+  const roundedSplit = path.join(mainFolder, 'rounded_collision_100x80_10_20.png');
+  writeImage(roundedSplit, 4, 5);
+  const roundedSource = JSON.parse(sourceBytes);
+  roundedSource.categories[0].name = 'rounded_collision';
+  const originalRow = { ...roundedSource.annotations[0], id: 73, bbox: [10.2, 20, 4, 5] };
+  const insertedRow = { ...originalRow, id: 11, bbox: [10.1, 20, 4, 5] };
+  roundedSource.annotations = [originalRow];
+  fs.writeFileSync(mainAuthoring, JSON.stringify(roundedSource));
+  assert.strictEqual(findRuntimeTemplateSource(root, 'rounded_collision', roundedSplit).annotationId, 73);
+  for (const rows of [[insertedRow, originalRow], [originalRow, insertedRow]]) {
+    roundedSource.annotations = rows;
+    fs.writeFileSync(mainAuthoring, JSON.stringify(roundedSource));
+    assert.strictEqual(findRuntimeTemplateSource(root, 'rounded_collision', roundedSplit), undefined,
+      'inserting a different raw box with the same rounded crop must not select either source row');
+    assert.strictEqual(findOkTemplateCocoEntry(root, 'rounded_collision').annotationId, rows[0].id,
+      'Packed lookup retains its existing first-row behavior');
+  }
+  fs.writeFileSync(mainAuthoring, sourceBytes);
+  fs.unlinkSync(roundedSplit);
 
   const customAuthoringBytes = fs.readFileSync(customAuthoring, 'utf8');
   writeCoco(customAuthoring, '../../ok_templates/original.png', ['button'], [10.5, 20.5, 4, 5]);

@@ -185,12 +185,21 @@ export function activate(context: vscode.ExtensionContext): void {
     const poDir = poDirectorySetting();
     const effectsFile = effectsFileSetting();
     const langDir = i18nLangDirectorySetting();
+    const normalizeFile = (value: string) => {
+      const normalized = value.replace(/[\\/]+/g, '/');
+      return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+    };
+    const affected: RefreshTarget = {
+      ...empty,
+      effects: rel === effectsFile || !!targetRoot &&
+        normalizeFile(uri.fsPath) === normalizeFile(path.resolve(targetRoot, effectsFile)),
+    };
 
     if (rel.startsWith(`${langDir}/`) && rel.endsWith('.json')) {
-      return { ...empty, lang: true };
+      return { ...affected, lang: true };
     }
     if (rel.startsWith(`${poDir}/`) && rel.endsWith('.po')) {
-      return { ...empty, lang: true };
+      return { ...affected, lang: true };
     }
     const sourceDirectory = templatesDirectory(targetRoot);
     if ([
@@ -198,43 +207,28 @@ export function activate(context: vscode.ExtensionContext): void {
       `${sourceDirectory}/boxes.json`,
       `${sourceDirectory}/points.json`,
     ].includes(rel)) {
-      return { ...empty, annotations: true };
+      return { ...affected, annotations: true };
     }
     const pngRe = /\.png$/i;
     // A configured Split directory may also contain config.py; configuration
     // changes must re-probe before the broad runtime-directory match returns.
     if (rel === 'config.py' || rel === 'src/config.py') {
-      return { ...empty, coco: true };
+      return { ...affected, coco: true };
     }
     if (cocoFeatureRelPaths(targetRoot).includes(rel)) {
-      return { ...empty, features: true };
+      return { ...affected, features: true };
     }
     if (splitFeatureRelPaths(targetRoot).some(folder => rel.startsWith(`${folder}/`))) {
-      return { ...empty, features: true };
+      return { ...affected, features: true };
     }
     if (
       (rel.startsWith('assets/images/') && pngRe.test(rel)) ||
       (rel.startsWith('ok_tasks/assets/images/') && pngRe.test(rel)) ||
       (rel.startsWith(`${templatesDirectory(targetRoot)}/`) && pngRe.test(rel))
     ) {
-      return { ...empty, features: true };
+      return { ...affected, features: true };
     }
-    if (rel === effectsFile) {
-      return { ...empty, effects: true };
-    }
-    if (targetRoot) {
-      const sameFile = (a: string, b: string) => {
-        const na = a.replace(/[\\/]+/g, '/');
-        const nb = b.replace(/[\\/]+/g, '/');
-        return process.platform === 'win32'
-          ? na.toLowerCase() === nb.toLowerCase()
-          : na === nb;
-      };
-      if (sameFile(uri.fsPath, path.resolve(targetRoot, effectsFile))) {
-        return { ...empty, effects: true };
-      }
-    }
-    return empty;
+    return affected;
   };
 
   const dispatchRefresh = (target: RefreshTarget, uri?: vscode.Uri) => {
@@ -404,7 +398,7 @@ export function activate(context: vscode.ExtensionContext): void {
           effects.setRoot(targetRoot);
           templateAssetData.setRoot(targetRoot);
           const requestedRoot = targetRoot;
-          void refreshCocoFeaturePath(requestedRoot).then(() => {
+          void refreshCocoFeaturePath(requestedRoot, true).then(() => {
             if (targetRoot !== requestedRoot) return;
             recreateWatcher();
             refreshFeatures([]);
