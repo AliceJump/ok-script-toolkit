@@ -18,7 +18,7 @@ function reset(overrides = {}) {
     probes: [], writes: [], commits: [], warnings: [], notices: [], errors: [], settings: [], inputs: 0,
     save: undefined, probeHook: undefined, beforeProgress: undefined, warningHook: undefined,
     enumName: 'Labels',
-    resources: ['template', 'point'], positionPublish: undefined,
+    resources: ['template', 'point'], positionPublish: undefined, positionCollect: undefined,
   }, overrides);
 }
 reset();
@@ -71,6 +71,21 @@ const featureDependencies = { vscode, './localization': localization, './cocoFea
 vm.runInNewContext(fs.readFileSync(featureFilename, 'utf8'), {
   exports: featureExports, Buffer, process,
   require: key => Object.hasOwn(featureDependencies, key) ? featureDependencies[key] : featureRequire(key),
+});
+const realPositionStore = {};
+const positionFilename = path.join(root, 'out/positionPublishStore.js');
+const positionRequire = createRequire(positionFilename);
+const positionDependencies = {
+  './pointResourceStore': { pointAuthoringPositions: () => {
+    state.positionCollect?.();
+    return { errors: [], images: [{ file: 'source.png', width: 100, height: 100 }],
+      items: [{ path: 'screen.button', image: 'source.png', kind: 'point', point: { x: 20, y: 30 } }] };
+  } },
+  './boxResourceStore': { authoringReadErrors: () => [], readAuthoringFile: () => ({ boxes: [], images: [] }) },
+};
+vm.runInNewContext(fs.readFileSync(positionFilename, 'utf8'), {
+  exports: realPositionStore, Buffer, process,
+  require: key => positionDependencies[key] ?? positionRequire(key),
 });
 const dependencies = {
   vscode,
@@ -416,7 +431,7 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
   if (enumLinked) {
     reset({ enumPath: 'missing-enum-alias/Labels.py' });
     const reviewedMissing = await prepare();
-    assert.strictEqual(reviewedMissing.enumPhysicalPath, path.join(enumA, 'Labels.py'));
+    assert.strictEqual(reviewedMissing.enumPhysicalPath, path.join(fs.realpathSync(enumA), 'Labels.py'));
     fs.unlinkSync(enumLink); fs.symlinkSync(enumB, enumLink, 'junction');
     state.targets = ['assets'];
     assert.strictEqual(await execute(reviewedMissing), true);
@@ -462,6 +477,28 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
     fs.unlinkSync(packedImages);
   }
   clearDirectory(customSplit);
+  const preservedSplit = path.join(project, 'preserved-split');
+  const preservedCrop = crop(preservedSplit);
+  fs.mkdirSync(packedImages, { recursive: true });
+  const nestedSourceAlias = path.join(packedImages, 'runtime');
+  const outsideSourceAlias = path.join(project, 'outside-source-alias');
+  let nestedSourceLinked = false;
+  try { fs.symlinkSync(preservedSplit, nestedSourceAlias, 'junction'); nestedSourceLinked = true; }
+  catch (error) { if (!['EPERM', 'EACCES', 'ENOTSUP'].includes(error.code)) throw error; }
+  if (nestedSourceLinked) {
+    try {
+      fs.symlinkSync(nestedSourceAlias, outsideSourceAlias, 'junction');
+      for (const templateFolder of ['assets/images/runtime', 'outside-source-alias']) {
+        reset({ format: 'packed', enumPath: '', continuePacked: true,
+          windowConfig: { templateFolder, templateFolderDeclared: true } });
+        assert.strictEqual(await prepare(), undefined, 'Packed must preserve links used by the configured source, even when their final target is outside images');
+        assert(state.warnings.some(warning => warning.message.includes('Packed export would replace an active Split template folder')));
+        assert(fs.readFileSync(preservedCrop).equals(png));
+      }
+    } finally { fs.rmSync(outsideSourceAlias, { force: true }); fs.unlinkSync(nestedSourceAlias); }
+  }
+  clearDirectory(packedImages);
+  clearDirectory(preservedSplit);
   crop(defaultSplit);
   reset({ format: 'packed', continuePacked: true });
   assert.strictEqual(await execute(await prepare()), true, 'the normal assets/templates and assets/images layout remains publishable');
@@ -559,14 +596,199 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
     assert(state.warnings.some(warning => warning.message.includes('The position output conflicts with an active Split template folder')));
   }
 
+  for (const [templateFormat, format, jsonTarget, pythonTargetDir, enumPath] of [
+    ['packed', 'json', 'assets/coco_annotations.json', 'position-output', 'assets/Labels.py'],
+    ['packed', 'json', 'assets/images/positions.json', 'position-output', 'assets/Labels.py'],
+    ['packed', 'python', 'positions.json', 'assets/images', 'assets/Labels.py'],
+    ['split', 'json', 'combined/Labels.py', 'position-output', 'combined/Labels.py'],
+    ['split', 'python', 'positions.json', 'combined', 'combined/ScreenRatio.py'],
+    ['packed', 'python', 'positions.json', 'combined', 'combined/PositionMap.py'],
+  ]) {
+    reset({ format: templateFormat, enumPath });
+    const joint = controller();
+    joint.preparePositionPublish = async () => ({ root: project, format,
+      options: { rect: false, point: true, jsonTarget, pythonTargetDir } });
+    state.positionPublish = () => { throw new Error('overlapping template and position output must fail before any write'); };
+    await methods.handlePublish.call(joint);
+    assert.strictEqual(state.writes.length, 0);
+    assert(state.warnings.some(warning => warning.message.includes('conflicts with the template output')));
+  }
+
+  for (const templateFormat of ['split', 'packed']) {
+    for (const format of ['json', 'python']) {
+      reset({ format: templateFormat, enumPath: 'combined-safe/Labels.py' });
+      const joint = controller();
+      const jsonTarget = 'combined-safe/positions.json', pythonTargetDir = 'combined-safe';
+      joint.preparePositionPublish = async () => ({ root: project, format,
+        options: { rect: false, point: true, jsonTarget, pythonTargetDir } });
+      state.positionPublish = (...args) => realPositionStore.publishPositionsByFormat(...args);
+      await methods.handlePublish.call(joint);
+      assert.strictEqual(state.errors.length, 0);
+      assert.strictEqual(state.writes.length, 1, 'different files in the same output directory remain supported');
+      assert(fs.readFileSync(path.join(project, format === 'json' ? jsonTarget : `${pythonTargetDir}/PositionMap.py`), 'utf8').includes('button'));
+      clearDirectory(path.join(project, 'combined-safe'));
+    }
+  }
+
+  for (const format of ['json', 'python']) {
+    for (const phase of ['probe', 'collect', 'physical-ancestor']) {
+      reset();
+      const joint = controller();
+      const initialOutput = path.join(project, 'position-reviewed');
+      const outputAlias = path.join(project, 'position-output-alias');
+      fs.mkdirSync(initialOutput, { recursive: true });
+      fs.mkdirSync(defaultSplit, { recursive: true });
+      let linked = false;
+      try { fs.symlinkSync(initialOutput, outputAlias, 'junction'); linked = true; }
+      catch (error) { if (!['EPERM', 'EACCES', 'ENOTSUP'].includes(error.code)) throw error; }
+      if (linked) {
+        const template = await prepare();
+        joint.prepareTemplatePublish = async () => template;
+        joint.preparePositionPublish = async () => ({ root: project, format,
+          options: { rect: false, point: true, jsonTarget: 'position-output-alias/positions.json', pythonTargetDir: 'position-output-alias' } });
+        let changed = false;
+        const retarget = () => {
+          if (changed) return;
+          changed = true;
+          if (phase === 'physical-ancestor') {
+            fs.renameSync(initialOutput, initialOutput + '-old');
+            fs.symlinkSync(defaultSplit, initialOutput, 'junction');
+          } else {
+            fs.unlinkSync(outputAlias);
+            fs.symlinkSync(defaultSplit, outputAlias, 'junction');
+          }
+        };
+        if (phase === 'probe') state.probeHook = retarget;
+        else state.positionCollect = retarget;
+        state.positionPublish = (...args) => realPositionStore.publishPositionsByFormat(...args);
+        try {
+          await methods.handlePublish.call(joint);
+          assert(changed);
+          assert.strictEqual(state.writes.length, 0, `${format}/${phase}: templates stop after an output is retargeted`);
+          assert.deepStrictEqual(fs.readdirSync(defaultSplit), [], `${format}/${phase}: no Position file enters the Split source`);
+          assert(state.warnings.some(warning => /Split template folder|publishing options changed/.test(warning.message)));
+        } finally {
+          fs.unlinkSync(outputAlias);
+          if (phase === 'physical-ancestor' && changed) { fs.unlinkSync(initialOutput); fs.renameSync(initialOutput + '-old', initialOutput); }
+        }
+      }
+      clearDirectory(initialOutput);
+      clearDirectory(defaultSplit);
+    }
+  }
+
+  for (const format of ['json', 'python']) {
+    reset();
+    const joint = controller();
+    const first = path.join(project, 'position-confirm-first'), second = path.join(project, 'position-confirm-second');
+    const alias = path.join(project, 'position-confirm-alias');
+    const names = format === 'json' ? ['positions.json'] : ['ScreenRatio.py', 'PositionMap.py'];
+    for (const directory of [first, second]) {
+      fs.mkdirSync(directory);
+      for (const name of names) fs.writeFileSync(path.join(directory, name), `manual ${directory}/${name}`);
+    }
+    let linked = false;
+    try { fs.symlinkSync(first, alias, 'junction'); linked = true; }
+    catch (error) { if (!['EPERM', 'EACCES', 'ENOTSUP'].includes(error.code)) throw error; }
+    if (linked) {
+      joint.preparePositionPublish = async () => ({ root: project, format,
+        options: { rect: false, point: true, jsonTarget: 'position-confirm-alias/positions.json', pythonTargetDir: 'position-confirm-alias' } });
+      state.positionPublish = (...args) => realPositionStore.publishPositionsByFormat(...args);
+      let confirmed = false;
+      state.warningHook = (_message, options, action) => {
+        if (!options?.modal) return undefined;
+        assert.strictEqual(action, 'Overwrite');
+        confirmed = true;
+        fs.unlinkSync(alias); fs.symlinkSync(second, alias, 'junction');
+        return action;
+      };
+      try {
+        await methods.handlePublish.call(joint);
+        assert(confirmed);
+        assert.strictEqual(state.writes.length, 0, 'an overwrite confirmation cannot approve another physical Position destination');
+        for (const directory of [first, second]) for (const name of names) {
+          assert.strictEqual(fs.readFileSync(path.join(directory, name), 'utf8'), `manual ${directory}/${name}`);
+        }
+        assert(state.warnings.some(warning => warning.message.includes('publishing options changed')));
+      } finally { fs.unlinkSync(alias); }
+    }
+    clearDirectory(first); clearDirectory(second);
+  }
+
+  for (const source of ['main', 'custom']) {
+    reset({ targets: ['ok_tasks/assets'], enumPath: 'combined-guard/Labels.py',
+      windowConfig: { templateFolder: 'main-source-link', templateFolderDeclared: true } });
+    const joint = controller();
+    const originalSource = path.join(project, `source-before-${source}`);
+    const sourceAlias = source === 'main' ? path.join(project, 'main-source-link') : customSplit;
+    const positionDirectory = path.join(project, `source-position-${source}`);
+    fs.mkdirSync(originalSource);
+    fs.mkdirSync(positionDirectory);
+    fs.mkdirSync(path.dirname(sourceAlias), { recursive: true });
+    let linked = false;
+    try { fs.symlinkSync(originalSource, sourceAlias, 'junction'); linked = true; }
+    catch (error) { if (!['EPERM', 'EACCES', 'ENOTSUP'].includes(error.code)) throw error; }
+    if (linked) {
+      joint.preparePositionPublish = async () => ({ root: project, format: 'json',
+        options: { rect: false, point: true, jsonTarget: `${path.basename(positionDirectory)}/positions.json`, pythonTargetDir: 'unused' } });
+      state.positionPublish = (...args) => realPositionStore.publishPositionsByFormat(...args);
+      let collected = false;
+      state.positionCollect = () => {
+        collected = true;
+        fs.unlinkSync(sourceAlias); fs.symlinkSync(positionDirectory, sourceAlias, 'junction');
+      };
+      try {
+        await methods.handlePublish.call(joint);
+        assert(collected);
+        assert.strictEqual(state.writes.length, 0);
+        assert.deepStrictEqual(fs.readdirSync(positionDirectory), [], `${source}: a newly redirected active source cannot receive Position files`);
+        assert(state.warnings.some(warning => warning.message.includes('publishing options changed')));
+      } finally { fs.unlinkSync(sourceAlias); }
+    }
+    clearDirectory(originalSource); clearDirectory(positionDirectory);
+  }
+
+  for (const phase of ['after-position', 'before-template-commit']) {
+    reset({ format: 'packed' });
+    const joint = controller();
+    const positionDirectory = path.join(project, 'position-kept');
+    fs.mkdirSync(positionDirectory);
+    let probeLink = false;
+    const probe = path.join(project, 'position-link-probe');
+    try { fs.symlinkSync(positionDirectory, probe, 'junction'); fs.unlinkSync(probe); probeLink = true; }
+    catch (error) { if (!['EPERM', 'EACCES', 'ENOTSUP'].includes(error.code)) throw error; }
+    if (probeLink) {
+      let linked = false;
+      const retarget = () => { fs.symlinkSync(positionDirectory, packedImages, 'junction'); linked = true; };
+      joint.preparePositionPublish = async () => ({ root: project, format: 'json',
+        options: { rect: false, point: true, jsonTarget: 'position-kept/positions.json', pythonTargetDir: 'position-kept' } });
+      state.positionPublish = (...args) => {
+        const result = realPositionStore.publishPositionsByFormat(...args);
+        assert.strictEqual(result.ok, true);
+        if (phase === 'after-position') retarget();
+        return result;
+      };
+      if (phase === 'before-template-commit') state.save = retarget;
+      try {
+        await methods.handlePublish.call(joint);
+        assert(linked);
+        assert.strictEqual(state.commits.length, 0, 'the final Template step must preserve the Position files already written by this group');
+        assert(fs.readFileSync(path.join(positionDirectory, 'positions.json'), 'utf8').includes('screen.button'));
+        assert(state.warnings.some(warning => warning.message.includes('conflicts with the template output')));
+        assert(state.warnings.some(warning => warning.message.includes('Positions were published, but template publishing did not complete')));
+      } finally { if (linked) fs.unlinkSync(packedImages); }
+    }
+    clearDirectory(positionDirectory);
+  }
+
   reset();
   const heldPlan = await prepare();
   const invalidPositionAlias = path.join(project, 'invalid-position-alias');
   const outsidePositions = fs.mkdtempSync(path.join(os.tmpdir(), 'split-position-outside-'));
   let invalidPositionLinked = false;
-  try { fs.symlinkSync(outsidePositions, invalidPositionAlias, 'junction'); invalidPositionLinked = true; }
-  catch (error) { if (!['EPERM', 'EACCES', 'ENOTSUP'].includes(error.code)) throw error; }
   try {
+    try { fs.symlinkSync(outsidePositions, invalidPositionAlias, 'junction'); invalidPositionLinked = true; }
+    catch (error) { if (!['EPERM', 'EACCES', 'ENOTSUP'].includes(error.code)) throw error; }
     if (invalidPositionLinked) {
       const joint = controller();
       joint.prepareTemplatePublish = async () => heldPlan;

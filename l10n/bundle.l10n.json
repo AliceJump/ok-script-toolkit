@@ -306,5 +306,6 @@
   "The runtime template configuration could not be read. Fix the interpreter or configuration, or publish Split without an enum file.": "The runtime template configuration could not be read. Fix the interpreter or configuration, or publish Split without an enum file.",
   "Change export format…": "Change export format…",
   "The position output conflicts with an active Split template folder: {path}. Choose a different position output path.": "The position output conflicts with an active Split template folder: {path}. Choose a different position output path.",
-  "The runtime template configuration could not be read. Fix the interpreter or configuration before publishing templates and positions together.": "The runtime template configuration could not be read. Fix the interpreter or configuration before publishing templates and positions together."
+  "The runtime template configuration could not be read. Fix the interpreter or configuration before publishing templates and positions together.": "The runtime template configuration could not be read. Fix the interpreter or configuration before publishing templates and positions together.",
+  "The position output {position} conflicts with the template output {template}. Choose different output paths.": "The position output {position} conflicts with the template output {template}. Choose different output paths."
 }

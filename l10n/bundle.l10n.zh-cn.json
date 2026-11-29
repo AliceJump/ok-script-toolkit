@@ -306,5 +306,6 @@
   "The runtime template configuration could not be read. Fix the interpreter or configuration, or publish Split without an enum file.": "无法读取运行时模板配置。请修复解释器或配置，或选择不生成枚举文件的 Split 发布。",
   "Change export format…": "更改导出格式…",
   "The position output conflicts with an active Split template folder: {path}. Choose a different position output path.": "位置资源的输出与当前启用的 Split 模板目录冲突：{path}。请选择其他位置资源输出路径。",
-  "The runtime template configuration could not be read. Fix the interpreter or configuration before publishing templates and positions together.": "无法读取运行时模板配置。请先修复解释器或配置，再联合发布模板和位置资源。"
+  "The runtime template configuration could not be read. Fix the interpreter or configuration before publishing templates and positions together.": "无法读取运行时模板配置。请先修复解释器或配置，再联合发布模板和位置资源。",
+  "The position output {position} conflicts with the template output {template}. Choose different output paths.": "位置资源输出 {position} 与模板输出 {template} 冲突。请选择不同的输出路径。"
 }

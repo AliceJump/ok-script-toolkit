@@ -1268,7 +1268,7 @@ test('revision checks reject nonregular replacements with a typed enum conflict 
   assert(replaced && fs.lstatSync(file).isFIFO());
 }));
 
-test('Packed fails on missing or undecodable annotated sources in workers and inline without changing old output', async () => {
+test('Packed source failures before rendering, inline and in real workers preserve old output', async () => {
   const pool = require('../out/assetPack');
   for (const workers of [false, true]) for (const failure of ['crc', 'missing']) await fixture(async f => {
     await f.publish({ format: 'packed' });
@@ -1276,16 +1276,51 @@ test('Packed fails on missing or undecodable annotated sources in workers and in
     fs.writeFileSync(enumFile, 'approved enum');
     const before = snapshot(f.assets);
     const image = path.join(f.source, 'screen.png');
-    if (failure === 'missing') fs.unlinkSync(image);
-    else {
+    if (failure === 'missing') {
+      if (!workers) fs.unlinkSync(image);
+    } else {
       const bytes = fs.readFileSync(image);
       const marker = bytes.indexOf(Buffer.from('IDAT'));
       assert(marker > 0); bytes[marker + 4] ^= 1;
       fs.writeFileSync(image, bytes);
     }
+    const renderViaPool = pool.renderPagesViaPool;
+    const renderInline = TemplateAssetData.prototype.renderPageInline;
+    let poolCalls = 0, inlineCalls = 0, workerError;
+    pool.renderPagesViaPool = async (...args) => {
+      poolCalls++;
+      assert(args[0].some(task => task.sources.some(source => source.imagePath === image)));
+      // Preflight must have accepted this source. Remove it only once the real
+      // worker task exists, before dispatch, to exercise the worker read failure.
+      if (failure === 'missing') {
+        assert(fs.existsSync(image));
+        fs.unlinkSync(image);
+      }
+      try { return await renderViaPool(...args); }
+      catch (error) { workerError = error; throw error; }
+    };
+    TemplateAssetData.prototype.renderPageInline = function (...args) {
+      inlineCalls++;
+      return renderInline.apply(this, args);
+    };
     if (workers) pool.initAssetPackPool(path.resolve(__dirname, '..'), 2);
     try { await assert.rejects(f.publish({ format: 'packed', enumFile }), error => /Could not read template source image/.test(error.message) && error.message.includes('screen.png')); }
-    finally { pool.disposeAssetPackPool(); }
+    finally {
+      pool.disposeAssetPackPool();
+      pool.renderPagesViaPool = renderViaPool;
+      TemplateAssetData.prototype.renderPageInline = renderInline;
+    }
+    if (workers) {
+      assert.equal(poolCalls, 1, `${failure}: the export must submit a real worker task`);
+      assert(workerError instanceof pool.AssetPackSourceReadError,
+        `${failure}: failure must come from the worker's skipped-source reply, not a startup failure and inline fallback`);
+      assert.deepEqual(workerError.files, ['screen.png']);
+      assert.equal(inlineCalls, 0, `${failure}: a worker source error must not be retried inline`);
+    } else {
+      assert.equal(poolCalls, 0);
+      assert.equal(inlineCalls, failure === 'missing' ? 0 : 1,
+        'missing input is rejected by preflight; corrupt input reaches inline decoding');
+    }
     assert.deepEqual(snapshot(f.assets), before);
     assert.equal(fs.readFileSync(enumFile, 'utf8'), 'approved enum');
   });

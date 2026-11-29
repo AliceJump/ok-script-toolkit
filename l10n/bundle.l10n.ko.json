@@ -306,5 +306,6 @@
   "The runtime template configuration could not be read. Fix the interpreter or configuration, or publish Split without an enum file.": "런타임 템플릿 설정을 읽을 수 없습니다. 인터프리터 또는 설정을 수정하거나 열거형 파일 없이 Split을 게시하세요.",
   "Change export format…": "내보내기 형식 변경…",
   "The position output conflicts with an active Split template folder: {path}. Choose a different position output path.": "위치 리소스 출력이 활성 Split 템플릿 폴더와 충돌합니다: {path}. 다른 위치 리소스 출력 경로를 선택하세요.",
-  "The runtime template configuration could not be read. Fix the interpreter or configuration before publishing templates and positions together.": "런타임 템플릿 설정을 읽을 수 없습니다. 템플릿과 위치 리소스를 함께 게시하기 전에 인터프리터 또는 설정을 수정하세요."
+  "The runtime template configuration could not be read. Fix the interpreter or configuration before publishing templates and positions together.": "런타임 템플릿 설정을 읽을 수 없습니다. 템플릿과 위치 리소스를 함께 게시하기 전에 인터프리터 또는 설정을 수정하세요.",
+  "The position output {position} conflicts with the template output {template}. Choose different output paths.": "위치 리소스 출력 {position}이(가) 템플릿 출력 {template}과(와) 충돌합니다. 서로 다른 출력 경로를 선택하세요."
 }

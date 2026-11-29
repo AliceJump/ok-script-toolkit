@@ -224,6 +224,7 @@ export function publishPositionJson(
   selection: PositionResourceSelection,
   relativeTarget: string,
   overwriteExisting = false,
+  beforeWrite?: (files: readonly string[]) => boolean,
 ): PositionPublishResult {
   const projected = collectPositionRuntime(root, directory, selection);
   if (projected.errors.length) return { ok: false, errors: projected.errors, files: [] };
@@ -233,6 +234,7 @@ export function publishPositionJson(
   if (positionJsonRequiresOverwriteConfirmation(relativeTarget, fs.existsSync(target)) && !overwriteExisting) {
     return { ok: false, errors: ['manual'], files: [], protectedFiles: [target] };
   }
+  if (beforeWrite && !beforeWrite([target])) return { ok: false, errors: ['target'], files: [] };
   try {
     atomicWrite(target, serializePositionJson(projected.file));
     return { ok: true, errors: [], files: [target] };
@@ -247,6 +249,7 @@ export function publishPositionPython(
   selection: PositionResourceSelection,
   relativeTargetDir: string,
   overwriteManual = false,
+  beforeWrite?: (files: readonly string[]) => boolean,
 ): PositionPublishResult {
   const projected = collectPositionRuntime(root, directory, selection);
   if (projected.errors.length) return { ok: false, errors: projected.errors, files: [] };
@@ -260,6 +263,7 @@ export function publishPositionPython(
   if (protectedFiles.length && !overwriteManual) {
     return { ok: false, errors: ['manual'], files: [], protectedFiles };
   }
+  if (beforeWrite && !beforeWrite([ratioFile, mapFile])) return { ok: false, errors: ['target'], files: [] };
 
   let ratioBefore: FileSnapshot;
   let mapBefore: FileSnapshot;
@@ -286,9 +290,10 @@ export function publishPositionsByFormat(
   directory: string,
   format: PositionPublishFormat,
   options: PositionPublishOptions,
+  beforeWrite?: (files: readonly string[]) => boolean,
 ): PositionPublishResult {
   const selection = { rect: options.rect, point: options.point };
   return format === 'python'
-    ? publishPositionPython(root, directory, selection, options.pythonTargetDir, options.overwriteManual ?? false)
-    : publishPositionJson(root, directory, selection, options.jsonTarget, options.overwriteManual ?? false);
+    ? publishPositionPython(root, directory, selection, options.pythonTargetDir, options.overwriteManual ?? false, beforeWrite)
+    : publishPositionJson(root, directory, selection, options.jsonTarget, options.overwriteManual ?? false, beforeWrite);
 }

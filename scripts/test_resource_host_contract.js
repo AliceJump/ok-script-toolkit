@@ -51,7 +51,7 @@ const dependencies = {
   vscode,
   './localization': { tr: key => 'translated:' + key },
   './projectConfig': { templatesDirectory: () => 'ok_templates' },
-  './templateFileTransaction': { resolveTemplatePhysicalPath: file => path.resolve(file) },
+  './templateFileTransaction': { resolveTemplatePhysicalPath: file => path.resolve(file), templatePathLinkInside: () => undefined },
   './providers': { featureAliases: () => ['Features'] },
   './boxResourceStore': {
     boxAnnotationData: () => boxData,
