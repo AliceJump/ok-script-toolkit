@@ -282,5 +282,8 @@
   "The main project reads Split templates from {path}. Choose ok_tasks/assets or set template_matching.template_folder to assets/templates before publishing here.": "主專案從 {path} 讀取拆分範本。請選擇 ok_tasks/assets，或將 template_matching.template_folder 設為 assets/templates 後再發佈至此處。",
   "Split templates in {path} take precedence over Packed COCO templates with the same names. Continue publishing Packed COCO while keeping those Split files?": "{path} 中的拆分範本優先於同名的 COCO 合圖範本。是否保留這些拆分檔案並繼續發佈 COCO 合圖？",
   "Continue publishing": "繼續發佈",
-  "Templates are already being published to {path}. Wait for that export to finish.": "正在向 {path} 發佈範本，請等待目前的匯出完成。"
+  "Templates are already being published to {path}. Wait for that export to finish.": "正在向 {path} 發佈範本，請等待目前的匯出完成。",
+  "Could not read the project template configuration. Choose ok_tasks/assets or fix the project interpreter/configuration before publishing Split templates.": "無法讀取專案的範本設定。請選擇 ok_tasks/assets，或修復專案直譯器／設定後再發佈拆分範本。",
+  "Could not read the project template configuration. Existing Split templates may override this Packed COCO export. Continue publishing?": "無法讀取專案的範本設定。現有拆分範本可能覆蓋本次 COCO 合圖匯出的同名範本。是否繼續發佈？",
+  "Could not load Split templates from {path}: {error}": "無法從 {path} 載入拆分範本：{error}"
 }

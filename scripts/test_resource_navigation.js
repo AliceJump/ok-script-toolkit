@@ -36,6 +36,7 @@ const config = { templatesDirectory: () => 'ok_templates', labelEnumAliases: () 
   loadProjectConfig: () => ({}), ideSetting: () => undefined };
 const resources = load('resourceAuthoring', { './projectConfig': config });
 const templateSources = load('featureData', {
+  vscode, './localization': { tr: key => key },
   './projectConfig': config,
   './cocoFeaturePath': { cocoFeatureFiles: () => [], splitFeatureFolders: () => ({}) },
 });
@@ -123,6 +124,8 @@ function write(kind, name, bbox, file = 'source.png') {
     write('coco_annotations', 'button', [20, 30, 40, 50], 'next.png');
     runtimeFeatures.set('button', { name: 'button', sourceRoot: path.join(project, 'ok_tasks'),
       imagePath: path.join(project, 'ok_tasks/assets/templates/button_1000x800_20_30.png'), bbox: [0, 0, 40, 50] });
+    writeImage(nextImage, 1000, 800);
+    writeImage(runtimeFeatures.get('button').imagePath, 40, 50);
     await gallery.onMessage.call(host, { type: 'open', name: 'button', imagePath: 'forged.png' });
     assert.strictEqual(opened.length, 2);
     assert.strictEqual(opened[1][3], nextImage,

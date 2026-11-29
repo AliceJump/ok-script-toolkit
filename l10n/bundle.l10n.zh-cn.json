@@ -282,5 +282,8 @@
   "The main project reads Split templates from {path}. Choose ok_tasks/assets or set template_matching.template_folder to assets/templates before publishing here.": "主项目从 {path} 读取拆分模板。请选择 ok_tasks/assets，或将 template_matching.template_folder 设为 assets/templates 后再发布到此处。",
   "Split templates in {path} take precedence over Packed COCO templates with the same names. Continue publishing Packed COCO while keeping those Split files?": "{path} 中的拆分模板优先于同名的 COCO 合图模板。是否保留这些拆分文件并继续发布 COCO 合图？",
   "Continue publishing": "继续发布",
-  "Templates are already being published to {path}. Wait for that export to finish.": "正在向 {path} 发布模板，请等待当前导出完成。"
+  "Templates are already being published to {path}. Wait for that export to finish.": "正在向 {path} 发布模板，请等待当前导出完成。",
+  "Could not read the project template configuration. Choose ok_tasks/assets or fix the project interpreter/configuration before publishing Split templates.": "无法读取项目的模板配置。请选择 ok_tasks/assets，或修复项目解释器/配置后再发布拆分模板。",
+  "Could not read the project template configuration. Existing Split templates may override this Packed COCO export. Continue publishing?": "无法读取项目的模板配置。现有拆分模板可能覆盖本次 COCO 合图导出的同名模板。是否继续发布？",
+  "Could not load Split templates from {path}: {error}": "无法从 {path} 加载拆分模板：{error}"
 }

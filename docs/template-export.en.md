@@ -16,7 +16,7 @@ The PNG itself is 160×48. Each template has its own image: reference dimensions
 - Fractional boxes use Python's endpoint rounding, including ties-to-even. Reference dimensions come from the actual screenshot.
 - Names beginning with `box_` produce white images of the same crop size to retain region geometry.
 - Duplicate names are deduplicated only when filename, dimensions, and pixels agree. Other duplicates and case-folding collisions block export.
-- Re-export replaces current templates and removes obsolete crops while preserving subdirectories. Validation, cancellation, or commit failures preserve or restore previous templates and enum output.
+- Re-export replaces current templates and removes obsolete crops while preserving subdirectories. Cancellation is available during validation and staging; once committing starts, publication finishes or attempts rollback. If rollback also fails, some new output may remain and the error identifies retained backups for recovery.
 - Original screenshots, authoring COCO, and legacy runtime COCO assets remain intact. Enum files must stay outside both the Split directory and the authoring directory.
 
 The framework defaults to `assets/templates` for the main application. A project can declare its runtime path:
@@ -29,11 +29,13 @@ The framework defaults to `assets/templates` for the main application. A project
 
 IDE readers honor this declaration; explicit `None` or an empty string disables the main Split source. `ok_tasks/assets/templates` remains a separate custom-script source. Split overrides COCO within a source, and the main application takes precedence over custom scripts. The publishing dialog offers `assets` and `ok_tasks/assets`. If the main Split source is disabled or its declared path differs from `assets/templates`, choosing `assets` shows an explanation and returns to destination selection. Choose `ok_tasks/assets`, or first align the main project's configuration with the publication path.
 
+A failed configuration probe also blocks main-project Split publication rather than assuming the default path. Fix the interpreter or configuration, or select the fixed custom-script target. Every ordinary file in a Split source must satisfy the framework's rules, including hidden files. Invalid sources produce a diagnostic and their Split templates are not loaded; invalid files are not silently ignored.
+
 ## Originals, previews, and editing
 
 Runtime previews crop `[0, 0, crop width, crop height]` from the exported PNG. They never apply original screenshot coordinates a second time. Original-image navigation and annotation editing resolve the feature name against current authoring COCO.
 
-Originals may belong to the main project or `ok_tasks`. A unique named source uses its current annotation. When multiple sources share the name, reference dimensions, position, and crop size disambiguate them. An unresolved ambiguity reports that a source cannot be located instead of opening a guessed image. This also supports publishing main-project annotations into `ok_tasks/assets`. Source edits invalidate reverse lookup immediately. Runtime previews remain available without authoring files, but editing the original annotation requires those files.
+Originals may belong to the main project or `ok_tasks`. Every named candidate must match actual original dimensions, encoded position and crop size, even if only one candidate remains. Repeated annotations on the same original with the same box count as one source; an unresolved ambiguity reports that a source cannot be located instead of opening a guessed image. This also supports publishing main-project annotations into `ok_tasks/assets`. Source edits update reverse lookup immediately. If a changed box no longer matches the old runtime template, export again before navigating from that template, or edit the original directly through annotation management. Runtime previews remain available without authoring files, but editing the original annotation requires those files.
 
 VS Code can edit the matched authoring directory. The JetBrains unified editor is bound to the current project: when an original belongs to a separate `ok_tasks` authoring directory, it opens in the IDE image viewer; editing requires opening its owning project. Main-project originals published into `ok_tasks/assets` are unaffected by this restriction.
 
@@ -42,5 +44,7 @@ VS Code can edit the matched authoring directory. The JetBrains unified editor i
 **Packed COCO (legacy)** still creates `images/*.png` and one `coco_annotations.json` for existing COCO consumers or older framework versions. Selecting a format does not rewrite game code, framework configuration, or authoring data.
 
 Publishing Packed COCO does not delete existing Split files. If the selected source's runtime Split directory contains templates, the dialog explains that matching Split names still take precedence and offers to continue or cancel. Conversely, after publishing Split, names missing from Split may still load from COCO while that legacy source remains enabled. A complete migration requires adjusting `coco_feature_json` as appropriate for the project.
+
+If the main configuration probe fails, Packed publishing warns that Split precedence cannot be verified and allows continuing or cancelling. A known invalid active Split directory must be repaired first; it is not treated as an absent Split source.
 
 Format references: [ok-script Split documentation](https://github.com/ok-oldking/ok-script/blob/a25fb610d4fe8203099134403f6501b1ed579fcc/docs/feature-crops.md) and [exporter and loader](https://github.com/ok-oldking/ok-script/blob/a25fb610d4fe8203099134403f6501b1ed579fcc/ok/feature/FeatureSet.py).

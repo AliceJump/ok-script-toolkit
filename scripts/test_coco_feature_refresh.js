@@ -182,5 +182,36 @@ function harness() {
   } finally {
     returned.dispose();
   }
+  const edited = harness();
+  try {
+    const initial = edited.featurePaths.refreshCocoFeaturePath(rootA);
+    edited.requests[0].resolve({ templateFolder: 'src', templateFolderDeclared: true });
+    await initial;
+    await settle();
+    const watcher = edited.watchers.at(-1);
+    assert(watcher.pattern.pattern.includes('src/*'));
+    watcher.change({ fsPath: path.join(rootA, 'src/config.py') });
+    assert.strictEqual(edited.requests.length, 2, 'config.py wins over a containing Split directory');
+    const refresh = edited.featurePaths.refreshCocoFeaturePath(rootA);
+    // Both saves happen after the in-flight probe read its old configuration.
+    watcher.change({ fsPath: path.join(rootA, 'src/config.py') });
+    watcher.change({ fsPath: path.join(rootA, 'src/config.py') });
+    assert.strictEqual(edited.requests.length, 2, 'forced saves coalesce while a probe is running');
+    let completed = false;
+    refresh.then(() => { completed = true; });
+    edited.requests[1].resolve({ templateFolder: 'stale/crops', templateFolderDeclared: true });
+    await settle();
+    assert.strictEqual(edited.requests.length, 3, 'a save during probing queues one fresh probe');
+    assert.strictEqual(completed, false, 'callers wait until the queued refresh completes');
+    assert.notStrictEqual(edited.featurePaths.splitFeatureFolders(rootA).main, path.join(rootA, 'stale/crops'));
+    edited.requests[2].resolve({ templateFolder: 'fresh/crops', templateFolderDeclared: true });
+    await refresh;
+    edited.runImmediateTimers();
+    assert.strictEqual(edited.featurePaths.splitFeatureFolders(rootA).main, path.join(rootA, 'fresh/crops'));
+    assert(edited.watchers.at(-1).pattern.pattern.includes('fresh/crops/*'));
+    assert.strictEqual(edited.requests.length, 3, 'no extra probe runs without another forced request');
+  } finally {
+    edited.dispose();
+  }
   console.log('COCO/Split probes: root-specific requests, stale-result protection, and project/config watcher refresh passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

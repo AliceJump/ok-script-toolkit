@@ -282,5 +282,8 @@
   "The main project reads Split templates from {path}. Choose ok_tasks/assets or set template_matching.template_folder to assets/templates before publishing here.": "El proyecto principal lee las plantillas divididas desde {path}. Seleccione ok_tasks/assets o establezca template_matching.template_folder en assets/templates antes de publicar aquí.",
   "Split templates in {path} take precedence over Packed COCO templates with the same names. Continue publishing Packed COCO while keeping those Split files?": "Las plantillas divididas de {path} tienen prioridad sobre las plantillas COCO empaquetadas con los mismos nombres. ¿Desea continuar publicando COCO empaquetado y conservar esos archivos divididos?",
   "Continue publishing": "Continuar publicando",
-  "Templates are already being published to {path}. Wait for that export to finish.": "Ya se están publicando plantillas en {path}. Espere a que finalice esa exportación."
+  "Templates are already being published to {path}. Wait for that export to finish.": "Ya se están publicando plantillas en {path}. Espere a que finalice esa exportación.",
+  "Could not read the project template configuration. Choose ok_tasks/assets or fix the project interpreter/configuration before publishing Split templates.": "No se pudo leer la configuración de plantillas del proyecto. Seleccione ok_tasks/assets o corrija el intérprete y la configuración del proyecto antes de publicar plantillas divididas.",
+  "Could not read the project template configuration. Existing Split templates may override this Packed COCO export. Continue publishing?": "No se pudo leer la configuración de plantillas del proyecto. Las plantillas divididas existentes podrían tener prioridad sobre esta exportación de COCO empaquetado. ¿Desea continuar publicando?",
+  "Could not load Split templates from {path}: {error}": "No se pudieron cargar las plantillas divididas desde {path}: {error}"
 }

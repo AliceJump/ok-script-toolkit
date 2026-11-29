@@ -4,6 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const vm = require('vm');
+const { createRequire } = require('module');
 const root = path.resolve(__dirname, '..');
 const project = fs.mkdtempSync(path.join(os.tmpdir(), 'split-publishing-'));
 const folderUri = { fsPath: project };
@@ -43,9 +44,19 @@ const vscode = {
     showErrorMessage: message => state.errors.push(message),
   },
 };
+const localization = { tr: (key, values) => key.replace(/\{(\w+)\}/g, (_, name) => String(values?.[name])) };
+const featureExports = {};
+const featureFilename = path.join(root, 'out/featureData.js');
+const featureRequire = createRequire(featureFilename);
+const featureDependencies = { vscode, './localization': localization, './cocoFeaturePath': {}, './projectConfig': {} };
+vm.runInNewContext(fs.readFileSync(featureFilename, 'utf8'), {
+  exports: featureExports, Buffer, process,
+  require: key => Object.hasOwn(featureDependencies, key) ? featureDependencies[key] : featureRequire(key),
+});
 const dependencies = {
   vscode,
-  './localization': { tr: (key, values) => key.replace(/\{(\w+)\}/g, (_, name) => String(values?.[name])) },
+  './localization': localization,
+  './featureData': featureExports,
   './saveToAssetsPure': require('../out/saveToAssetsPure'),
   './splitFeaturePathPure': require('../out/splitFeaturePathPure'),
   './splitTemplateFormat': require('../out/splitTemplateFormat'),
@@ -109,6 +120,25 @@ function assertOneProbe() { assert.deepStrictEqual(state.probes, [[project, 'pro
   assertOneProbe();
   assert.strictEqual(state.inputs, 0, 'enum fallback reuses the config probe');
 
+  reset({ windowConfig: undefined, targets: ['assets', 'ok_tasks/assets'] });
+  assert.strictEqual((await prepare()).targetLabel, 'ok_tasks/assets');
+  assertOneProbe();
+  assert.strictEqual(state.picks, 3);
+  assert(state.warnings[0].message.startsWith('Could not read the project template configuration.'));
+  assert.strictEqual(state.warnings[0].modal, false);
+  assert.strictEqual(state.writes.length, 0, 'an unknown main Split source must not silently use its default');
+  for (const continuePacked of [false, true]) {
+    reset({ format: 'packed', windowConfig: undefined, continuePacked });
+    assert.strictEqual(!!(await prepare()), continuePacked);
+    assert.strictEqual(state.warnings.length, 1);
+    assert.strictEqual(state.warnings[0].modal, true);
+    assert(state.warnings[0].message.includes('Existing Split templates may override'));
+    assert.strictEqual(state.writes.length, 0);
+  }
+  reset({ format: 'packed', windowConfig: undefined, targets: ['ok_tasks/assets'] });
+  assert.strictEqual((await prepare()).targetLabel, 'ok_tasks/assets');
+  assert.strictEqual(state.warnings.length, 0, 'custom Split has a fixed source even when the main probe failed');
+
   for (const templateFolder of ['runtime/crops', null, path.join(project, '..', 'external-templates')]) {
     reset({ windowConfig: { templateFolder, templateFolderDeclared: true }, targets: ['assets', 'ok_tasks/assets'] });
     const plan = await prepare();
@@ -160,50 +190,83 @@ function assertOneProbe() { assert.deepStrictEqual(state.probes, [[project, 'pro
   assert(state.warnings[0].message.includes(customSplit), 'custom Split remains active when main is disabled');
   assert(fs.readFileSync(customCrop).equals(png));
 
+  for (const fault of ['.DS_Store', 'unknown.png', 'bad-header', 'outside', 'duplicate']) {
+    clearDirectory(configured);
+    const original = crop(configured);
+    if (fault === 'bad-header') crop(configured, 'bad_100x100_0_0.png', Buffer.from('broken PNG'));
+    else if (fault === 'outside') crop(configured, 'outside_1x1_0_0.png');
+    else if (fault === 'duplicate') crop(configured, `button_${png.readUInt32BE(16) + 1}x${png.readUInt32BE(20)}_0_0.png`);
+    else crop(configured, fault);
+    reset({ format: 'packed', windowConfig: config, continuePacked: true });
+    assert.strictEqual(await prepare(), undefined, `${fault} makes the whole Split source invalid`);
+    assert.strictEqual(state.errors.length, 1);
+    assert(state.errors[0].includes(`Could not load Split templates from ${configured}:`));
+    assert.strictEqual(state.warnings.length, 0, 'an invalid source cannot be approved through the precedence dialog');
+    assert.strictEqual(state.writes.length, 0);
+    assert(fs.readFileSync(original).equals(png));
+  }
+  reset({ format: 'packed', windowConfig: config, continuePacked: true, targets: ['assets', 'ok_tasks/assets'] });
+  assert.strictEqual((await prepare()).targetLabel, 'ok_tasks/assets', 'an invalid main source can return to target selection');
+  assert.strictEqual(state.errors.length, 1);
+  assert.strictEqual(state.warnings.length, 1);
   clearDirectory(configured);
-  crop(configured, 'unknown.png');
-  crop(configured, `bad_${png.readUInt32BE(16)}x${png.readUInt32BE(20)}_0_0.png`, Buffer.from('broken PNG'));
-  crop(configured, 'outside_1x1_0_0.png');
-  fs.mkdirSync(path.join(configured, cropName));
-  const bmp = Buffer.alloc(54); bmp.write('BM'); bmp.writeInt32LE(1, 18); bmp.writeInt32LE(1, 22);
-  crop(configured, 'renamed-bmp_1x1_0_0.png', bmp);
+  fs.mkdirSync(path.join(configured, cropName), { recursive: true });
   reset({ format: 'packed', windowConfig: config });
   assert(await prepare());
-  assert.strictEqual(state.warnings.length, 0, 'unknown names, directories, malformed headers, non-PNG files and out-of-bounds crops do not warn');
+  assert.strictEqual(state.warnings.length, 0, 'subdirectories are not source files');
+  assert.strictEqual(state.errors.length, 0);
+  reset({ format: 'packed', windowConfig: undefined, targets: ['ok_tasks/assets'] });
+  assert.strictEqual(await prepare(), undefined);
+  assert(state.warnings[0].message.includes(customSplit), 'failed main probing still validates the fixed custom Split source');
 
-  reset();
-  const plan = await prepare();
-  let finishSave;
-  state.save = target => target === plan.targetFolder ? new Promise(resolve => { finishSave = resolve; }) : Promise.resolve();
-  const first = execute(plan);
-  assert.strictEqual(typeof finishSave, 'function');
-  try {
-    const duplicatePlan = { ...plan, targetFolder: plan.targetFolder + path.sep + '.' };
-    assert.strictEqual(await methods.executeTemplatePublish.call(controller(), duplicatePlan), false);
-    assert.strictEqual(state.writes.length, 1, 'the normalized target lock is shared by controllers');
-    assert(state.warnings[0].message.includes('already being published'));
-    const otherPlan = { ...plan, targetFolder: path.join(project, 'ok_tasks/assets'), targetLabel: 'ok_tasks/assets' };
-    assert.strictEqual(await methods.executeTemplatePublish.call(controller(), otherPlan), true, 'a different output directory can publish concurrently');
-    assert.strictEqual(state.writes.length, 2);
-  } finally { finishSave(); await first; }
-  state.save = undefined;
-  assert.strictEqual(await execute(plan), true, 'success releases the lock');
-  state.save = async () => { throw new Error('injected failure'); };
-  assert.strictEqual(await execute(plan), false);
-  assert(state.errors[0].includes('injected failure'));
-  state.save = undefined;
-  assert.strictEqual(await execute(plan), true, 'failure releases the lock');
-  state.save = async () => { throw new vscode.CancellationError(); };
-  assert.strictEqual(await execute(plan), false);
-  assert.strictEqual(state.notices.at(-1), 'Save to assets cancelled.');
-  state.save = undefined;
-  assert.strictEqual(await execute(plan), true, 'cancellation releases the lock');
+  const sharedFolder = path.join(project, 'shared');
+  fs.mkdirSync(sharedFolder);
+  const sharedEnum = path.join(sharedFolder, 'Labels.py');
+  fs.writeFileSync(sharedEnum, 'old enum');
+  const aliasFolder = path.join(project, 'enum-alias');
+  let aliasedEnum;
+  try { fs.symlinkSync(sharedFolder, aliasFolder, 'junction'); aliasedEnum = path.join(aliasFolder, 'Labels.py'); }
+  catch { aliasedEnum = path.join(sharedFolder, '..', 'shared', 'Labels.py'); }
+  for (const format of ['split', 'packed']) {
+    reset();
+    const plan = { ...await prepare(), format, absEnumPath: sharedEnum };
+    let finishSave;
+    state.save = target => target === plan.targetFolder ? new Promise(resolve => { finishSave = resolve; }) : Promise.resolve();
+    const first = execute(plan);
+    assert.strictEqual(typeof finishSave, 'function');
+    try {
+      const duplicatePlan = { ...plan, targetFolder: plan.targetFolder + path.sep + '.' };
+      assert.strictEqual(await methods.executeTemplatePublish.call(controller(), duplicatePlan), false);
+      assert.strictEqual(state.writes.length, 1, 'the normalized target lock is shared by controllers');
+      assert(state.warnings[0].message.includes('already being published'));
+      const otherPlan = { ...plan, targetFolder: path.join(project, 'ok_tasks/assets'), targetLabel: 'ok_tasks/assets',
+        format: format === 'split' ? 'packed' : 'split', absEnumPath: aliasedEnum };
+      assert.strictEqual(await methods.executeTemplatePublish.call(controller(), otherPlan), false, 'different destinations and formats still conflict on the physical enum path');
+      assert.strictEqual(state.writes.length, 1);
+      assert(state.warnings.at(-1).message.toLowerCase().includes(sharedEnum.toLowerCase()));
+      assert.strictEqual(await methods.executeTemplatePublish.call(controller(), { ...otherPlan, absEnumPath: path.join(project, 'separate/Labels.py') }), true,
+        'a rejected group keeps no partial locks; a different target and enum can publish concurrently');
+      assert.strictEqual(state.writes.length, 2);
+    } finally { finishSave(); await first; }
+    state.save = undefined;
+    assert.strictEqual(await execute(plan), true, 'success releases the lock');
+    state.save = async () => { throw new Error('injected failure'); };
+    assert.strictEqual(await execute(plan), false);
+    assert(state.errors[0].includes('injected failure'));
+    state.save = undefined;
+    assert.strictEqual(await execute(plan), true, 'failure releases the lock');
+    state.save = async () => { throw new vscode.CancellationError(); };
+    assert.strictEqual(await execute(plan), false);
+    assert.strictEqual(state.notices.at(-1), 'Save to assets cancelled.');
+    state.save = undefined;
+    assert.strictEqual(await execute(plan), true, 'cancellation releases the lock');
+  }
 
   reset({ cancelFormat: true });
   assert.strictEqual(await prepare(), undefined);
   assert.strictEqual(state.picks, 1);
   assert.strictEqual(state.probes.length, 0);
   assert.strictEqual(state.writes.length, 0, 'cancelling format selection writes no output');
-  console.log('Split publishing flow passed: configured destinations, Packed precedence confirmation, shared export lock, cancellation and enum fallback');
+  console.log('Split publishing flow passed: configuration diagnostics, strict source validation, Packed precedence, shared target and enum locks, cancellation and enum fallback');
 })().catch(error => { console.error(error); process.exitCode = 1; })
   .finally(() => clearDirectory(project));

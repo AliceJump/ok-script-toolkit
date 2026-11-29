@@ -23,7 +23,10 @@ let configuredFolder;
 let declared = false;
 const mainCoco = path.join(root, 'assets/coco_annotations.json');
 const customCoco = path.join(customRoot, 'assets/coco_annotations.json');
+const warnings = [];
 const featuresModule = load('featureData', {
+  vscode: { window: { showWarningMessage: message => warnings.push(message) } },
+  './localization': { tr: (key, values) => key.replace(/\{(\w+)\}/g, (_, name) => String(values?.[name])) },
   './projectConfig': { templatesDirectory: () => 'ok_templates' },
   './cocoFeaturePath': {
     cocoFeatureFiles: () => [mainCoco, customCoco].filter(file => fs.existsSync(file)),
@@ -31,7 +34,7 @@ const featuresModule = load('featureData', {
   },
 });
 const png = load('pngCrop', { './featureData': featuresModule });
-const { FeatureData, findOkTemplateCocoEntry, findRuntimeTemplateSource } = featuresModule;
+const { FeatureData, findOkTemplateCocoEntry, findRuntimeTemplateSource, readSplitTemplateSource } = featuresModule;
 const plain = value => JSON.parse(JSON.stringify(value));
 function writeImage(file, width, height, color = 80) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -107,6 +110,55 @@ try {
   assert(png.openAnnotatedImage(mainToCustom, 'from_main', [0, 0, 4, 6], path.join(root, 'thumbs'), root));
   assert.strictEqual(fs.readFileSync(mainAuthoring, 'utf8'), sourceBytes, 'preview and reverse lookup never rewrite annotations');
 
+  const mainFolder = path.dirname(mainSplit);
+  const mainOnly = path.join(mainFolder, 'main_only_100x80_1_2.png');
+  const metadata = path.join(mainFolder, '.DS_Store');
+  writeImage(mainOnly, 4, 6);
+  assert.strictEqual(readSplitTemplateSource(mainFolder).size, 2);
+  assert.strictEqual(readSplitTemplateSource(path.join(root, 'missing-split')).size, 0);
+  fs.writeFileSync(metadata, 'desktop metadata');
+  assert.throws(() => readSplitTemplateSource(mainFolder), /unsupported file.*\.DS_Store/,
+    'every ordinary file is validated, including dotfiles, as the framework requires');
+  data.refresh(true);
+  assert.strictEqual(data.entry('button').imagePath, path.join(root, 'assets/images/1.png'),
+    'an invalid Split source falls back to its COCO instead of exposing partial crops');
+  assert.strictEqual(data.entry('main_only'), undefined, 'no entries from the invalid source survive');
+  assert.strictEqual(data.entry('custom_only').imagePath, customOnly, 'another valid source remains usable');
+  assert.strictEqual(warnings.length, 1);
+  assert(warnings[0].includes(mainFolder) && warnings[0].includes('.DS_Store'), 'the IDE warning identifies the source and invalid file');
+  data.refresh(true);
+  assert.strictEqual(warnings.length, 1, 'force refresh does not repeat the same warning');
+  fs.unlinkSync(metadata);
+  data.refresh(true);
+  assert.strictEqual(data.entry('main_only').imagePath, mainOnly, 'repairing the source restores all valid crops');
+  fs.writeFileSync(metadata, 'metadata appeared again');
+  data.refresh(true);
+  assert.strictEqual(warnings.length, 2, 'a new failure after recovery is visible again');
+  fs.unlinkSync(metadata);
+  const unreadable = path.join(mainFolder, 'broken_100x80_0_0.png');
+  fs.writeFileSync(unreadable, 'not an image');
+  assert.throws(() => readSplitTemplateSource(mainFolder), /Could not read.*broken/);
+  fs.unlinkSync(unreadable);
+  const duplicate = path.join(mainFolder, 'button_100x80_11_20.png');
+  writeImage(duplicate, 4, 6);
+  assert.throws(() => readSplitTemplateSource(mainFolder), /Multiple different split templates.*button/);
+  fs.unlinkSync(duplicate);
+  const outOfBounds = path.join(mainFolder, 'outside_100x80_99_79.png');
+  writeImage(outOfBounds, 4, 6);
+  assert.throws(() => readSplitTemplateSource(mainFolder), /Invalid split template geometry.*outside/);
+  fs.unlinkSync(outOfBounds);
+  fs.mkdirSync(path.join(mainFolder, 'nested'));
+  fs.writeFileSync(path.join(mainFolder, 'nested/README.txt'), 'ignored nested directory');
+  assert.strictEqual(readSplitTemplateSource(mainFolder).size, 2, 'directories are not ordinary template files');
+  if (process.platform !== 'win32') {
+    const linked = path.join(mainFolder, 'linked_100x80_1_2.png');
+    fs.symlinkSync(mainSplit, linked);
+    assert(readSplitTemplateSource(mainFolder).has('linked'), 'links to ordinary files follow the same candidate rule as Python');
+    fs.unlinkSync(linked);
+  }
+  fs.unlinkSync(mainOnly);
+  data.refresh(true);
+
   const duplicatedSource = JSON.parse(sourceBytes);
   duplicatedSource.annotations.push({ ...duplicatedSource.annotations[0], id: 99 });
   fs.writeFileSync(mainAuthoring, JSON.stringify(duplicatedSource));
@@ -128,6 +180,11 @@ try {
     'source dimensions come from the actual image, even when COCO metadata is stale');
   writeImage(customSource, 100, 80);
   writeCoco(customAuthoring, 'custom.png', ['button', 'custom_only'], [40, 30, 6, 7]);
+  fs.unlinkSync(mainSource);
+  assert.strictEqual(findRuntimeTemplateSource(root, 'button', mainSplit), undefined,
+    'deleting the matching main image must not redirect its crop to a surviving custom image with different geometry');
+  assert.strictEqual(findRuntimeTemplateSource(root, 'button', customSplit).imagePath, customSource);
+  writeImage(mainSource, 100, 80);
   const unmatchedSplit = path.join(root, 'unmatched/button_100x80_60_60.png');
   writeImage(unmatchedSplit, 4, 6);
   assert.strictEqual(findRuntimeTemplateSource(root, 'button', unmatchedSplit), undefined,
@@ -137,16 +194,30 @@ try {
   writeImage(movedSource, 100, 80);
   writeCoco(customAuthoring, 'custom.png', ['custom_only'], [40, 30, 6, 7]);
   writeCoco(mainAuthoring, 'moved-original.png', ['button'], [12, 24, 4, 5]);
-  assert.strictEqual(findRuntimeTemplateSource(root, 'button', mainSplit).imagePath, movedSource,
-    'the unique original updates immediately even before the changed box is re-exported');
-  assert.deepStrictEqual(plain(findRuntimeTemplateSource(root, 'button', mainSplit).bbox), [12, 24, 4, 5]);
+  assert.strictEqual(findRuntimeTemplateSource(root, 'button', mainSplit), undefined,
+    'a changed source box cannot be inferred from an older crop even when its name is unique');
+  assert.strictEqual(findOkTemplateCocoEntry(root, 'button').imagePath, movedSource,
+    'the current source remains available to direct authoring lookup');
+  const republished = path.join(root, 'republished/button_100x80_12_24.png');
+  writeImage(republished, 4, 5);
+  assert.strictEqual(findRuntimeTemplateSource(root, 'button', republished).imagePath, movedSource,
+    're-exporting the changed box restores a matching original');
+  assert.deepStrictEqual(plain(findRuntimeTemplateSource(root, 'button', republished).bbox), [12, 24, 4, 5]);
+  writeImage(movedSource, 120, 90);
+  assert.strictEqual(findRuntimeTemplateSource(root, 'button', republished), undefined,
+    'even a unique candidate must have the actual reference image dimensions');
+  writeImage(movedSource, 100, 80);
+  writeImage(republished, 4, 6);
+  assert.strictEqual(findRuntimeTemplateSource(root, 'button', republished), undefined,
+    'even a unique candidate must match the actual crop dimensions');
+  writeImage(republished, 4, 5);
   fs.unlinkSync(mainAuthoring);
   assert.strictEqual(findOkTemplateCocoEntry(root, 'button', root), undefined,
     'explicit root lookup retains its legacy scope');
   assert.strictEqual(findRuntimeTemplateSource(root, 'button', mainSplit), undefined, 'no current source yields no original');
   writeCoco(customAuthoring, 'custom.png', ['button', 'custom_only'], [40, 30, 6, 7]);
-  assert.strictEqual(findRuntimeTemplateSource(root, 'button', mainSplit).imagePath, customSource,
-    'a unique surviving source is resolved by annotations rather than the runtime output path');
+  assert.strictEqual(findRuntimeTemplateSource(root, 'button', mainSplit), undefined,
+    'deleting the main annotations must not redirect an old main crop to the only remaining name');
   assert(png.openAnnotatedImage(customSplit, 'button', [0, 0, 6, 7], path.join(root, 'thumbs'), root),
     'annotated previews share the current-source resolver');
   fs.unlinkSync(customAuthoring);

@@ -282,5 +282,8 @@
   "The main project reads Split templates from {path}. Choose ok_tasks/assets or set template_matching.template_folder to assets/templates before publishing here.": "メインプロジェクトは {path} から分割テンプレートを読み込みます。ok_tasks/assets を選ぶか、template_matching.template_folder を assets/templates に設定してからここに公開してください。",
   "Split templates in {path} take precedence over Packed COCO templates with the same names. Continue publishing Packed COCO while keeping those Split files?": "{path} の分割テンプレートは、同名の統合 COCO テンプレートより優先されます。分割ファイルを残したまま統合 COCO の公開を続行しますか？",
   "Continue publishing": "公開を続行",
-  "Templates are already being published to {path}. Wait for that export to finish.": "{path} へのテンプレートの公開が進行中です。エクスポートが完了するまでお待ちください。"
+  "Templates are already being published to {path}. Wait for that export to finish.": "{path} へのテンプレートの公開が進行中です。エクスポートが完了するまでお待ちください。",
+  "Could not read the project template configuration. Choose ok_tasks/assets or fix the project interpreter/configuration before publishing Split templates.": "プロジェクトのテンプレート設定を読み取れません。ok_tasks/assets を選ぶか、プロジェクトのインタープリターと設定を修正してから分割テンプレートを公開してください。",
+  "Could not read the project template configuration. Existing Split templates may override this Packed COCO export. Continue publishing?": "プロジェクトのテンプレート設定を読み取れません。既存の分割テンプレートが、今回公開する同名の統合 COCO テンプレートより優先される可能性があります。公開を続行しますか？",
+  "Could not load Split templates from {path}: {error}": "{path} から分割テンプレートを読み込めません：{error}"
 }

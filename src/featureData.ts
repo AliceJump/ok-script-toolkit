@@ -5,6 +5,7 @@ import { cocoFeatureFiles, splitFeatureFolders } from './cocoFeaturePath';
 import { templatesDirectory } from './projectConfig';
 import { readImageHeaderSize } from './cocoAnnotationData';
 import { parseSplitTemplateFilename, roundTemplateCoordinate } from './splitTemplateFormat';
+import { tr } from './localization';
 
 /** COCO 中一个 feature 模板条目：来源原图 + 裁剪框 */
 export interface FeatureTemplate {
@@ -15,6 +16,50 @@ export interface FeatureTemplate {
   height: number;
   /** Runtime source group; exports may originate from a different authoring root. */
   sourceRoot?: string;
+}
+
+function splitTemplateFiles(folder: string): string[] {
+  try {
+    if (!fs.statSync(folder).isDirectory()) return [];
+  } catch (error) {
+    if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) return [];
+    throw error;
+  }
+  return fs.readdirSync(folder, { withFileTypes: true }).filter(entry => {
+    if (entry.isFile()) return true;
+    if (!entry.isSymbolicLink()) return false;
+    // Python's DirEntry.is_file follows links to ordinary files as well.
+    try { return fs.statSync(path.join(folder, entry.name)).isFile(); }
+    catch (error) {
+      if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) return false;
+      throw error;
+    }
+  }).map(entry => path.join(folder, entry.name)).sort();
+}
+
+function readSplitTemplateFiles(files: readonly string[], sourceRoot: string): Map<string, FeatureTemplate> {
+  const entries = new Map<string, FeatureTemplate>();
+  for (const imagePath of files) {
+    const info = parseSplitTemplateFilename(path.basename(imagePath));
+    if (!info) throw new Error(tr('Split template folder contains an unsupported file: {file}', { file: imagePath }));
+    const size = readImageHeaderSize(imagePath);
+    if (!size) throw new Error(tr('Could not read template source image: {file}', { file: imagePath }));
+    if (size.width < 1 || size.height < 1 ||
+        info.x + size.width > info.referenceWidth || info.y + size.height > info.referenceHeight) {
+      throw new Error(tr('Invalid split template geometry: {name}', { name: info.name }));
+    }
+    if (entries.has(info.name)) {
+      throw new Error(tr('Multiple different split templates use the same name: {name}', { name: info.name }));
+    }
+    entries.set(info.name, { name: info.name, imagePath,
+      bbox: [0, 0, size.width, size.height], width: size.width, height: size.height, sourceRoot });
+  }
+  return entries;
+}
+
+/** Validate the complete Split source before returning any entries. Missing folders are empty. */
+export function readSplitTemplateSource(folder: string, sourceRoot = folder): Map<string, FeatureTemplate> {
+  return readSplitTemplateFiles(splitTemplateFiles(folder), sourceRoot);
 }
 
 /**
@@ -30,6 +75,7 @@ export class FeatureData {
   private cache = new Map<string, FeatureTemplate>();
   private sourceSignature = '';
   private lastScanMs = 0;
+  private reportedSplitErrors = new Map<string, string>();
 
   constructor(root: vscode.WorkspaceFolder | string | undefined) {
     this.rootDir = typeof root === 'string' ? root : root ? root.uri.fsPath : '';
@@ -40,6 +86,7 @@ export class FeatureData {
     this.cache.clear();
     this.sourceSignature = '';
     this.lastScanMs = 0;
+    this.reportedSplitErrors.clear();
   }
 
   /** 需要扫描的 coco 标注文件列表（运行时模板库） */
@@ -71,24 +118,41 @@ export class FeatureData {
     };
     const snapshots = sources.map(source => {
       let images: string[] = [];
+      let error: unknown;
       if (source.folder) {
-        try { images = fs.readdirSync(source.folder, { withFileTypes: true })
-          .filter(entry => entry.isFile()).map(entry => path.join(source.folder!, entry.name)).sort(); }
-        catch { /* The first export may not exist yet. */ }
+        try { images = splitTemplateFiles(source.folder); }
+        catch (failure) { error = failure; }
       }
-      return { ...source, images };
+      return { ...source, images, error };
     });
-    const signature = JSON.stringify(snapshots.map(source => [source.root, source.folder,
+    const signature = JSON.stringify(snapshots.map(source => [source.root, source.folder, String(source.error ?? ''),
       ...source.coco.map(version), ...source.images.map(version)]));
     if (!force && signature === this.sourceSignature) return;
     this.sourceSignature = signature;
     this.cache.clear();
+    for (const folder of this.reportedSplitErrors.keys()) {
+      if (!snapshots.some(source => source.folder === folder)) this.reportedSplitErrors.delete(folder);
+    }
     for (const source of snapshots) {
       for (const cocoPath of source.coco) {
         try { this.loadCoco(cocoPath, JSON.parse(fs.readFileSync(cocoPath, 'utf-8')), source.root); }
         catch { /* Invalid/missing runtime COCO must not disable Split previews. */ }
       }
-      this.loadSplit(source.images, source.root);
+      if (source.folder) {
+        try {
+          if (source.error) throw source.error;
+          for (const [name, entry] of readSplitTemplateFiles(source.images, source.root)) this.cache.set(name, entry);
+          this.reportedSplitErrors.delete(source.folder);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (this.reportedSplitErrors.get(source.folder) !== message) {
+            this.reportedSplitErrors.set(source.folder, message);
+            void vscode.window.showWarningMessage(tr('Could not load Split templates from {path}: {error}', {
+              path: source.folder, error: message,
+            }));
+          }
+        }
+      }
     }
   }
 
@@ -122,20 +186,6 @@ export class FeatureData {
         sourceRoot,
       });
     }
-  }
-
-  private loadSplit(files: readonly string[], sourceRoot: string): void {
-    const entries = new Map<string, FeatureTemplate>();
-    for (const imagePath of files) {
-      const info = parseSplitTemplateFilename(path.basename(imagePath));
-      const size = info ? readImageHeaderSize(imagePath) : undefined;
-      if (!info || !size || size.width < 1 || size.height < 1 ||
-          info.x + size.width > info.referenceWidth || info.y + size.height > info.referenceHeight ||
-          entries.has(info.name)) return; // The framework rejects this entire split source.
-      entries.set(info.name, { name: info.name, imagePath,
-        bbox: [0, 0, size.width, size.height], width: size.width, height: size.height, sourceRoot });
-    }
-    for (const [name, entry] of entries) this.cache.set(name, entry);
   }
 
   names(): string[] {
@@ -276,8 +326,6 @@ export function findRuntimeTemplateSource(
       return true;
     } catch { return false; }
   });
-  // A single original remains editable after its source box changes, even before re-exporting.
-  if (candidates.length <= 1) return candidates[0];
   const crop = readImageHeaderSize(runtimeImagePath!);
   if (!crop || crop.width <= 0 || crop.height <= 0
     || split.x + crop.width > split.referenceWidth || split.y + crop.height > split.referenceHeight) return undefined;

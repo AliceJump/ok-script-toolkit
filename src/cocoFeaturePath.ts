@@ -26,30 +26,38 @@ import { getProjectConfig, probeWindowConfig } from './screenshotCapture';
 /** 探到的值 + 它是为哪个项目根探的（换项目后必须重探，否则会套用上一个项目的路径）。 */
 let probed: { rootDir: string; value?: string; templateFolder?: string | null; templateFolderDeclared?: boolean } | undefined;
 /** 同项目探测去重；切换项目时不能复用另一个根目录的结果。 */
-const inFlight = new Map<string, { promise: Promise<void> }>();
+const inFlight = new Map<string, { promise: Promise<void>; refreshAgain: boolean }>();
 let latestRoot: string | undefined;
 
 /**
  * 重新探测一次。**失败静默** —— 这是纯增量信息，探不到就退回改动前的行为，
  * 不该给用户报错。
  */
-export function refreshCocoFeaturePath(rootDir?: string): Promise<void> {
+export function refreshCocoFeaturePath(rootDir?: string, force = false): Promise<void> {
   const dir = rootDir ?? getProjectConfig().projectDir;
   latestRoot = dir;
   const existing = inFlight.get(dir);
-  if (existing) return existing.promise;
-  const pending = { promise: Promise.resolve() };
+  if (existing) {
+    if (force) existing.refreshAgain = true;
+    return existing.promise;
+  }
+  const pending = { promise: Promise.resolve(), refreshAgain: false };
   inFlight.set(dir, pending);
   pending.promise = (async () => {
     try {
-      const { pythonPath } = getProjectConfig();
-      const config = dir ? await probeWindowConfig(dir, pythonPath) : undefined;
-      if (latestRoot === dir && inFlight.get(dir) === pending) {
-        probed = { rootDir: dir, value: config?.cocoFeatureJson,
-          templateFolder: config?.templateFolder, templateFolderDeclared: config?.templateFolderDeclared };
-      }
-    } catch {
-      if (latestRoot === dir && inFlight.get(dir) === pending) probed = { rootDir: dir };
+      do {
+        pending.refreshAgain = false;
+        try {
+          const { pythonPath } = getProjectConfig();
+          const config = dir ? await probeWindowConfig(dir, pythonPath) : undefined;
+          if (!pending.refreshAgain && latestRoot === dir && inFlight.get(dir) === pending) {
+            probed = { rootDir: dir, value: config?.cocoFeatureJson,
+              templateFolder: config?.templateFolder, templateFolderDeclared: config?.templateFolderDeclared };
+          }
+        } catch {
+          if (!pending.refreshAgain && latestRoot === dir && inFlight.get(dir) === pending) probed = { rootDir: dir };
+        }
+      } while (pending.refreshAgain && latestRoot === dir && inFlight.get(dir) === pending);
     } finally {
       if (inFlight.get(dir) === pending) inFlight.delete(dir);
     }

@@ -201,14 +201,16 @@ export function activate(context: vscode.ExtensionContext): void {
       return { ...empty, annotations: true };
     }
     const pngRe = /\.png$/i;
+    // A configured Split directory may also contain config.py; configuration
+    // changes must re-probe before the broad runtime-directory match returns.
+    if (rel === 'config.py' || rel === 'src/config.py') {
+      return { ...empty, coco: true };
+    }
     if (cocoFeatureRelPaths(targetRoot).includes(rel)) {
       return { ...empty, features: true };
     }
     if (splitFeatureRelPaths(targetRoot).some(folder => rel.startsWith(`${folder}/`))) {
       return { ...empty, features: true };
-    }
-    if (rel === 'config.py' || rel === 'src/config.py') {
-      return { ...empty, coco: true };
     }
     if (
       (rel.startsWith('assets/images/') && pngRe.test(rel)) ||
@@ -241,7 +243,7 @@ export function activate(context: vscode.ExtensionContext): void {
     if (target.effects) refreshEffects();
     if (target.coco) {
       const requestedRoot = targetRoot;
-      void refreshCocoFeaturePath(requestedRoot).then(() => {
+      void refreshCocoFeaturePath(requestedRoot, true).then(() => {
         setTimeout(() => {
           if (targetRoot !== requestedRoot) return;
           recreateWatcher();

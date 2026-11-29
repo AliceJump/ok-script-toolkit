@@ -282,5 +282,8 @@
   "The main project reads Split templates from {path}. Choose ok_tasks/assets or set template_matching.template_folder to assets/templates before publishing here.": "The main project reads Split templates from {path}. Choose ok_tasks/assets or set template_matching.template_folder to assets/templates before publishing here.",
   "Split templates in {path} take precedence over Packed COCO templates with the same names. Continue publishing Packed COCO while keeping those Split files?": "Split templates in {path} take precedence over Packed COCO templates with the same names. Continue publishing Packed COCO while keeping those Split files?",
   "Continue publishing": "Continue publishing",
-  "Templates are already being published to {path}. Wait for that export to finish.": "Templates are already being published to {path}. Wait for that export to finish."
+  "Templates are already being published to {path}. Wait for that export to finish.": "Templates are already being published to {path}. Wait for that export to finish.",
+  "Could not read the project template configuration. Choose ok_tasks/assets or fix the project interpreter/configuration before publishing Split templates.": "Could not read the project template configuration. Choose ok_tasks/assets or fix the project interpreter/configuration before publishing Split templates.",
+  "Could not read the project template configuration. Existing Split templates may override this Packed COCO export. Continue publishing?": "Could not read the project template configuration. Existing Split templates may override this Packed COCO export. Continue publishing?",
+  "Could not load Split templates from {path}: {error}": "Could not load Split templates from {path}: {error}"
 }
