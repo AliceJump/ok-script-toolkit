@@ -263,6 +263,7 @@
   "No annotations available to publish.": "No hay anotaciones disponibles para publicar.",
   "The resource was not found in current annotations: {name}": "No se encontró el recurso en las anotaciones actuales: {name}",
   "Split template folder contains an unsupported file: {file}": "La carpeta de plantillas divididas contiene un archivo no compatible: {file}",
+  "The Split output changed during export. Retry after the other operation finishes.": "La salida dividida cambió durante la exportación. Reinténtalo cuando termine la otra operación.",
   "Split template output must not overlap the annotation source folder.": "La carpeta de salida de plantillas divididas y la carpeta de origen de las anotaciones no pueden ser la misma ni estar una dentro de la otra.",
   "Enum file must be outside the split template and annotation source folders.": "El archivo de enumeración debe estar fuera de las carpetas de plantillas divididas y de origen de las anotaciones.",
   "Could not read template source image: {file}": "No se pudo leer la imagen de origen de la plantilla: {file}",

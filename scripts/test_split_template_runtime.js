@@ -19,8 +19,10 @@ function load(name, dependencies) {
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ok-split-runtime-'));
 const customRoot = path.join(root, 'ok_tasks');
 const { resolveSplitFeatureFolders } = require('../out/splitFeaturePathPure');
+const { parseSplitTemplateFilename } = require('../out/splitTemplateFormat');
 let configuredFolder;
 let declared = false;
+let preferredCoco;
 const mainCoco = path.join(root, 'assets/coco_annotations.json');
 const customCoco = path.join(customRoot, 'assets/coco_annotations.json');
 const warnings = [];
@@ -29,7 +31,8 @@ const featuresModule = load('featureData', {
   './localization': { tr: (key, values) => key.replace(/\{(\w+)\}/g, (_, name) => String(values?.[name])) },
   './projectConfig': { templatesDirectory: () => 'ok_templates' },
   './cocoFeaturePath': {
-    cocoFeatureFiles: () => [mainCoco, customCoco].filter(file => fs.existsSync(file)),
+    cocoFeatureFiles: () => (preferredCoco && fs.existsSync(preferredCoco) ? [preferredCoco] : [mainCoco, customCoco]).filter(file => fs.existsSync(file)),
+    cocoFeaturePlan: () => ({ preferred: preferredCoco }),
     splitFeatureFolders: project => resolveSplitFeatureFolders(project, configuredFolder, declared),
   },
 });
@@ -83,6 +86,8 @@ try {
   assert.strictEqual(button.imagePath, mainSplit, 'main Split overrides its COCO and custom-script assets');
   assert.deepStrictEqual(plain(button.bbox), [0, 0, 4, 6], 'preview geometry is local to the cropped PNG');
   assert.strictEqual(button.sourceRoot, root);
+  assert.deepStrictEqual(plain(button.referenceGeometry), parseSplitTemplateFilename(path.basename(mainSplit)),
+    'Split provenance is recorded by the loader rather than inferred by each consumer');
   assert.strictEqual(data.entry('custom_only').sourceRoot, customRoot);
   const original = findRuntimeTemplateSource(root, 'button', button.imagePath);
   assert.strictEqual(original.imagePath, mainSource);
@@ -109,6 +114,55 @@ try {
   assert(png.openAnnotatedImage(button.imagePath, button.name, button.bbox, path.join(root, 'thumbs'), root));
   assert(png.openAnnotatedImage(mainToCustom, 'from_main', [0, 0, 4, 6], path.join(root, 'thumbs'), root));
   assert.strictEqual(fs.readFileSync(mainAuthoring, 'utf8'), sourceBytes, 'preview and reverse lookup never rewrite annotations');
+
+  for (const annotationId of [undefined, 'invalid', 1.5]) {
+    const invalidId = JSON.parse(sourceBytes);
+    if (annotationId === undefined) delete invalidId.annotations[0].id;
+    else invalidId.annotations[0].id = annotationId;
+    fs.writeFileSync(mainAuthoring, JSON.stringify(invalidId));
+    assert.strictEqual(findRuntimeTemplateSource(root, 'button', mainSplit), undefined,
+      'Split refuses missing or invalid source IDs instead of falling back to the first same-name editor box');
+    assert.strictEqual(findRuntimeTemplateSource(root, 'button', path.join(root, 'assets/images/1.png')).imagePath, mainSource,
+      'Packed original lookup preserves its prior handling of missing or invalid IDs');
+  }
+  fs.writeFileSync(mainAuthoring, sourceBytes);
+
+  const packedFilename = path.join(root, 'assets/images/button_100x80_10_20.png');
+  writeImage(packedFilename, 100, 80);
+  const mainRuntimeBytes = fs.readFileSync(mainCoco, 'utf8');
+  writeCoco(mainCoco, 'images/button_100x80_10_20.png', ['button']);
+  configuredFolder = null; declared = true;
+  data.refresh(true);
+  const packedNamedLikeSplit = data.entry('button');
+  assert.strictEqual(packedNamedLikeSplit.imagePath, packedFilename);
+  assert.strictEqual(packedNamedLikeSplit.referenceGeometry, undefined, 'a COCO filename never assigns Split provenance');
+  assert.deepStrictEqual(plain(findRuntimeTemplateSource(root, 'button', packedFilename).bbox), [11, 21, 4, 5],
+    'legacy path-only lookup does not classify arbitrary COCO page names as Split');
+  assert(png.openAnnotatedImage(packedFilename, 'button', packedNamedLikeSplit.bbox, path.join(root, 'thumbs'), root),
+    'the existing five-argument annotated-image API still opens Packed pages with Split-shaped filenames');
+  configuredFolder = undefined; declared = false;
+  assert.deepStrictEqual(plain(findRuntimeTemplateSource(root, 'button', mainSplit, null).bbox), [11, 21, 4, 5],
+    'explicit Packed provenance bypasses filename inference even inside an active Split directory');
+  configuredFolder = null; declared = true;
+
+  fs.unlinkSync(mainCoco);
+  preferredCoco = customCoco;
+  data.refresh(true);
+  assert.strictEqual(data.entry('button').imagePath, path.join(customRoot, 'assets/images/1.png'),
+    'an explicitly preferred custom COCO is the main source and outranks custom Split when main Split is disabled');
+  assert.strictEqual(data.entry('button').sourceRoot, root);
+  configuredFolder = 'runtime/not-yet-created';
+  data.refresh(true);
+  assert.strictEqual(data.entry('button').imagePath, path.join(customRoot, 'assets/images/1.png'),
+    'the explicitly preferred custom COCO also wins when the main Split folder is absent');
+  preferredCoco = undefined;
+  data.refresh(true);
+  assert.strictEqual(data.entry('button').imagePath, customSplit,
+    'default fallback custom COCO stays in the custom group where Split wins');
+  assert.strictEqual(data.entry('button').sourceRoot, customRoot);
+  fs.writeFileSync(mainCoco, mainRuntimeBytes);
+  configuredFolder = undefined; declared = false;
+  data.refresh(true);
 
   const mainFolder = path.dirname(mainSplit);
   const mainOnly = path.join(mainFolder, 'main_only_100x80_1_2.png');
@@ -187,7 +241,7 @@ try {
   writeImage(mainSource, 100, 80);
   const unmatchedSplit = path.join(root, 'unmatched/button_100x80_60_60.png');
   writeImage(unmatchedSplit, 4, 6);
-  assert.strictEqual(findRuntimeTemplateSource(root, 'button', unmatchedSplit), undefined,
+  assert.strictEqual(findRuntimeTemplateSource(root, 'button', unmatchedSplit, parseSplitTemplateFilename(path.basename(unmatchedSplit))), undefined,
     'multiple candidates with no matching geometry do not fall back to the first screenshot');
 
   const movedSource = path.join(root, 'ok_templates/moved-original.png');
@@ -200,15 +254,16 @@ try {
     'the current source remains available to direct authoring lookup');
   const republished = path.join(root, 'republished/button_100x80_12_24.png');
   writeImage(republished, 4, 5);
-  assert.strictEqual(findRuntimeTemplateSource(root, 'button', republished).imagePath, movedSource,
+  const republishedGeometry = readSplitTemplateSource(path.dirname(republished)).get('button').referenceGeometry;
+  assert.strictEqual(findRuntimeTemplateSource(root, 'button', republished, republishedGeometry).imagePath, movedSource,
     're-exporting the changed box restores a matching original');
-  assert.deepStrictEqual(plain(findRuntimeTemplateSource(root, 'button', republished).bbox), [12, 24, 4, 5]);
+  assert.deepStrictEqual(plain(findRuntimeTemplateSource(root, 'button', republished, republishedGeometry).bbox), [12, 24, 4, 5]);
   writeImage(movedSource, 120, 90);
-  assert.strictEqual(findRuntimeTemplateSource(root, 'button', republished), undefined,
+  assert.strictEqual(findRuntimeTemplateSource(root, 'button', republished, republishedGeometry), undefined,
     'even a unique candidate must have the actual reference image dimensions');
   writeImage(movedSource, 100, 80);
   writeImage(republished, 4, 6);
-  assert.strictEqual(findRuntimeTemplateSource(root, 'button', republished), undefined,
+  assert.strictEqual(findRuntimeTemplateSource(root, 'button', republished, republishedGeometry), undefined,
     'even a unique candidate must match the actual crop dimensions');
   writeImage(republished, 4, 5);
   fs.unlinkSync(mainAuthoring);

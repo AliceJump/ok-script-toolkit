@@ -31,6 +31,8 @@ const folder = path.join(project, 'ok_templates');
 fs.mkdirSync(folder);
 const image = path.join(folder, 'source.png');
 const nextImage = path.join(folder, 'next.png');
+const customFolder = path.join(project, 'ok_tasks', 'ok_templates');
+const customImage = path.join(customFolder, 'custom.png');
 fs.writeFileSync(image, 'image'); fs.writeFileSync(nextImage, 'image');
 const config = { templatesDirectory: () => 'ok_templates', labelEnumAliases: () => ['Features'],
   loadProjectConfig: () => ({}), ideSetting: () => undefined };
@@ -38,7 +40,7 @@ const resources = load('resourceAuthoring', { './projectConfig': config });
 const templateSources = load('featureData', {
   vscode, './localization': { tr: key => key },
   './projectConfig': config,
-  './cocoFeaturePath': { cocoFeatureFiles: () => [], splitFeatureFolders: () => ({}) },
+  './cocoFeaturePath': { cocoFeatureFiles: () => [], cocoFeaturePlan: () => ({}), splitFeatureFolders: () => ({}) },
 });
 const runtimePng = load('pngCrop', { './featureData': templateSources });
 function writeImage(file, width, height) {
@@ -108,7 +110,11 @@ function write(kind, name, bbox, file = 'source.png') {
       './boxResourceStore': {}, './pointResourceStore': {},
       './localization': { tr: key => key },
       './annotationPanel': { AnnotationPanel: { show: (...args) => opened.push(args) } },
-      './templateAssetData': { TemplateAssetData: class { load() {} listImages() { return [image, nextImage]; } } },
+      './templateAssetData': { TemplateAssetData: class {
+        constructor(root) { this.root = root; }
+        load() {}
+        listImages() { return this.root === project ? [image, nextImage] : [customImage]; }
+      } },
       './cocoAnnotationData': require('../out/cocoAnnotationData'),
     }, '\nexports.Controller = GalleryController;', true).Controller.prototype;
     const host = { features, mode: 'template', thumbDir: folder, extensionUri: {}, openOriginal: gallery.openOriginal };
@@ -123,13 +129,15 @@ function write(kind, name, bbox, file = 'source.png') {
 
     write('coco_annotations', 'button', [20, 30, 40, 50], 'next.png');
     runtimeFeatures.set('button', { name: 'button', sourceRoot: path.join(project, 'ok_tasks'),
-      imagePath: path.join(project, 'ok_tasks/assets/templates/button_1000x800_20_30.png'), bbox: [0, 0, 40, 50] });
+      imagePath: path.join(project, 'ok_tasks/assets/templates/button_1000x800_20_30.png'), bbox: [0, 0, 40, 50],
+      referenceGeometry: { name: 'button', referenceWidth: 1000, referenceHeight: 800, x: 20, y: 30 } });
     writeImage(nextImage, 1000, 800);
     writeImage(runtimeFeatures.get('button').imagePath, 40, 50);
     await gallery.onMessage.call(host, { type: 'open', name: 'button', imagePath: 'forged.png' });
     assert.strictEqual(opened.length, 2);
     assert.strictEqual(opened[1][3], nextImage,
       'Split published to custom assets still edits the unique main-project authoring source');
+    assert.strictEqual(opened[1][8], 1, 'Split navigation forwards the selected source annotation ID');
 
     const authoringPath = path.join(folder, 'coco_annotations.json');
     const duplicated = JSON.parse(fs.readFileSync(authoringPath, 'utf8'));
@@ -158,6 +166,66 @@ function write(kind, name, bbox, file = 'source.png') {
     await gallery.onMessage.call(host, { type: 'open', name: 'button' });
     assert.strictEqual(opened.length, 4, 'two different originals with identical geometry do not open a guessed image');
     assert.strictEqual(fs.readFileSync(authoringPath, 'utf8'), ambiguousSource, 'source navigation never changes duplicate rows');
+
+    const exactSource = {
+      images: [{ id: 1, file_name: 'next.png', width: 1000, height: 800 }],
+      categories: [{ id: 1, name: 'button', supercategory: '' }],
+      annotations: [
+        { id: 11, image_id: 1, category_id: 1, bbox: [1, 2, 3, 4], area: 12, iscrowd: 0 },
+        { id: 73, image_id: 1, category_id: 1, bbox: [20.5, 30.5, 39.5, 49.5], area: 1955.25, iscrowd: 0 },
+      ],
+    };
+    fs.writeFileSync(authoringPath, JSON.stringify(exactSource));
+    await gallery.onMessage.call(host, { type: 'open', name: 'button' });
+    const exactJump = opened.at(-1);
+    assert.strictEqual(opened.length, 5);
+    assert.strictEqual(exactJump[3], nextImage);
+    assert.strictEqual(exactJump[8], 73, 'same-image same-name fractional boxes retain the exact matching annotation ID');
+
+    // Exercise the real host show/open/load chain and its unrounded authoring snapshot.
+    const coco = require('../out/cocoAnnotationData');
+    const annotationModule = load('annotationPanel', {
+      vscode, './templateAssetData': {}, './boxResourceStore': {}, './boxResourcePure': {},
+      './cocoAnnotationData': coco, './localization': { tr: key => key },
+      './annotationLocalization': {}, './webviewHtml': {}, './pointResourceStore': {}, './annotationMergePure': {},
+    }, '\nexports.Controller = AnnotationController;', true);
+    const annotationMethods = annotationModule.Controller.prototype;
+    const authoringData = new coco.CocoAnnotationData(project, 'ok_templates');
+    const loads = [];
+    let pendingLoad;
+    const editor = {
+      root: project, generation: 0, disposed: false, loadRequestSequence: 0,
+      editorVersions: new Map(), pendingLoadRequests: new Map(),
+      dataForMode: () => authoringData, snapshotForMode: annotationMethods.snapshotForMode,
+      positionOccupancy: () => ({}), editorStateKey: () => nextImage, sendConfig() {},
+      webview: { postMessage: async message => loads.push(message) },
+      loadImage(file) { pendingLoad = annotationMethods.loadImage.call(this, file); return pendingLoad; },
+      open(...args) { annotationMethods.open.apply(this, args); },
+    };
+    annotationModule.AnnotationPanel.current = { controller: editor, panel: { reveal() {} } };
+    annotationModule.AnnotationPanel.show(...exactJump);
+    await pendingLoad;
+    const focusedLoad = loads.find(message => message.type === 'load');
+    assert.strictEqual(focusedLoad.focusAnnotationId, 73, 'show/open/load forwards the exact source ID to the webview');
+    assert.deepStrictEqual(Array.from(focusedLoad.annotations, annotation => annotation.id), [11, 73]);
+    assert.strictEqual(focusedLoad.annotations[1].x, 20.5, 'authoring snapshots preserve fractional source geometry');
+    assert.strictEqual(focusedLoad.annotations[1].w, 39.5);
+
+    write('coco_annotations', 'button', [20, 30, 40, 50], 'next.png');
+    runtimeFeatures.set('button', { name: 'button', imagePath: path.join(project, 'assets/images/button_1000x800_20_30.png'),
+      bbox: [20, 30, 40, 50], width: 40, height: 50 });
+    writeImage(runtimeFeatures.get('button').imagePath, 1000, 800);
+    await gallery.onMessage.call(host, { type: 'open', name: 'button' });
+    assert.strictEqual(opened.length, 6, 'a Packed page with a Split-shaped filename retains ordinary source navigation');
+    assert.strictEqual(opened.at(-1)[3], nextImage);
+    assert.strictEqual(opened.at(-1)[8], undefined, 'legacy Packed focus remains name-only');
+    writeImage(customImage, 1000, 800);
+    const customSource = JSON.parse(fs.readFileSync(authoringPath, 'utf8'));
+    customSource.images[0].file_name = 'custom.png';
+    fs.writeFileSync(path.join(customFolder, 'coco_annotations.json'), JSON.stringify(customSource));
+    write('coco_annotations', 'renamed', [20, 30, 40, 50], 'next.png');
+    await gallery.onMessage.call(host, { type: 'open', name: 'button' });
+    assert.strictEqual(opened.length, 6, 'Packed gallery lookup retains its main-authoring scope instead of jumping to custom');
 
     write('points', 'screen.panel', [90, 80, 0, 0]);
     const ambiguous = items('self.pos.screen.').find(item => item.label === 'panel');

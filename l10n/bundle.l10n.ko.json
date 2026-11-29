@@ -263,6 +263,7 @@
   "No annotations available to publish.": "게시할 주석이 없습니다.",
   "The resource was not found in current annotations: {name}": "현재 어노테이션에서 리소스를 찾을 수 없습니다: {name}",
   "Split template folder contains an unsupported file: {file}": "분할 템플릿 폴더에 지원되지 않는 파일이 있습니다: {file}",
+  "The Split output changed during export. Retry after the other operation finishes.": "내보내기 중 분할 출력이 변경되었습니다. 다른 작업이 끝난 후 다시 시도하세요.",
   "Split template output must not overlap the annotation source folder.": "분할 템플릿 출력 폴더와 주석 원본 폴더는 같은 위치이거나 서로의 하위 폴더일 수 없습니다.",
   "Enum file must be outside the split template and annotation source folders.": "열거형 파일은 분할 템플릿 폴더와 주석 원본 폴더 밖에 있어야 합니다.",
   "Could not read template source image: {file}": "템플릿 원본 이미지를 읽을 수 없습니다: {file}",

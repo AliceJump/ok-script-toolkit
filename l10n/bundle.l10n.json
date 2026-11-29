@@ -263,6 +263,7 @@
   "No annotations available to publish.": "No annotations available to publish.",
   "The resource was not found in current annotations: {name}": "The resource was not found in current annotations: {name}",
   "Split template folder contains an unsupported file: {file}": "Split template folder contains an unsupported file: {file}",
+  "The Split output changed during export. Retry after the other operation finishes.": "The Split output changed during export. Retry after the other operation finishes.",
   "Split template output must not overlap the annotation source folder.": "Split template output must not overlap the annotation source folder.",
   "Enum file must be outside the split template and annotation source folders.": "Enum file must be outside the split template and annotation source folders.",
   "Could not read template source image: {file}": "Could not read template source image: {file}",

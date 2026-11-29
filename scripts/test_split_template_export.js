@@ -191,6 +191,42 @@ test('unrelated output files and directory collisions cannot be overwritten', ()
   assert.deepEqual(snapshot(f.target), directoryBefore);
 }));
 
+test('changes during asynchronous staging preserve added files, edited crops and replacement directories', async () => {
+  for (const fault of ['unknown-file', 'changed-crop', 'crop-directory', 'new-crop-directory']) {
+    await fixture(async f => {
+      const enumFile = path.join(f.assets, 'Labels.py');
+      await f.publish({ enumFile });
+      const expected = snapshot(f.assets);
+      const firstCrop = '保存 button_1920x1080_10_20_30x20_2_4.png';
+      if (fault === 'new-crop-directory') f.data.categories[0].name = 'new crop';
+      let changed = false;
+      await assert.rejects(f.publish({ enumFile, progress: done => {
+        if (done !== 1) return;
+        // Run after the first crop's validation, during the next annotation's event-loop yield.
+        setImmediate(() => {
+          if (fault === 'unknown-file') {
+            fs.writeFileSync(path.join(f.target, '.DS_Store'), 'external metadata');
+            expected.templates['.DS_Store'] = Buffer.from('external metadata').toString('base64');
+          } else if (fault === 'changed-crop') {
+            fs.appendFileSync(path.join(f.target, firstCrop), 'external edit');
+            expected.templates[firstCrop] = fs.readFileSync(path.join(f.target, firstCrop)).toString('base64');
+          } else {
+            const filename = fault === 'crop-directory' ? firstCrop : 'new crop_30x20_2_4.png';
+            const directory = path.join(f.target, filename);
+            if (fault === 'crop-directory') fs.unlinkSync(directory);
+            fs.mkdirSync(directory);
+            fs.writeFileSync(path.join(directory, 'keep.txt'), 'user file');
+            expected.templates[filename] = { 'keep.txt': Buffer.from('user file').toString('base64') };
+          }
+          changed = true;
+        });
+      } }), /unsupported file|Split output changed during export/);
+      assert(changed, 'the external change must occur while staging yields');
+      assert.deepEqual(snapshot(f.assets), expected, `${fault}: retain external changes, every prior crop and the enum`);
+    });
+  }
+});
+
 test('cancelled export retains the exact crops and enum', () => fixture(async f => {
   const enumFile = path.join(f.assets, 'Labels.py');
   await f.publish({ enumFile });

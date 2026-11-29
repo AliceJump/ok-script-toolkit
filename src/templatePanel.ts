@@ -14,7 +14,6 @@ import { findAuthoringResource } from './resourceAuthoring';
 import { AnnotationPanel } from './annotationPanel';
 import { TemplateAssetData } from './templateAssetData';
 import { sameAnnotationFile } from './cocoAnnotationData';
-import { parseSplitTemplateFilename } from './splitTemplateFormat';
 
 export type ResourcePreviewMode = 'template' | 'rect' | 'point';
 
@@ -215,16 +214,16 @@ class GalleryController {
 
   private openOriginal(meta: Pick<ResourceMeta, 'kind' | 'name'>): void {
     const runtime = meta.kind === 'template' ? this.features.entry(meta.name) : undefined;
-    const split = runtime && parseSplitTemplateFilename(path.basename(runtime.imagePath));
-    const source = meta.kind === 'template'
-      ? findRuntimeTemplateSource(this.features.root, meta.name, runtime?.imagePath)
+    const split = runtime?.referenceGeometry;
+    const source = split
+      ? findRuntimeTemplateSource(this.features.root, meta.name, runtime!.imagePath, split)
       : undefined;
     const sourceRoot = source?.sourceRoot ?? this.features.root;
     // Split already selected an exact original by name and geometry. A second
     // name-only lookup would discard that choice when source images share a label.
-    const resource = split?.name === meta.name
+    const resource = split
       ? source && { name: meta.name, kind: 'template' as const, imagePath: source.imagePath, bbox: source.bbox }
-      : meta.kind !== 'template' || source ? findAuthoringResource(sourceRoot, meta.kind, meta.name) : undefined;
+      : findAuthoringResource(this.features.root, meta.kind, meta.name);
     if (!resource || !fs.existsSync(resource.imagePath)) {
       void vscode.window.showWarningMessage(tr('The resource was not found in current annotations: {name}', { name: meta.name }));
       return;
@@ -238,7 +237,7 @@ class GalleryController {
       return;
     }
     AnnotationPanel.show(this.extensionUri, data, this.thumbDir, imagePath, images,
-      () => repaintAllGalleries(), resource.kind, resource.name);
+      () => repaintAllGalleries(), resource.kind, resource.name, split ? source?.annotationId : undefined);
   }
 
   dispose(): void {

@@ -47,6 +47,14 @@ function existingCrops(directory: string): string[] {
   }).sort();
 }
 
+function cropStamp(file: string): string {
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile()) {
+    throw new Error(tr('Split template folder contains an unsupported file: {file}', { file: path.basename(file) }));
+  }
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+}
+
 type ExportMove = { destination: string; staged?: string; backup: string; hadOriginal: boolean; installed: boolean };
 
 /** Stage every crop and the optional enum before replacing any existing published file. */
@@ -64,6 +72,7 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
     throw new Error(tr('Enum file must be outside the split template and annotation source folders.'));
   }
   const oldFiles = existingCrops(targetDirectory);
+  const oldStamps = oldFiles.map(filename => cropStamp(path.join(targetDirectory, filename)));
   const images = new Map(data.images.map(image => [image.id, image]));
   const categories = new Map(data.categories.map(category => [category.id, category.name]));
   // Group by source so multiple annotations decode the same full-size screenshot only once.
@@ -158,6 +167,12 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
       writeEnum(stagedEnum, [...seen.keys()].sort());
     }
     cancelled();
+    // Rendering yields to the IDE, so another editor may have changed the output since validation.
+    const currentFiles = existingCrops(targetDirectory);
+    if (currentFiles.length !== oldFiles.length || currentFiles.some((filename, index) =>
+      filename !== oldFiles[index] || cropStamp(path.join(targetDirectory, filename)) !== oldStamps[index])) {
+      throw new Error(tr('The Split output changed during export. Retry after the other operation finishes.'));
+    }
     // New files inherit the destination folder's permissions. Renaming a private
     // staging file directly into it would carry that staging ACL on Windows.
     const newFiles = new Set([...seen.values()].map(entry => entry.filename));
@@ -175,7 +190,11 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
     const pendingPublishPaths = new Set<string>();
     try {
       for (const move of moves) {
-        if (fs.existsSync(move.destination)) {
+        const existing = fs.lstatSync(move.destination, { throwIfNoEntry: false });
+        if (existing) {
+          if (!existing.isFile()) {
+            throw new Error(tr('Split template folder contains an unsupported file: {file}', { file: path.basename(move.destination) }));
+          }
           fs.mkdirSync(path.dirname(move.backup), { recursive: true });
           fs.renameSync(move.destination, move.backup);
           move.hadOriginal = true;

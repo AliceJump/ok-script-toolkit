@@ -1,10 +1,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { cocoFeatureFiles, splitFeatureFolders } from './cocoFeaturePath';
+import { cocoFeatureFiles, cocoFeaturePlan, splitFeatureFolders } from './cocoFeaturePath';
 import { templatesDirectory } from './projectConfig';
 import { readImageHeaderSize } from './cocoAnnotationData';
-import { parseSplitTemplateFilename, roundTemplateCoordinate } from './splitTemplateFormat';
+import { parseSplitTemplateFilename, roundTemplateCoordinate, SplitTemplateFilename } from './splitTemplateFormat';
 import { tr } from './localization';
 
 /** COCO 中一个 feature 模板条目：来源原图 + 裁剪框 */
@@ -16,6 +16,8 @@ export interface FeatureTemplate {
   height: number;
   /** Runtime source group; exports may originate from a different authoring root. */
   sourceRoot?: string;
+  /** Present only for entries loaded from a Split source, never inferred from a COCO image name. */
+  referenceGeometry?: SplitTemplateFilename;
 }
 
 function splitTemplateFiles(folder: string): string[] {
@@ -52,7 +54,7 @@ function readSplitTemplateFiles(files: readonly string[], sourceRoot: string): M
       throw new Error(tr('Multiple different split templates use the same name: {name}', { name: info.name }));
     }
     entries.set(info.name, { name: info.name, imagePath,
-      bbox: [0, 0, size.width, size.height], width: size.width, height: size.height, sourceRoot });
+      bbox: [0, 0, size.width, size.height], width: size.width, height: size.height, sourceRoot, referenceGeometry: info });
   }
   return entries;
 }
@@ -106,11 +108,14 @@ export class FeatureData {
     const folders = splitFeatureFolders(this.rootDir);
     const customRoot = path.join(this.rootDir, 'ok_tasks');
     const customCoco = path.join(customRoot, 'assets', 'coco_annotations.json');
+    const preferredCoco = cocoFeaturePlan(this.rootDir).preferred;
     // Apply lower-priority custom assets first, then the main application. Within
     // each source, Split replaces COCO without changing the feature's identity.
     const sources = [
       { root: customRoot, coco: [customCoco], folder: folders.custom },
-      { root: this.rootDir, coco: this.cocoFiles().filter(file => path.resolve(file) !== path.resolve(customCoco)), folder: folders.main },
+      { root: this.rootDir, coco: this.cocoFiles().filter(file =>
+        path.resolve(file) !== path.resolve(customCoco) ||
+        (preferredCoco !== undefined && path.resolve(file) === path.resolve(preferredCoco))), folder: folders.main },
     ];
     const version = (file: string): string => {
       try { const s = fs.statSync(file); return `${file}:${s.mtimeMs}:${s.ctimeMs}:${s.size}`; }
@@ -216,6 +221,7 @@ export interface OkTemplateCocoEntry {
   imagePath: string; // ok_templates 下的原图绝对路径
   bbox: [number, number, number, number]; // [x, y, w, h] — ok_templates COCO 中的标注坐标
   sourceRoot: string;
+  annotationId?: number;
 }
 
 const okTplCocoIndexes = new Map<string, okTplCocoIndexData>();
@@ -282,7 +288,8 @@ function getOkTemplateCocoIndex(rootDir: string, includeCustom: boolean, splitGe
           : [bx, by, bw, bh].map(Math.round);
         if ((splitGeometry && (x < 0 || y < 0)) || w <= 0 || h <= 0) continue;
         const entries = byName.get(name) ?? [];
-        entries.push({ imagePath, bbox: [x, y, w, h], sourceRoot });
+        entries.push({ imagePath, bbox: [x, y, w, h], sourceRoot,
+          annotationId: Number.isInteger(ann.id) ? ann.id : undefined });
         byName.set(name, entries);
       }
     } catch {
@@ -311,9 +318,23 @@ export function findRuntimeTemplateSource(
   rootDir: string,
   name: string,
   runtimeImagePath?: string,
+  referenceGeometry?: SplitTemplateFilename | null,
 ): OkTemplateCocoEntry | undefined {
   if (!rootDir) return undefined;
-  const split = runtimeImagePath ? parseSplitTemplateFilename(path.basename(runtimeImagePath)) : undefined;
+  // Existing path-only callers can recognize Split only inside an actual configured
+  // source. A COCO page elsewhere may legitimately use a Split-shaped filename.
+  let split = referenceGeometry ?? undefined;
+  if (referenceGeometry === undefined && runtimeImagePath) {
+    const folderKey = (folder: string): string => {
+      let resolved = path.resolve(folder);
+      try { resolved = fs.realpathSync(resolved); } catch { /* A removed source must still keep its identity. */ }
+      return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    };
+    const folders = splitFeatureFolders(rootDir);
+    if ([folders.main, folders.custom].some(folder => folder && folderKey(folder) === folderKey(path.dirname(runtimeImagePath)))) {
+      split = parseSplitTemplateFilename(path.basename(runtimeImagePath));
+    }
+  }
   // Packed exports keep the existing main-project-first name lookup.
   if (!split || split.name !== name) return findOkTemplateCocoEntry(rootDir, name);
   const seen = new Set<string>();
@@ -326,7 +347,8 @@ export function findRuntimeTemplateSource(
       return true;
     } catch { return false; }
   });
-  const crop = readImageHeaderSize(runtimeImagePath!);
+  if (!runtimeImagePath) return undefined;
+  const crop = readImageHeaderSize(runtimeImagePath);
   if (!crop || crop.width <= 0 || crop.height <= 0
     || split.x + crop.width > split.referenceWidth || split.y + crop.height > split.referenceHeight) return undefined;
   const matches = candidates.filter(entry => {
@@ -335,5 +357,5 @@ export function findRuntimeTemplateSource(
     return source?.width === split.referenceWidth && source.height === split.referenceHeight
       && x === split.x && y === split.y && w === crop.width && h === crop.height;
   });
-  return matches.length === 1 ? matches[0] : undefined;
+  return matches.length === 1 && Number.isInteger(matches[0].annotationId) ? matches[0] : undefined;
 }

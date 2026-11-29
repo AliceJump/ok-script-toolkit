@@ -37,6 +37,8 @@ Runtime previews crop `[0, 0, crop width, crop height]` from the exported PNG. T
 
 Originals may belong to the main project or `ok_tasks`. Every named candidate must match actual original dimensions, encoded position and crop size, even if only one candidate remains. Repeated annotations on the same original with the same box count as one source; an unresolved ambiguity reports that a source cannot be located instead of opening a guessed image. This also supports publishing main-project annotations into `ok_tasks/assets`. Source edits update reverse lookup immediately. If a changed box no longer matches the old runtime template, export again before navigating from that template, or edit the original directly through annotation management. Runtime previews remain available without authoring files, but editing the original annotation requires those files.
 
+Split navigation focuses the source annotation by ID, so multiple boxes with the same name on one original remain distinct. If that annotation no longer exists, the editor does not fall back to the first box with the same name.
+
 VS Code can edit the matched authoring directory. The JetBrains unified editor is bound to the current project: when an original belongs to a separate `ok_tasks` authoring directory, it opens in the IDE image viewer; editing requires opening its owning project. Main-project originals published into `ok_tasks/assets` are unaffected by this restriction.
 
 ## Packed COCO compatibility

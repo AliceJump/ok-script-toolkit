@@ -304,6 +304,28 @@ function load(mode, annotations, imagePath = 'x/a.png', extra = {}) {
   assert(document.getElementById('pointModeBtn').classList.contains('active'), 'point jump switches editor mode');
   assert(document.querySelector('.annotation-row.is-selected').textContent.includes(pointTarget.category), 'point jump selects the point by name');
 
+  const sameName = [
+    { id: 11, category: 'button', x: 1, y: 2, w: 3, h: 4 },
+    { id: 73, category: 'button', x: 20.5, y: 30.5, w: 39.5, h: 49.5 },
+  ];
+  const beforeExactFocus = writes().length;
+  load('template', sameName, 'x/focus.png', { focusName: 'button', focusAnnotationId: 73 });
+  await flush();
+  const rows = [...document.querySelectorAll('.annotation-row')];
+  assert(!rows[0].classList.contains('is-selected') && rows[1].classList.contains('is-selected'),
+    'Split jump selects the exact second same-name fractional annotation by ID');
+  load('template', [...sameName, { ...sameName[1], x: 120.5 }], 'x/focus.png', { focusName: 'button', focusAnnotationId: 73 });
+  await flush();
+  assert(!document.querySelector('.annotation-row.is-selected'), 'duplicate exact IDs never select an arbitrary same-name box');
+  load('template', [sameName[0]], 'x/focus.png', { focusName: 'button', focusAnnotationId: 73 });
+  await flush();
+  assert(!document.querySelector('.annotation-row.is-selected'), 'a removed exact ID never falls back to the first same-name box');
+  load('template', sameName, 'x/focus.png', { focusName: 'button' });
+  await flush();
+  assert(document.querySelectorAll('.annotation-row')[0].classList.contains('is-selected'),
+    'existing callers without an exact ID retain name-only focus');
+  assert(writes().length === beforeExactFocus, 'exact selection and missing targets never rewrite source annotations');
+
   console.log('annotation history runtime tests passed');
 })().catch(error => {
   console.error(error && error.stack ? error.stack : error);

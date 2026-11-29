@@ -111,6 +111,7 @@ class AnnotationController {
   private _imageList: string[] = [];
   private mode: UnifiedAnnotationMode;
   private focusName: string | undefined;
+  private focusAnnotationId: number | undefined;
   private readonly templateData: TemplateAssetData;
   private readonly boxData: TemplateAssetData;
 
@@ -369,11 +370,12 @@ class AnnotationController {
     });
   }
 
-  open(imagePath: string, imageList: string[], mode?: UnifiedAnnotationMode | boolean, focusName?: string): void {
+  open(imagePath: string, imageList: string[], mode?: UnifiedAnnotationMode | boolean, focusName?: string, focusAnnotationId?: number): void {
     if (this._currentImage && this._currentImage !== imagePath) this.resetMergeState();
     if (mode !== undefined) this.mode = normalizeAnnotationMode(mode);
     this._imageList = [...imageList];
     this.focusName = focusName;
+    this.focusAnnotationId = focusAnnotationId;
     this._currentImage = imagePath;
     this.sendConfig();
     void this.loadImage(imagePath);
@@ -420,6 +422,7 @@ class AnnotationController {
       totalImages: this._imageList.length,
       filename: path.basename(imagePath),
       focusName: this.focusName,
+      focusAnnotationId: this.focusAnnotationId,
     });
   }
 
@@ -476,6 +479,7 @@ class AnnotationController {
         this.noteEditorVersion(msg.imagePath, msg.mode, msg.editorVersion);
         this.commitAcceptedLoad(request);
         this.focusName = undefined;
+        this.focusAnnotationId = undefined;
         break;
       }
       case 'loadRejected': {
@@ -787,13 +791,14 @@ export class AnnotationPanel {
     onSaved: (imagePath: string) => void,
     mode: UnifiedAnnotationMode | boolean = false,
     focusName?: string,
+    focusAnnotationId?: number,
   ): void {
     const initialMode = normalizeAnnotationMode(mode);
     const current = AnnotationPanel.current;
     if (current && current.controller.root !== data.root) current.panel.dispose();
     else if (current) {
       current.panel.reveal();
-      current.controller.open(imagePath, imageList, initialMode, focusName);
+      current.controller.open(imagePath, imageList, initialMode, focusName, focusAnnotationId);
       return;
     }
     const panel = vscode.window.createWebviewPanel(
@@ -817,7 +822,7 @@ export class AnnotationPanel {
     );
     const instance = new AnnotationPanel(panel, controller);
     AnnotationPanel.current = instance;
-    controller.open(imagePath, imageList, initialMode, focusName);
+    controller.open(imagePath, imageList, initialMode, focusName, focusAnnotationId);
   }
 
   private constructor(

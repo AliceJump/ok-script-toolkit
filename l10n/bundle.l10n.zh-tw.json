@@ -263,6 +263,7 @@
   "No annotations available to publish.": "沒有可發佈的標註。",
   "The resource was not found in current annotations: {name}": "目前標註中找不到資源：{name}",
   "Split template folder contains an unsupported file: {file}": "拆分範本資料夾包含不支援的檔案：{file}",
+  "The Split output changed during export. Retry after the other operation finishes.": "匯出期間拆分輸出發生變更，請在其他操作結束後重試。",
   "Split template output must not overlap the annotation source folder.": "拆分範本輸出資料夾不能與標註來源資料夾相同，也不能互相包含。",
   "Enum file must be outside the split template and annotation source folders.": "列舉檔案必須位於拆分範本資料夾及標註來源資料夾之外。",
   "Could not read template source image: {file}": "無法讀取範本來源圖片：{file}",
