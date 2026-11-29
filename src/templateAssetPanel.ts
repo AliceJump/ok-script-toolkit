@@ -3,7 +3,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { TemplateAssetData } from './templateAssetData';
 import { TemplateExportFormat } from './splitTemplateFormat';
-import { EnumRevisionChangedError, readTemplateFileRevision, requireEnumRevision, sameTemplateFileRevision, TemplateFileRevision } from './templateFileRevision';
+import { EnumRevisionChangedError, readTemplateFileRevision, readTemplateFileSnapshot, requireEnumRevision, sameTemplateFileRevision, TemplateFileRevision } from './templateFileRevision';
 import { PublishedTemplateBackupsChangedError } from './templateFileTransaction';
 import { resolveSplitFeatureFolders } from './splitFeaturePathPure';
 import { readSplitTemplateSource } from './featureData';
@@ -121,6 +121,10 @@ async function checkTemplatePublishTarget(
     const { pythonPath } = getProjectConfig();
     const config = await probeWindowConfig(projectRoot, pythonPath);
     const sources = resolveSplitFeatureFolders(projectRoot, config?.templateFolder, config?.templateFolderDeclared);
+    if (format === 'packed' && !config) {
+      void vscode.window.showWarningMessage(tr('The runtime template configuration could not be read. Fix the interpreter or configuration before publishing Packed COCO.'));
+      return { status: 'retry' };
+    }
     if (enumFile) {
       const enumResource = templatePublishResourceKey(enumFile);
       const conflict = [sources.main, sources.custom].find(directory => directory &&
@@ -132,9 +136,9 @@ async function checkTemplatePublishTarget(
     }
     const mainTarget = sameAnnotationFile(targetFolder, path.join(projectRoot, 'assets'));
     if (format === 'packed') {
-      const replacedDirectory = templatePublishResourceKey(path.join(targetFolder, 'images'));
+      const replacedPaths = ['images', 'coco_annotations.json'].map(name => templatePublishResourceKey(path.join(targetFolder, name)));
       const conflict = [sources.main, sources.custom].find(directory => directory &&
-        templatePublishResourcesOverlap(replacedDirectory, templatePublishResourceKey(directory)));
+        replacedPaths.some(output => templatePublishResourcesOverlap(output, templatePublishResourceKey(directory))));
       if (conflict) {
         void vscode.window.showWarningMessage(tr('Packed export would replace an active Split template folder: {path}. Choose a different export target or runtime folder.', { path: conflict }));
         return { status: 'retry' };
@@ -156,10 +160,7 @@ async function checkTemplatePublishTarget(
     let warningIdentity: string | undefined;
     if (format === 'packed') {
       const directory = mainTarget ? sources.main : sources.custom;
-      if (mainTarget && !config) {
-        warning = tr('Could not read the project template configuration. Existing Split templates may override this Packed COCO export. Continue publishing?');
-        warningIdentity = 'unknown-config';
-      } else if (directory) {
+      if (directory) {
         try {
           if (readSplitTemplateSource(directory).size > 0) {
             warning = tr('Split templates in {path} take precedence over Packed COCO templates with the same names. Continue publishing Packed COCO while keeping those Split files?', { path: directory });
@@ -643,12 +644,16 @@ class AssetGalleryController {
       return undefined;
     }
     const projectRoot = this.data.root || folder.uri.fsPath;
-    const formatPick = selectedFormat ? { format: selectedFormat } : await vscode.window.showQuickPick([
+    const formatItems = [
       { label: tr('Split templates (recommended)'),
         description: tr('One cropped PNG per template; geometry is stored in its filename.'), format: 'split' as const },
       { label: tr('Packed COCO (legacy)'),
         description: tr('Combined images with one COCO annotation file.'), format: 'packed' as const },
-    ], { placeHolder: tr('Template export format') });
+    ];
+    // A resumed plan keeps its preferred format first, but the user can switch it
+    // when the previous runtime configuration no longer supports that format.
+    if (selectedFormat === 'packed') formatItems.reverse();
+    const formatPick = await vscode.window.showQuickPick(formatItems, { placeHolder: tr('Template export format') });
     if (!formatPick) return undefined;
     const format = formatPick.format;
     const { pythonPath } = getProjectConfig();
@@ -899,11 +904,9 @@ class AssetGalleryController {
   ): Promise<TemplateFileRevision | undefined> {
     try {
       for (;;) {
-        const revision = readTemplateFileRevision(absEnumPath);
-        let existingSource: string | undefined;
-        try { existingSource = revision.exists ? fs.readFileSync(absEnumPath, 'utf-8') : undefined; }
-        catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error; }
-        if (!sameTemplateFileRevision(revision, readTemplateFileRevision(absEnumPath))) continue;
+        const snapshot = readTemplateFileSnapshot(absEnumPath);
+        const revision = snapshot.revision;
+        const existingSource = revision.exists ? snapshot.bytes.toString('utf-8') : undefined;
         const impact = labelEnumRenameImpact({ existingSource, newClassName });
         if (impact) {
           const refs = await findLabelEnumReferences(impact.existingClassName, projectRoot);

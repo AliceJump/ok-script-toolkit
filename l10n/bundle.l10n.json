@@ -285,7 +285,7 @@
   "Continue publishing": "Continue publishing",
   "Templates are already being published to {path}. Wait for that export to finish.": "Templates are already being published to {path}. Wait for that export to finish.",
   "Could not read the project template configuration. Choose ok_tasks/assets or fix the project interpreter/configuration before publishing Split templates.": "Could not read the project template configuration. Choose ok_tasks/assets or fix the project interpreter/configuration before publishing Split templates.",
-  "Could not read the project template configuration. Existing Split templates may override this Packed COCO export. Continue publishing?": "Could not read the project template configuration. Existing Split templates may override this Packed COCO export. Continue publishing?",
+  "The runtime template configuration could not be read. Fix the interpreter or configuration before publishing Packed COCO.": "The runtime template configuration could not be read. Fix the interpreter or configuration before publishing Packed COCO.",
   "Could not load Split templates from {path}: {error}": "Could not load Split templates from {path}: {error}",
   "This resource changed since the gallery was loaded. Refresh the gallery and try again: {name}": "This resource changed since the gallery was loaded. Refresh the gallery and try again: {name}",
   "Opened the original in the image viewer because this image reference is not supported by the annotation editor. Annotation source: {path}": "Opened the original in the image viewer because this image reference is not supported by the annotation editor. Annotation source: {path}",
@@ -298,5 +298,7 @@
   "The project changed before publishing. Start publishing again for the current project.": "The project changed before publishing. Start publishing again for the current project.",
   "Template publishing options changed. Review the selected resources and publish again.": "Template publishing options changed. Review the selected resources and publish again.",
   "Positions were published, but template publishing did not complete. Review the project before publishing templates again.": "Positions were published, but template publishing did not complete. Review the project before publishing templates again.",
-  "Templates were published, but a backup changed or could not be verified. Backups were kept at {paths}: {error}": "Templates were published, but a backup changed or could not be verified. Backups were kept at {paths}: {error}"
+  "Templates were published, but a backup changed or could not be verified. Backups were kept at {paths}: {error}": "Templates were published, but a backup changed or could not be verified. Backups were kept at {paths}: {error}",
+  "Packed export cannot safely publish an enum inside a linked images folder: {path}. Choose another enum path or replace the link with a regular directory.": "Packed export cannot safely publish an enum inside a linked images folder: {path}. Choose another enum path or replace the link with a regular directory.",
+  "Could not safely restore {file}. The captured entry was kept at {path}: {error}": "Could not safely restore {file}. The captured entry was kept at {path}: {error}"
 }

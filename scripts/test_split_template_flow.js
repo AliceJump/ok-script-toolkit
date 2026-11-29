@@ -13,7 +13,7 @@ const cropName = `button_${png.readUInt32BE(16)}x${png.readUInt32BE(20)}_0_0.png
 const state = {};
 function reset(overrides = {}) {
   Object.assign(state, {
-    format: 'split', cancelFormat: false, targets: ['assets'], picks: 0,
+    format: 'split', cancelFormat: false, targets: ['assets'], picks: 0, formatChoices: [],
     enumPath: 'assets/Labels.py', windowConfig: {}, continuePacked: false,
     probes: [], writes: [], commits: [], warnings: [], notices: [], errors: [], settings: [], inputs: 0,
     save: undefined, probeHook: undefined, beforeProgress: undefined, warningHook: undefined,
@@ -32,7 +32,8 @@ const vscode = {
       state.picks++;
       if (items.some(item => item.resource)) return items.filter(item => state.resources.includes(item.resource));
       if (items.some(item => item.format)) {
-        assert.deepStrictEqual(Array.from(items, item => item.format), ['split', 'packed']);
+        assert.deepStrictEqual(Array.from(items, item => item.format).sort(), ['packed', 'split']);
+        state.formatChoices.push(Array.from(items, item => item.format));
         return state.cancelFormat ? undefined : items.find(item => item.format === state.format);
       }
       const target = state.targets.shift();
@@ -160,17 +161,22 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
   assert(state.warnings[0].message.startsWith('Could not read the project template configuration.'));
   assert.strictEqual(state.warnings[0].modal, false);
   assert.strictEqual(state.writes.length, 0, 'an unknown main Split source must not silently use its default');
-  for (const continuePacked of [false, true]) {
-    reset({ format: 'packed', windowConfig: undefined, continuePacked });
-    assert.strictEqual(!!(await prepare()), continuePacked);
-    assert.strictEqual(state.warnings.length, 1);
-    assert.strictEqual(state.warnings[0].modal, true);
-    assert(state.warnings[0].message.includes('Existing Split templates may override'));
-    assert.strictEqual(state.writes.length, 0);
+  for (const target of ['assets', 'ok_tasks/assets']) {
+    for (const continuePacked of [false, true]) {
+      reset({ format: 'packed', windowConfig: undefined, continuePacked, targets: [target] });
+      assert.strictEqual(await prepare(), undefined, 'unknown main Split configuration blocks every Packed target');
+      assert.strictEqual(state.warnings.length, 1);
+      assert.strictEqual(state.warnings[0].modal, false, 'unknown destructive overlap cannot be approved');
+      assert(state.warnings[0].message.includes('Fix the interpreter or configuration before publishing Packed COCO'));
+      assert.strictEqual(state.writes.length, 0);
+    }
   }
-  reset({ format: 'packed', windowConfig: undefined, targets: ['ok_tasks/assets'] });
+  reset({ windowConfig: undefined, targets: ['ok_tasks/assets'] });
   assert.strictEqual((await prepare()).targetLabel, 'ok_tasks/assets');
   assert.strictEqual(state.warnings.length, 0, 'custom Split has a fixed source even when the main probe failed');
+  reset({ format: 'packed', windowConfig: undefined, targets: ['ok_tasks/assets', 'ok_tasks/assets'] });
+  state.probeHook = () => { if (state.probes.length === 3) state.windowConfig = {}; };
+  assert.strictEqual((await prepare()).targetLabel, 'ok_tasks/assets', 'Packed can resume when a fresh probe establishes non-overlapping sources');
 
   for (const templateFolder of ['runtime/crops', null, path.join(project, '..', 'external-templates')]) {
     reset({ windowConfig: { templateFolder, templateFolderDeclared: true }, targets: ['assets', 'ok_tasks/assets'] });
@@ -250,7 +256,7 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
   assert.strictEqual(state.errors.length, 0);
   reset({ format: 'packed', windowConfig: undefined, targets: ['ok_tasks/assets'] });
   assert.strictEqual(await prepare(), undefined);
-  assert(state.warnings[0].message.includes(customSplit), 'failed main probing still validates the fixed custom Split source');
+  assert(state.warnings[0].message.includes('Fix the interpreter or configuration'), 'failed main probing blocks Packed before accepting a fixed custom source');
 
   clearDirectory(defaultSplit);
   clearDirectory(customSplit);
@@ -268,8 +274,8 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
   reset({ format: 'packed', enumPath: 'assets/templates/Labels.py', windowConfig: { templateFolder: null, templateFolderDeclared: true } });
   assert(await prepare(), 'a disabled main directory is not treated as an active Split source');
   reset({ format: 'packed', enumPath: 'assets/templates/Labels.py', windowConfig: undefined, continuePacked: true });
-  assert.strictEqual(await prepare(), undefined, 'an unknown main configuration still protects the default Split directory from enum output');
-  assert(state.errors.some(error => error.includes('conflicts with an active Split template folder')));
+  assert.strictEqual(await prepare(), undefined, 'an unknown main configuration does not allow Packed or enum output');
+  assert(state.warnings.some(warning => warning.message.includes('Fix the interpreter or configuration')));
   fs.mkdirSync(defaultSplit, { recursive: true });
   const enumAlias = path.join(project, 'split-enum-alias');
   let enumAliasCreated = false;
@@ -298,6 +304,20 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
   const stubConfirmation = host.confirmLabelEnumRename;
   host.confirmLabelEnumRename = methods.confirmLabelEnumRename;
   try {
+    reset({ enumPath: 'reviewed/Labels.py' });
+    fs.writeFileSync(reviewedEnum, 'class OldLabels(str, Enum):\n    old = "old"\n');
+    const originalRead = fs.readFileSync;
+    // Model A -> B -> A between separate path reads: only a separately read
+    // review string would observe B. The descriptor-backed snapshot contains A.
+    fs.readFileSync = function(file, encoding, ...args) {
+      if (file === reviewedEnum && (encoding === 'utf-8' || encoding === 'utf8')) return 'class Labels(str, Enum):\n    other = "other"\n';
+      return originalRead.call(this, file, encoding, ...args);
+    };
+    try {
+      assert.strictEqual(await prepare(), undefined, 'an unapproved OldLabels rename cannot be bypassed by an ABA text read');
+      assert(state.warnings.some(warning => warning.modal && warning.message.includes('OldLabels')));
+      assert.strictEqual(state.writes.length, 0);
+    } finally { fs.readFileSync = originalRead; }
     for (const format of ['split', 'packed']) {
       reset({ format, enumPath: 'reviewed/Labels.py' });
       fs.writeFileSync(reviewedEnum, 'class Labels(str, Enum):\n    old = "old"\n');
@@ -350,7 +370,7 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
   } finally { host.confirmLabelEnumRename = stubConfirmation; }
 
   for (const target of ['assets', 'ok_tasks/assets']) {
-    for (const nested of ['images', 'images/runtime']) {
+    for (const nested of ['images', 'images/runtime', 'coco_annotations.json', 'coco_annotations.json/runtime']) {
       const source = `${target}/${nested}`;
       const existing = crop(path.join(project, source));
       reset({ format: 'packed', enumPath: '', targets: [target], continuePacked: true,
@@ -359,7 +379,7 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
       assert(state.warnings.some(warning => warning.message.includes('Packed export would replace an active Split template folder')));
       assert.strictEqual(state.warnings.filter(warning => warning.modal).length, 0, 'a destructive overlap cannot be approved through the priority dialog');
       assert(fs.readFileSync(existing).equals(png));
-      clearDirectory(path.join(project, target, 'images'));
+      clearDirectory(path.join(project, target, nested.split('/')[0]));
     }
   }
   crop(customSplit);
@@ -533,6 +553,16 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
 
   // A configuration changed while an earlier picker/enum dialog was open must
   // be checked again immediately before publication, including Packed warnings.
+  reset();
+  const disabledSplit = await prepare();
+  state.windowConfig = { templateFolder: null, templateFolderDeclared: true };
+  state.format = 'packed';
+  state.targets = ['assets'];
+  assert.strictEqual(await execute(disabledSplit), true);
+  assert.strictEqual(state.formatChoices.length, 2, 'a resumed plan offers a format choice again');
+  assert.strictEqual(state.writes.length, 1);
+  assert.strictEqual(state.writes[0][6], 'packed', 'a disabled Split source can be replaced by a newly selected Packed plan');
+  assert.strictEqual(state.writes[0][0], path.join(project, 'assets'));
   reset();
   const staleMain = await prepare();
   state.windowConfig = { templateFolder: 'runtime/changed', templateFolderDeclared: true };

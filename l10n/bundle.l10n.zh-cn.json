@@ -285,7 +285,7 @@
   "Continue publishing": "继续发布",
   "Templates are already being published to {path}. Wait for that export to finish.": "正在向 {path} 发布模板，请等待当前导出完成。",
   "Could not read the project template configuration. Choose ok_tasks/assets or fix the project interpreter/configuration before publishing Split templates.": "无法读取项目的模板配置。请选择 ok_tasks/assets，或修复项目解释器/配置后再发布拆分模板。",
-  "Could not read the project template configuration. Existing Split templates may override this Packed COCO export. Continue publishing?": "无法读取项目的模板配置。现有拆分模板可能覆盖本次 COCO 合图导出的同名模板。是否继续发布？",
+  "The runtime template configuration could not be read. Fix the interpreter or configuration before publishing Packed COCO.": "无法读取运行时模板配置。请修复解释器或配置后再发布合并 COCO。",
   "Could not load Split templates from {path}: {error}": "无法从 {path} 加载拆分模板：{error}",
   "This resource changed since the gallery was loaded. Refresh the gallery and try again: {name}": "此资源在图库加载后已发生变化，请刷新图库后重试：{name}",
   "Opened the original in the image viewer because this image reference is not supported by the annotation editor. Annotation source: {path}": "此图片引用暂不支持在标注编辑器中编辑，已使用图片查看器打开原图。标注来源：{path}",
@@ -298,5 +298,7 @@
   "The project changed before publishing. Start publishing again for the current project.": "发布前项目已切换。请为当前项目重新发起发布。",
   "Template publishing options changed. Review the selected resources and publish again.": "模板发布选项已变化。请重新检查所选资源后再发布。",
   "Positions were published, but template publishing did not complete. Review the project before publishing templates again.": "位置资源已发布，但模板发布未完成。请检查项目后重新发布模板。",
-  "Templates were published, but a backup changed or could not be verified. Backups were kept at {paths}: {error}": "模板已发布，但备份发生变化或无法核实。备份已保留在 {paths}：{error}"
+  "Templates were published, but a backup changed or could not be verified. Backups were kept at {paths}: {error}": "模板已发布，但备份发生变化或无法核实。备份已保留在 {paths}：{error}",
+  "Packed export cannot safely publish an enum inside a linked images folder: {path}. Choose another enum path or replace the link with a regular directory.": "无法向链接形式的 images 目录内安全发布枚举：{path}。请选择其他枚举路径，或将该链接替换为普通目录。",
+  "Could not safely restore {file}. The captured entry was kept at {path}: {error}": "无法安全恢复 {file}。该条目已保留在 {path}：{error}"
 }

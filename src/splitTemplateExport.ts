@@ -4,8 +4,8 @@ import type { CocoData } from './cocoAnnotationData';
 import { decodeRgba, encodePngRgb } from './pngCrop';
 import { tr } from './localization';
 import { parseSplitTemplateFilename, roundTemplateCoordinate, splitTemplateFilenameKey } from './splitTemplateFormat';
-import { enumRevisionChanged, readTemplateFileRevision, requireEnumRevision, sameTemplateFileRevision, TemplateFileRevision } from './templateFileRevision';
-import { commitTemplateFile, prepareTemplateFileWorkspace, probeTemplateFileRestoration, rollbackTemplateFile, TemplateFileMove, verifyTemplateBackups } from './templateFileTransaction';
+import { enumRevisionChanged, readTemplateFileRevision, requireEnumRevision, requireTemplateFileMetadata, TemplateFileRevision } from './templateFileRevision';
+import { commitTemplateFile, discardPreparedTemplateFile, prepareTemplateFileMove, prepareTemplateFileWorkspace, probeTemplateFileRestoration, rollbackTemplateFile, TemplateFileMove, verifyTemplateBackups } from './templateFileTransaction';
 
 export class SplitTemplateExportCancelledError extends Error {}
 
@@ -96,6 +96,7 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
   let enumStagingRoot: string | undefined;
   let preserveStaging = false;
   const workspaces = new Map<string, string>();
+  const moves: TemplateFileMove[] = [];
   try {
     fs.mkdirSync(stagedDirectory);
     const seen = new Map<string, { filename: string; width: number; height: number }>();
@@ -166,23 +167,20 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
       stagedEnum = path.join(enumStagingRoot, 'new', path.basename(enumFile));
       writeEnum(stagedEnum, [...seen.keys()].sort());
     }
-    await beforeCommit?.();
-    cancelled();
     // Rendering yields to the IDE, so another editor may have changed the output since validation.
     const currentFiles = existingCrops(targetDirectory);
     if (currentFiles.length !== oldFiles.length || currentFiles.some((filename, index) =>
-      filename !== oldFiles[index] || !sameTemplateFileRevision(readTemplateFileRevision(path.join(targetDirectory, filename)), oldRevisions.get(filename)!))) {
+      filename !== oldFiles[index])) {
       throw outputChanged();
     }
-    if (enumFile && originalEnumRevision) requireEnumRevision(enumFile, originalEnumRevision);
     const newFiles = new Set([...seen.values()].map(entry => entry.filename));
-    const moves: TemplateFileMove[] = [...new Set([...oldFiles, ...newFiles])].map(filename => ({
+    moves.push(...[...new Set([...oldFiles, ...newFiles])].map(filename => ({
       destination: path.join(targetDirectory, filename),
       staged: newFiles.has(filename) ? path.join(stagedDirectory, filename) : undefined,
       backup: path.join(stagingRoot, 'old', filename),
       expected: oldRevisions.get(filename) ?? { exists: false },
       changed: outputChanged,
-    }));
+    })));
     if (enumFile && stagedEnum) moves.push({
       destination: enumFile, staged: stagedEnum, backup: path.join(enumStagingRoot!, 'old', path.basename(enumFile)),
       expected: originalEnumRevision!, changed: () => enumRevisionChanged(enumFile),
@@ -192,13 +190,22 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
       const directory = path.dirname(move.destination);
       if (!workspaces.has(directory)) workspaces.set(directory, prepareTemplateFileWorkspace(directory));
     }
+    for (const move of moves) prepareTemplateFileMove(move, workspaces.get(path.dirname(move.destination))!);
     for (const move of moves) {
       if (move.expected.exists) probeTemplateFileRestoration(move.destination, workspaces.get(path.dirname(move.destination))!);
     }
+    await beforeCommit?.();
+    cancelled();
+    // Only short checks remain before capture; each captured backup is then fully hashed.
+    const readyFiles = existingCrops(targetDirectory);
+    if (readyFiles.length !== oldFiles.length || readyFiles.some((filename, index) => filename !== oldFiles[index])) throw outputChanged();
+    for (const move of moves) requireTemplateFileMetadata(move.destination, move.expected, move.changed);
     try {
       for (const move of moves) {
         commitTemplateFile(move, workspaces.get(path.dirname(move.destination))!);
       }
+      const publishedFiles = existingCrops(targetDirectory);
+      if (publishedFiles.length !== newFiles.size || publishedFiles.some(filename => !newFiles.has(filename))) throw outputChanged();
     } catch (error) {
       const rollbackErrors: string[] = [];
       for (const move of [...moves].reverse()) {
@@ -220,6 +227,7 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
         [stagingRoot, enumStagingRoot, ...workspaces.values()].filter((value): value is string => value !== undefined));
     } catch (error) { preserveStaging = true; throw error; }
   } finally {
+    for (const move of moves) discardPreparedTemplateFile(move);
     if (!preserveStaging) {
       try { fs.rmSync(stagingRoot, { recursive: true, force: true }); } catch { /* Keep the export result. */ }
       if (enumStagingRoot) {

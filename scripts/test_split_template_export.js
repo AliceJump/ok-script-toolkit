@@ -20,13 +20,13 @@ Module._load = function (request, parent, isMain) {
   };
   return originalLoad.call(this, request, parent, isMain);
 };
-let TemplateAssetData, decodeRgba, encodePngRgb, format, readTemplateFileRevision, readSplitTemplateSource, EnumRevisionChangedError, requireEnumRevision, PublishedTemplateBackupsChangedError;
+let TemplateAssetData, decodeRgba, encodePngRgb, format, readTemplateFileRevision, readTemplateFileSnapshot, readSplitTemplateSource, EnumRevisionChangedError, requireEnumRevision, TemplateFileChangedDuringReadError, PublishedTemplateBackupsChangedError, prepareTemplateFileWorkspace, commitTemplateFile, rollbackTemplateFile;
 try {
   ({ TemplateAssetData } = require('../out/templateAssetData'));
   ({ decodeRgba, encodePngRgb } = require('../out/pngCrop'));
   format = require('../out/splitTemplateFormat');
-  ({ readTemplateFileRevision, EnumRevisionChangedError, requireEnumRevision } = require('../out/templateFileRevision'));
-  ({ PublishedTemplateBackupsChangedError } = require('../out/templateFileTransaction'));
+  ({ readTemplateFileRevision, readTemplateFileSnapshot, EnumRevisionChangedError, requireEnumRevision, TemplateFileChangedDuringReadError } = require('../out/templateFileRevision'));
+  ({ PublishedTemplateBackupsChangedError, prepareTemplateFileWorkspace, commitTemplateFile, rollbackTemplateFile } = require('../out/templateFileTransaction'));
   ({ readSplitTemplateSource } = require('../out/featureData'));
 } finally {
   Module._load = originalLoad;
@@ -526,7 +526,8 @@ test('Packed rollback retains a nested enum edited after the new images director
   assert(raced);
   const stage = fs.readdirSync(f.assets).find(name => name.startsWith('.ok-toolkit-export-'));
   assert.equal(fs.readFileSync(path.join(f.assets, stage, 'images', 'Labels.py'), 'utf8'), 'external nested enum after installation');
-  assert.deepEqual(fs.readFileSync(path.join(f.assets, stage, 'old-images', 'Labels.py')), original);
+  assert.deepEqual(fs.readFileSync(enumFile), original, 'restore the previous public images before reporting the changed captured enum');
+  assert(!fs.existsSync(path.join(f.assets, stage, 'old-images')));
 }));
 
 test('both formats keep a deep source snapshot when progress callbacks mutate and reload the shared service', async () => {
@@ -596,6 +597,7 @@ test('last commit enum checks and captured backups classify confirmed races and 
     await f.publish({ enumFile, format });
     const expected = snapshot(f.assets);
     const open = fs.openSync;
+    const lstat = fs.lstatSync;
     const link = fs.linkSync;
     const rename = fs.renameSync;
     let armed = false;
@@ -612,24 +614,30 @@ test('last commit enum checks and captured backups classify confirmed races and 
       return result;
     };
     fs.openSync = (file, flags, ...args) => {
-      const matches = typeof file === 'string' && (phase === 'entry' ? file === enumFile && armed
-        : path.basename(file) === 'Labels.py' && path.basename(path.dirname(file)) === 'old');
+      const matches = typeof file === 'string' && phase === 'backup'
+        && path.basename(file) === 'Labels.py' && path.basename(path.dirname(file)) === 'old';
       if (flags === 'r' && matches && !intercepted) {
         intercepted = true;
         if (!permission) {
-          if (phase === 'entry') { fs.unlinkSync(file); delete expected['Labels.py']; }
-          else {
-            fs.writeFileSync(file, 'external replacement enum');
-            expected['Labels.py'] = Buffer.from('external replacement enum').toString('base64');
-          }
+          fs.writeFileSync(file, 'external replacement enum');
+          expected['Labels.py'] = Buffer.from('external replacement enum').toString('base64');
         }
         throw failure;
       }
       return open(file, flags, ...args);
     };
+    fs.lstatSync = (file, ...args) => {
+      if (phase === 'entry' && file === enumFile && armed && !intercepted) {
+        intercepted = true;
+        if (permission) throw failure;
+        fs.unlinkSync(file);
+        delete expected['Labels.py'];
+      }
+      return lstat(file, ...args);
+    };
     try {
       await assert.rejects(f.publish({ enumFile, format }), error => permission ? error === failure : error instanceof EnumRevisionChangedError);
-    } finally { fs.openSync = open; fs.linkSync = link; fs.renameSync = rename; }
+    } finally { fs.openSync = open; fs.lstatSync = lstat; fs.linkSync = link; fs.renameSync = rename; }
     assert(intercepted, `${format}: inject at ${phase} after the earlier output installs`);
     assert.deepEqual(snapshot(f.assets), expected);
   });
@@ -766,6 +774,195 @@ test('successful publication retains changed or unreadable backups and keeps the
       const coco = JSON.parse(fs.readFileSync(path.join(f.assets, 'coco_annotations.json'), 'utf8'));
       assert(coco.categories.some(category => category.name === 'published replacement'));
     }
+  });
+});
+
+test('late extra public files abort Split publication and roll back installed output while retaining external entries', async () => {
+  for (const filename of ['.DS_Store', 'box_area_30x20_0_0.png']) await fixture(async f => {
+    const enumFile = path.join(f.assets, 'Labels.py');
+    await f.publish({ enumFile });
+    const expected = snapshot(f.assets);
+    f.data.categories[0].name = 'replacement';
+    const link = fs.linkSync;
+    let added = false;
+    fs.linkSync = (from, to) => {
+      const result = link(from, to);
+      if (to === enumFile && path.basename(from).startsWith('.ok-template-')) {
+        fs.writeFileSync(path.join(f.target, filename), 'external late entry');
+        added = true;
+      }
+      return result;
+    };
+    try { await assert.rejects(f.publish({ enumFile }), /unsupported file|Split output changed during export/); }
+    finally { fs.linkSync = link; }
+    assert(added, 'add only after the last installation, beyond all precommit checks');
+    expected.templates[filename] = Buffer.from('external late entry').toString('base64');
+    assert.deepEqual(snapshot(f.assets), expected);
+  });
+});
+
+test('Packed enum directory aliases into ordinary images publish existing and missing enums together', async () => {
+  for (const present of [false, true]) await fixture(async f => {
+    const images = path.join(f.assets, 'images');
+    fs.mkdirSync(images, { recursive: true });
+    const alias = path.join(f.root, 'image-alias');
+    fs.symlinkSync(images, alias, 'dir');
+    const enumFile = path.join(alias, 'Labels.py');
+    if (present) fs.writeFileSync(enumFile, 'old enum');
+    await f.publish({ enumFile, format: 'packed', enumClassName: 'ApprovedLabels' });
+    assert.match(fs.readFileSync(enumFile, 'utf8'), /class ApprovedLabels\(str, Enum\)/);
+    assert(fs.existsSync(path.join(images, '1.png')));
+    assert.deepEqual(fs.readdirSync(f.assets).sort(), ['coco_annotations.json', 'images']);
+  });
+});
+
+test('Packed linked images with physically nested enums fail before rendering and preserve the original layout', async () => {
+  for (const viaAlias of [false, true]) await fixture(async f => {
+    const images = path.join(f.assets, 'images');
+    await f.publish({ format: 'packed', enumFile: path.join(images, 'Labels.py') });
+    const physical = path.join(f.root, 'physical-images');
+    fs.renameSync(images, physical);
+    fs.symlinkSync(physical, images, 'dir');
+    const alias = path.join(f.root, 'fixed-alias');
+    fs.symlinkSync(physical, alias, 'dir');
+    const enumFile = path.join(viaAlias ? alias : images, 'Labels.py');
+    const before = snapshot(physical);
+    const coco = fs.readFileSync(path.join(f.assets, 'coco_annotations.json'));
+    let progress = 0;
+    await assert.rejects(f.publish({ enumFile, format: 'packed', progress: () => progress++ }), /inside a linked images folder/);
+    assert.equal(progress, 0);
+    assert(fs.lstatSync(images).isSymbolicLink());
+    assert.deepEqual(snapshot(physical), before);
+    assert.deepEqual(fs.readFileSync(path.join(f.assets, 'coco_annotations.json')), coco);
+  });
+});
+
+test('review snapshots bind the displayed bytes to their revision and unstable reads become enum conflicts', () => fixture(async f => {
+  const file = path.join(f.root, 'Labels.py');
+  assert.deepEqual(readTemplateFileSnapshot(file), { bytes: Buffer.alloc(0), revision: { exists: false } });
+  fs.writeFileSync(file, 'approved enum snapshot');
+  const stable = readTemplateFileSnapshot(file);
+  assert.equal(stable.bytes.toString('utf8'), 'approved enum snapshot');
+  assert.equal(stable.revision.sha256, require('node:crypto').createHash('sha256').update(stable.bytes).digest('hex'));
+  assert.deepEqual(stable.revision, readTemplateFileRevision(file));
+  for (const reviewRead of [false, true]) {
+    fs.writeFileSync(file, 'approved enum snapshot');
+    const expected = readTemplateFileRevision(file);
+    const read = fs.readSync;
+    let changed = false;
+    fs.readSync = (...args) => {
+      const count = read(...args);
+      if (count > 0 && !changed) { changed = true; fs.writeFileSync(file, 'external longer version written during read'); }
+      return count;
+    };
+    try {
+      assert.throws(() => reviewRead ? readTemplateFileSnapshot(file) : requireEnumRevision(file, expected),
+        reviewRead ? TemplateFileChangedDuringReadError : EnumRevisionChangedError);
+    } finally { fs.readSync = read; }
+    assert(changed);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'external longer version written during read');
+  }
+}));
+
+test('rollback leaves known directories and links in place and reports captured nonregular recovery paths', async () => {
+  for (const race of ['directory', 'symlink', 'captured-directory', 'captured-with-new-public']) await fixture(async f => {
+    fs.mkdirSync(f.assets, { recursive: true });
+    const destination = path.join(f.assets, 'file.py');
+    fs.writeFileSync(destination, 'original');
+    const staged = path.join(f.root, 'staged.py');
+    fs.writeFileSync(staged, 'generated');
+    const backup = path.join(f.root, 'backup.py');
+    const workspace = prepareTemplateFileWorkspace(f.assets);
+    const changed = new Error('changed during rollback');
+    const move = { destination, staged, backup, expected: readTemplateFileRevision(destination), changed: () => changed };
+    commitTemplateFile(move, workspace);
+    const replace = () => {
+      fs.unlinkSync(destination);
+      if (race === 'symlink') fs.symlinkSync(staged, destination);
+      else { fs.mkdirSync(destination); fs.writeFileSync(path.join(destination, 'keep'), 'external directory'); }
+    };
+    const rename = fs.renameSync;
+    let captured;
+    if (race.startsWith('captured')) {
+      fs.renameSync = (from, to) => {
+        if (from === destination && path.basename(to).startsWith('rollback-')) {
+          replace();
+          captured = to;
+          const result = rename(from, to);
+          if (race === 'captured-with-new-public') { fs.mkdirSync(destination); fs.writeFileSync(path.join(destination, 'keep'), 'newer public directory'); }
+          return result;
+        }
+        return rename(from, to);
+      };
+    } else replace();
+    try {
+      assert.throws(() => rollbackTemplateFile(move, workspace), error => captured
+        ? error.message.includes(destination) && error.message.includes(captured) && /captured entry was kept/.test(error.message)
+        : error === changed);
+    } finally { fs.renameSync = rename; }
+    assert.equal(fs.readFileSync(backup, 'utf8'), 'original');
+    if (captured) {
+      assert.equal(fs.readFileSync(path.join(captured, 'keep'), 'utf8'), 'external directory');
+      if (race === 'captured-with-new-public') assert.equal(fs.readFileSync(path.join(destination, 'keep'), 'utf8'), 'newer public directory');
+      else assert(!fs.existsSync(destination));
+    } else if (race === 'symlink') assert(fs.lstatSync(destination).isSymbolicLink());
+    else assert.equal(fs.readFileSync(path.join(destination, 'keep'), 'utf8'), 'external directory');
+  });
+});
+
+test('a captured regular entry is exclusively restored even when its revision cannot be read', () => fixture(async f => {
+  fs.mkdirSync(f.assets, { recursive: true });
+  const destination = path.join(f.assets, 'file.py');
+  fs.writeFileSync(destination, 'original');
+  const staged = path.join(f.root, 'staged.py');
+  fs.writeFileSync(staged, 'generated');
+  const backup = path.join(f.root, 'backup.py');
+  const workspace = prepareTemplateFileWorkspace(f.assets);
+  const move = { destination, staged, backup, expected: readTemplateFileRevision(destination), changed: () => new Error('changed') };
+  commitTemplateFile(move, workspace);
+  const open = fs.openSync;
+  const denied = Object.assign(new Error('captured read denied'), { code: 'EACCES' });
+  fs.openSync = (file, ...args) => {
+    if (typeof file === 'string' && path.basename(file).startsWith('rollback-')) throw denied;
+    return open(file, ...args);
+  };
+  try { assert.throws(() => rollbackTemplateFile(move, workspace), error => error === denied); }
+  finally { fs.openSync = open; }
+  assert.equal(fs.readFileSync(destination, 'utf8'), 'generated');
+  assert.equal(fs.readFileSync(backup, 'utf8'), 'original');
+  assert.deepEqual(fs.readdirSync(workspace), []);
+}));
+
+test('final validation runs after all preflight links hashes and prepared copies with only short checks before capture', async () => {
+  for (const format of ['packed', 'split']) await fixture(async f => {
+    const enumFile = path.join(f.assets, 'Labels.py');
+    await f.publish({ enumFile, format });
+    const link = fs.linkSync;
+    const open = fs.openSync;
+    const rename = fs.renameSync;
+    let approved = false;
+    let captured = false;
+    let probes = 0;
+    fs.linkSync = (from, to) => {
+      if (path.basename(to).startsWith('restore-probe-')) { assert.equal(approved, false); probes++; }
+      return link(from, to);
+    };
+    fs.openSync = (file, flags, ...args) => {
+      if (approved && !captured && flags === 'r') assert.fail(`full file read after final validation before capture: ${file}`);
+      return open(file, flags, ...args);
+    };
+    fs.renameSync = (...args) => { captured = true; return rename(...args); };
+    try {
+      await f.publish({ enumFile, format, beforeCommit: async () => {
+        assert(probes > 0);
+        const folders = [f.assets, ...(format === 'split' ? [f.target] : [])];
+        const prepared = folders.flatMap(folder => fs.readdirSync(folder).filter(name => name.startsWith('.ok-toolkit-publish-'))
+          .flatMap(name => fs.readdirSync(path.join(folder, name)).filter(entry => entry.startsWith('.ok-template-'))));
+        assert.equal(prepared.length, format === 'split' ? 3 : 1, 'all install copies already exist before the callback');
+        approved = true;
+      } });
+    } finally { fs.linkSync = link; fs.openSync = open; fs.renameSync = rename; }
+    assert(approved && captured);
   });
 });
 

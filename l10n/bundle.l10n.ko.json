@@ -285,7 +285,7 @@
   "Continue publishing": "게시 계속",
   "Templates are already being published to {path}. Wait for that export to finish.": "이미 {path}에 템플릿을 게시하고 있습니다. 현재 내보내기가 끝날 때까지 기다려 주세요.",
   "Could not read the project template configuration. Choose ok_tasks/assets or fix the project interpreter/configuration before publishing Split templates.": "프로젝트의 템플릿 설정을 읽을 수 없습니다. ok_tasks/assets를 선택하거나 프로젝트 인터프리터와 설정을 수정한 뒤 분할 템플릿을 게시하세요.",
-  "Could not read the project template configuration. Existing Split templates may override this Packed COCO export. Continue publishing?": "프로젝트의 템플릿 설정을 읽을 수 없습니다. 기존 분할 템플릿이 이번에 내보내는 같은 이름의 통합 COCO 템플릿보다 우선할 수 있습니다. 게시를 계속할까요?",
+  "The runtime template configuration could not be read. Fix the interpreter or configuration before publishing Packed COCO.": "런타임 템플릿 설정을 읽을 수 없습니다. Packed COCO를 게시하기 전에 인터프리터 또는 설정을 수정하세요.",
   "Could not load Split templates from {path}: {error}": "{path}에서 분할 템플릿을 불러올 수 없습니다: {error}",
   "This resource changed since the gallery was loaded. Refresh the gallery and try again: {name}": "갤러리를 불러온 후 이 리소스가 변경되었습니다. 갤러리를 새로 고친 후 다시 시도하세요: {name}",
   "Opened the original in the image viewer because this image reference is not supported by the annotation editor. Annotation source: {path}": "주석 편집기가 이 이미지 참조의 편집을 지원하지 않아 이미지 뷰어에서 원본을 열었습니다. 주석 원본: {path}",
@@ -298,5 +298,7 @@
   "The project changed before publishing. Start publishing again for the current project.": "게시 전에 프로젝트가 변경되었습니다. 현재 프로젝트에서 게시를 다시 시작하세요.",
   "Template publishing options changed. Review the selected resources and publish again.": "템플릿 게시 옵션이 변경되었습니다. 선택한 리소스를 확인한 후 다시 게시하세요.",
   "Positions were published, but template publishing did not complete. Review the project before publishing templates again.": "위치 리소스는 게시되었지만 템플릿 게시가 완료되지 않았습니다. 프로젝트를 확인한 후 템플릿을 다시 게시하세요.",
-  "Templates were published, but a backup changed or could not be verified. Backups were kept at {paths}: {error}": "템플릿은 게시되었지만 백업이 변경되었거나 확인할 수 없습니다. 백업 보관 위치: {paths}. 세부 정보: {error}"
+  "Templates were published, but a backup changed or could not be verified. Backups were kept at {paths}: {error}": "템플릿은 게시되었지만 백업이 변경되었거나 확인할 수 없습니다. 백업 보관 위치: {paths}. 세부 정보: {error}",
+  "Packed export cannot safely publish an enum inside a linked images folder: {path}. Choose another enum path or replace the link with a regular directory.": "연결된 images 폴더 안에는 열거형을 안전하게 게시할 수 없습니다: {path}. 다른 열거형 경로를 선택하거나 링크를 일반 디렉터리로 바꾸세요.",
+  "Could not safely restore {file}. The captured entry was kept at {path}: {error}": "{file}을(를) 안전하게 복원할 수 없습니다. 해당 항목은 {path}에 보관되어 있습니다: {error}"
 }

@@ -285,7 +285,7 @@
   "Continue publishing": "繼續發佈",
   "Templates are already being published to {path}. Wait for that export to finish.": "正在向 {path} 發佈範本，請等待目前的匯出完成。",
   "Could not read the project template configuration. Choose ok_tasks/assets or fix the project interpreter/configuration before publishing Split templates.": "無法讀取專案的範本設定。請選擇 ok_tasks/assets，或修復專案直譯器／設定後再發佈拆分範本。",
-  "Could not read the project template configuration. Existing Split templates may override this Packed COCO export. Continue publishing?": "無法讀取專案的範本設定。現有拆分範本可能覆蓋本次 COCO 合圖匯出的同名範本。是否繼續發佈？",
+  "The runtime template configuration could not be read. Fix the interpreter or configuration before publishing Packed COCO.": "無法讀取執行階段範本設定。請修正解譯器或設定後再發佈合併 COCO。",
   "Could not load Split templates from {path}: {error}": "無法從 {path} 載入拆分範本：{error}",
   "This resource changed since the gallery was loaded. Refresh the gallery and try again: {name}": "此資源在圖庫載入後已發生變更，請重新整理圖庫後再試：{name}",
   "Opened the original in the image viewer because this image reference is not supported by the annotation editor. Annotation source: {path}": "標註編輯器暫不支援編輯此圖片參照，已使用圖片檢視器開啟原圖。標註來源：{path}",
@@ -298,5 +298,7 @@
   "The project changed before publishing. Start publishing again for the current project.": "發佈前專案已切換。請為目前的專案重新開始發佈。",
   "Template publishing options changed. Review the selected resources and publish again.": "範本發佈選項已變更。請重新檢查所選資源後再發佈。",
   "Positions were published, but template publishing did not complete. Review the project before publishing templates again.": "位置資源已發佈，但範本發佈未完成。請檢查專案後重新發佈範本。",
-  "Templates were published, but a backup changed or could not be verified. Backups were kept at {paths}: {error}": "範本已發佈，但備份發生變更或無法核實。備份已保留於 {paths}：{error}"
+  "Templates were published, but a backup changed or could not be verified. Backups were kept at {paths}: {error}": "範本已發佈，但備份發生變更或無法核實。備份已保留於 {paths}：{error}",
+  "Packed export cannot safely publish an enum inside a linked images folder: {path}. Choose another enum path or replace the link with a regular directory.": "無法在連結形式的 images 目錄內安全發佈列舉：{path}。請選擇其他列舉路徑，或將該連結替換為一般目錄。",
+  "Could not safely restore {file}. The captured entry was kept at {path}: {error}": "無法安全還原 {file}。該項目已保留在 {path}：{error}"
 }

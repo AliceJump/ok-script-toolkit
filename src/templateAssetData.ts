@@ -16,8 +16,8 @@ import { CocoAnnotationData, CocoData, CocoImage, CocoAnnotation, filenameKey, r
 import { AUTHORING_FILE_NAME, parseBoxCoco } from './boxResourcePure';
 import { exportSplitTemplates, SplitTemplateExportCancelledError } from './splitTemplateExport';
 import { TemplateExportFormat } from './splitTemplateFormat';
-import { enumRevisionChanged, readTemplateFileRevision, requireEnumRevision, sameTemplateFileRevision, TemplateFileRevision } from './templateFileRevision';
-import { commitTemplateFile, prepareTemplateFileWorkspace, probeTemplateFileRestoration, rollbackTemplateFile, TemplateFileMove, verifyTemplateBackups } from './templateFileTransaction';
+import { enumRevisionChanged, readTemplateFileRevision, requireEnumRevision, requireTemplateFileMetadata, requireTemplateFileRevision, sameTemplateFileRevision, TemplateFileRevision } from './templateFileRevision';
+import { commitTemplateFile, discardPreparedTemplateFile, prepareTemplateFileMove, prepareTemplateFileWorkspace, probeTemplateFileRestoration, resolveTemplatePhysicalPath, rollbackTemplateFile, TemplateFileMove, verifyTemplateBackups } from './templateFileTransaction';
 export { CocoImage, CocoAnnotation, CocoCategory, CocoData, filenameKey } from './cocoAnnotationData';
 
 const COCO_JSON = 'coco_annotations.json';
@@ -165,6 +165,16 @@ export class TemplateAssetData extends CocoAnnotationData {
       return;
     }
     const targetImagesDir = path.join(targetFolder, 'images');
+    const physicalImages = resolveTemplatePhysicalPath(targetImagesDir);
+    const relativeEnum = enumFile ? path.relative(physicalImages, resolveTemplatePhysicalPath(enumFile)) : undefined;
+    const enumInImages = relativeEnum !== undefined && relativeEnum !== '' && relativeEnum !== '..'
+      && !relativeEnum.startsWith(`..${path.sep}`) && !path.isAbsolute(relativeEnum);
+    const requireMovableImages = () => {
+      if (enumInImages && fs.lstatSync(targetImagesDir, { throwIfNoEntry: false })?.isSymbolicLink()) {
+        throw new Error(tr('Packed export cannot safely publish an enum inside a linked images folder: {path}. Choose another enum path or replace the link with a regular directory.', { path: targetImagesDir }));
+      }
+    };
+    requireMovableImages();
 
     // ── 1. 只处理有标注的图片（无标注的原图不放入 assets） ──
     const annotatedImages = sourceData.images.filter(
@@ -272,6 +282,7 @@ export class TemplateAssetData extends CocoAnnotationData {
     const stagedImagesDir = path.join(stagingRoot, 'images');
     let enumStagingRoot: string | undefined;
     let enumWorkspace: string | undefined;
+    let protectedEnum: TemplateFileMove | undefined;
     let preserveStaging = false;
     try {
     fs.mkdirSync(stagedImagesDir);
@@ -364,7 +375,6 @@ export class TemplateAssetData extends CocoAnnotationData {
     fs.writeFileSync(stagedCoco, JSON.stringify(croppedCoco, null, 2), 'utf-8');
 
     let stagedEnum: string | undefined;
-    const enumInImages = enumFile !== undefined && isPathInsideRoot(targetImagesDir, enumFile);
     if (enumFile) {
       const labels = croppedCoco.categories.map(c => c.name).sort();
       if (!enumInImages) {
@@ -374,13 +384,11 @@ export class TemplateAssetData extends CocoAnnotationData {
         enumStagingRoot = fs.mkdtempSync(path.join(enumParent, '.ok-toolkit-enum-'));
       }
       stagedEnum = enumInImages
-        ? path.join(stagedImagesDir, path.relative(targetImagesDir, enumFile))
+        ? path.join(stagedImagesDir, relativeEnum!)
         : path.join(enumStagingRoot!, 'new', path.basename(enumFile));
       this.generateLabelEnum(stagedEnum, labels, folderUri, enumFile, approvedEnumClassName);
     }
     const installedNestedEnumRevision = enumInImages && stagedEnum ? readTemplateFileRevision(stagedEnum) : undefined;
-    await beforeCommit?.();
-    if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
     if (enumFile && originalEnumRevision) requireEnumRevision(enumFile, originalEnumRevision);
 
     // 逐项保留旧产物，失败时按相反顺序恢复。提交开始后不再响应取消。
@@ -393,9 +401,18 @@ export class TemplateAssetData extends CocoAnnotationData {
       const backup = path.join(enumStagingRoot!, 'old', path.basename(enumFile));
       enumWorkspace = prepareTemplateFileWorkspace(path.dirname(enumFile));
       if (originalEnumRevision!.exists) probeTemplateFileRestoration(enumFile, enumWorkspace);
-      moves.push({ destination: enumFile, staged: stagedEnum, backup, hadOriginal: false, installed: false,
-        protectedFile: { destination: enumFile, staged: stagedEnum, backup, expected: originalEnumRevision!, changed: () => enumRevisionChanged(enumFile) } });
+      protectedEnum = { destination: enumFile, staged: stagedEnum, backup, expected: originalEnumRevision!, changed: () => enumRevisionChanged(enumFile) };
+      prepareTemplateFileMove(protectedEnum, enumWorkspace);
+      moves.push({ destination: enumFile, staged: stagedEnum, backup, hadOriginal: false, installed: false, protectedFile: protectedEnum });
     }
+    for (const move of moves) {
+      fs.mkdirSync(path.dirname(move.destination), { recursive: true });
+      fs.mkdirSync(path.dirname(move.backup), { recursive: true });
+    }
+    await beforeCommit?.();
+    if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
+    requireMovableImages();
+    if (enumFile && originalEnumRevision) requireTemplateFileMetadata(enumFile, originalEnumRevision, () => enumRevisionChanged(enumFile));
     try {
       for (const move of moves) {
         if (move.protectedFile) {
@@ -403,16 +420,11 @@ export class TemplateAssetData extends CocoAnnotationData {
           continue;
         }
         const movingEnumDirectory = enumInImages && move.destination === targetImagesDir;
-        if (movingEnumDirectory) requireEnumRevision(enumFile!, originalEnumRevision!);
-        fs.mkdirSync(path.dirname(move.destination), { recursive: true });
+        if (movingEnumDirectory) requireTemplateFileMetadata(enumFile!, originalEnumRevision!, () => enumRevisionChanged(enumFile!));
         if (fs.existsSync(move.destination)) {
-          fs.mkdirSync(path.dirname(move.backup), { recursive: true });
           fs.renameSync(move.destination, move.backup);
           move.hadOriginal = true;
-          if (movingEnumDirectory && !sameTemplateFileRevision(
-            readTemplateFileRevision(path.join(move.backup, path.relative(targetImagesDir, enumFile!))), originalEnumRevision!)) {
-            throw enumRevisionChanged(enumFile!);
-          }
+          if (movingEnumDirectory) requireTemplateFileRevision(path.join(move.backup, relativeEnum!), originalEnumRevision!, () => enumRevisionChanged(enumFile!));
         }
         fs.renameSync(move.staged, move.destination);
         move.installed = true;
@@ -427,10 +439,10 @@ export class TemplateAssetData extends CocoAnnotationData {
           }
           if (move.installed) {
             fs.renameSync(move.destination, move.staged);
-            if (enumInImages && move.destination === targetImagesDir && !sameTemplateFileRevision(
-              readTemplateFileRevision(stagedEnum!), installedNestedEnumRevision!)) throw enumRevisionChanged(enumFile!);
           }
           if (move.hadOriginal) fs.renameSync(move.backup, move.destination);
+          if (move.installed && enumInImages && move.destination === targetImagesDir && !sameTemplateFileRevision(
+            readTemplateFileRevision(stagedEnum!), installedNestedEnumRevision!)) throw enumRevisionChanged(enumFile!);
         } catch (rollbackError) {
           rollbackErrors.push(String(rollbackError));
         }
@@ -446,12 +458,13 @@ export class TemplateAssetData extends CocoAnnotationData {
     for (const move of moves) {
       if (move.protectedFile?.hadOriginal) enumBackups.push({ file: move.backup, expected: move.protectedFile.expected });
       if (enumInImages && move.destination === targetImagesDir && move.hadOriginal) {
-        enumBackups.push({ file: path.join(move.backup, path.relative(targetImagesDir, enumFile!)), expected: originalEnumRevision! });
+        enumBackups.push({ file: path.join(move.backup, relativeEnum!), expected: originalEnumRevision! });
       }
     }
     try { verifyTemplateBackups(enumBackups, [stagingRoot, enumStagingRoot, enumWorkspace].filter((value): value is string => value !== undefined)); }
     catch (error) { preserveStaging = true; throw error; }
     } finally {
+      if (protectedEnum) discardPreparedTemplateFile(protectedEnum);
       // 回滚不完整时保留旧产物备份，供人工恢复。
       if (!preserveStaging) {
         try { fs.rmSync(stagingRoot, { recursive: true, force: true }); } catch { /* 清理失败不改变提交结果 */ }
