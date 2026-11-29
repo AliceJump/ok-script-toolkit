@@ -181,6 +181,42 @@ const run = (async () => {
     assert.deepStrictEqual(Array.from(unknown.featurePaths.splitFeatureRelPaths(rootA)), ['ok_tasks/assets/templates']);
   } finally { unknown.dispose(); }
 
+  for (const failure of ['empty-result', 'rejection']) {
+    const failed = harness();
+    try {
+      const initial = failed.featurePaths.refreshCocoFeaturePath(rootA);
+      assert.strictEqual(failed.featurePaths.splitFeatureFolders(rootA).main, path.join(rootA, 'assets/templates'),
+        'initial pending state retains its existing default until a probe actually completes');
+      failed.requests[0].resolve({ cocoFeatureJson: 'data/coco.json', templateFolder: 'runtime/crops', templateFolderDeclared: true });
+      await initial;
+      await settle();
+      assert.strictEqual(failed.featurePaths.splitFeatureFolders(rootA).main, path.join(rootA, 'runtime/crops'));
+      failed.watchers.at(-1).change({ fsPath: path.join(rootA, 'config.py') });
+      const pending = failed.featurePaths.refreshCocoFeaturePath(rootA);
+      assert.strictEqual(failed.featurePaths.splitFeatureFolders(rootA).main, path.join(rootA, 'runtime/crops'),
+        'a pending refresh does not replace the last completed configuration');
+      if (failure === 'empty-result') failed.requests[1].resolve(undefined);
+      else failed.requests[1].reject(new Error('probe process failed'));
+      await pending;
+      failed.runImmediateTimers();
+      const folders = failed.featurePaths.splitFeatureFolders(rootA);
+      assert.strictEqual(folders.main, undefined, `${failure}: a failed probe must not load the default main Split directory`);
+      assert.strictEqual(folders.mainResolved, false, `${failure}: the runtime consumer receives an explicit diagnostic state`);
+      assert.strictEqual(folders.custom, path.join(rootA, 'ok_tasks/assets/templates'));
+      assert.deepStrictEqual(Array.from(failed.featurePaths.cocoFeatureRelPaths(rootA)),
+        ['assets/coco_annotations.json', 'ok_tasks/assets/coco_annotations.json'], 'COCO fallback candidates remain available');
+      assert.deepStrictEqual(Array.from(failed.featurePaths.splitFeatureRelPaths(rootA)), ['ok_tasks/assets/templates']);
+      assert(!failed.watchers.at(-1).pattern.pattern.includes('runtime/crops/*'), 'a failed refresh removes the obsolete main Split watcher');
+
+      const recovery = failed.featurePaths.refreshCocoFeaturePath(rootA);
+      failed.requests[2].resolve({});
+      await recovery;
+      const recovered = failed.featurePaths.splitFeatureFolders(rootA);
+      assert.strictEqual(recovered.main, path.join(rootA, 'assets/templates'), 'successful omission restores the framework default');
+      assert.strictEqual(recovered.mainResolved, true, 'a successful legacy response may omit the resolved field');
+    } finally { failed.dispose(); }
+  }
+
   const current = harness();
   try {
     const pendingA = current.featurePaths.refreshCocoFeaturePath(rootA);

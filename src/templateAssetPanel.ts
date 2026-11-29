@@ -751,19 +751,23 @@ class AssetGalleryController {
       }
       return publishPositionsByFormat(plan.root, directory, plan.format, options, checkOutputs, prepared);
     };
+    const confirmedManualFiles = new Set(plan.options.confirmedManualFiles ?? []);
     let result = await publish(plan.options);
     if (!result) return false;
-    if (!result.ok && result.errors.includes('manual') && result.protectedFiles?.length) {
-      const names = result.protectedFiles.map(file => path.relative(plan.root, file)).join('\n');
+    while (!result.ok && result.errors.includes('manual') && result.protectedFiles?.length) {
+      const unconfirmedFiles = result.protectedFiles.filter(file => !confirmedManualFiles.has(file));
+      if (!unconfirmedFiles.length) break;
+      const names = unconfirmedFiles.map(file => path.relative(plan.root, file)).join('\n');
       const overwrite = await vscode.window.showWarningMessage(
         tr('These existing files require explicit overwrite confirmation:\n{files}', { files: names }),
         { modal: true },
         tr('Overwrite'),
       );
       if (overwrite !== tr('Overwrite')) return false;
+      for (const file of unconfirmedFiles) confirmedManualFiles.add(file);
       result = await publish({
         ...plan.options,
-        overwriteManual: true,
+        confirmedManualFiles: [...confirmedManualFiles],
       });
       if (!result) return false;
     }

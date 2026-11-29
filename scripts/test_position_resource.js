@@ -391,6 +391,55 @@ for (const changedName of ['ScreenRatio.py', 'PositionMap.py']) for (const initi
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }
 
+for (const confirmedName of ['ScreenRatio.py', 'PositionMap.py']) {
+  const { root, directory } = makePublishFixture();
+  const outputDir = path.join(root, 'confirmed-python');
+  const confirmedFile = path.join(outputDir, confirmedName);
+  const sibling = path.join(outputDir, confirmedName === 'ScreenRatio.py' ? 'PositionMap.py' : 'ScreenRatio.py');
+  const confirmedText = '# confirmed handwritten file\n', siblingText = '# new unconfirmed sibling\n';
+  const options = { rect: true, point: true, jsonTarget: 'unused.json', pythonTargetDir: 'confirmed-python',
+    confirmedManualFiles: [confirmedFile] };
+  try {
+    fs.mkdirSync(outputDir);
+    fs.writeFileSync(confirmedFile, confirmedText);
+    let gates = 0;
+    const blocked = publishStore.publishPositionsByFormat(root, directory, 'python', options, () => {
+      gates++;
+      fs.writeFileSync(sibling, siblingText);
+      return true;
+    });
+    assert.strictEqual(gates, 1, 'the approved file does not prevent reaching the final gate');
+    assert.strictEqual(blocked.ok, false);
+    assert.deepStrictEqual(blocked.errors, ['manual']);
+    assert.deepStrictEqual(blocked.protectedFiles, [sibling], 'the final scan reports only unconfirmed conflicts');
+    assert.strictEqual(fs.readFileSync(confirmedFile, 'utf8'), confirmedText);
+    assert.strictEqual(fs.readFileSync(sibling, 'utf8'), siblingText);
+    const allowed = publishStore.publishPositionsByFormat(root, directory, 'python', {
+      ...options, confirmedManualFiles: [confirmedFile, sibling],
+    });
+    assert.strictEqual(allowed.ok, true, 'confirmations accumulate across retries');
+    assert(fs.readFileSync(confirmedFile, 'utf8').startsWith(publishStore.GENERATED_MARKER));
+    assert(fs.readFileSync(sibling, 'utf8').startsWith(publishStore.GENERATED_MARKER));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}
+
+{
+  const { root, directory } = makePublishFixture();
+  try {
+    const result = publishStore.publishPositionsByFormat(root, directory, 'python', {
+      rect: true, point: true, jsonTarget: 'unused.json', pythonTargetDir: 'explicit-python', overwriteManual: true,
+    }, files => {
+      for (const file of files) {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, '# handwritten file created by the final gate\n');
+      }
+      return true;
+    });
+    assert.strictEqual(result.ok, true, 'direct explicit boolean approval retains its broad overwrite contract');
+    for (const file of result.files) assert(fs.readFileSync(file, 'utf8').startsWith(publishStore.GENERATED_MARKER));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}
+
 // The only user-facing Publish entry is in the original-image/annotation panel.
 // It must expose all three resource types as a multi-select; Resource Preview is preview-only.
 {

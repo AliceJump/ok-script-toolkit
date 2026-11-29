@@ -28,6 +28,8 @@ export interface PositionPublishOptions extends PositionResourceSelection {
   jsonTarget: string;
   pythonTargetDir: string;
   overwriteManual?: boolean;
+  /** Interactive approval is limited to these displayed absolute paths; omission retains the boolean API. */
+  confirmedManualFiles?: readonly string[];
 }
 
 export interface PositionPublishResult {
@@ -231,17 +233,19 @@ export function publishPositionJson(
   overwriteExisting = false,
   beforeWrite?: (files: readonly string[]) => boolean,
   prepared?: PositionRuntimeSnapshot,
+  confirmedManualFiles?: readonly string[],
 ): PositionPublishResult {
   const projected = prepared ?? collectPositionRuntime(root, directory, selection);
   if (projected.errors.length) return { ok: false, errors: projected.errors, files: [] };
   if (!projected.file.positions.length) return { ok: false, errors: ['empty'], files: [] };
   const target = ensureInsideRoot(root, relativeTarget);
   if (!target) return { ok: false, errors: ['target'], files: [] };
-  if (positionJsonRequiresOverwriteConfirmation(relativeTarget, fs.existsSync(target)) && !overwriteExisting) {
+  const overwriteConfirmed = confirmedManualFiles?.includes(target) ?? overwriteExisting;
+  if (positionJsonRequiresOverwriteConfirmation(relativeTarget, fs.existsSync(target)) && !overwriteConfirmed) {
     return { ok: false, errors: ['manual'], files: [], protectedFiles: [target] };
   }
   if (beforeWrite && !beforeWrite([target])) return { ok: false, errors: ['target'], files: [] };
-  if (positionJsonRequiresOverwriteConfirmation(relativeTarget, fs.existsSync(target)) && !overwriteExisting) {
+  if (positionJsonRequiresOverwriteConfirmation(relativeTarget, fs.existsSync(target)) && !overwriteConfirmed) {
     return { ok: false, errors: ['manual'], files: [], protectedFiles: [target] };
   }
   try {
@@ -260,6 +264,7 @@ export function publishPositionPython(
   overwriteManual = false,
   beforeWrite?: (files: readonly string[]) => boolean,
   prepared?: PositionRuntimeSnapshot,
+  confirmedManualFiles?: readonly string[],
 ): PositionPublishResult {
   const projected = prepared ?? collectPositionRuntime(root, directory, selection);
   if (projected.errors.length) return { ok: false, errors: projected.errors, files: [] };
@@ -269,13 +274,16 @@ export function publishPositionPython(
   const ratioFile = ensureInsideRoot(root, path.join(relativeTargetDir, 'ScreenRatio.py'));
   const mapFile = ensureInsideRoot(root, path.join(relativeTargetDir, 'PositionMap.py'));
   if (!ratioFile || !mapFile) return { ok: false, errors: ['target'], files: [] };
-  const protectedFiles = [ratioFile, mapFile].filter(file => !isGeneratedPython(file));
-  if (protectedFiles.length && !overwriteManual) {
+  const approvedFiles = confirmedManualFiles === undefined ? undefined : new Set(confirmedManualFiles);
+  const unconfirmedFiles = () => [ratioFile, mapFile].filter(file =>
+    !isGeneratedPython(file) && !(approvedFiles?.has(file) ?? overwriteManual));
+  const protectedFiles = unconfirmedFiles();
+  if (protectedFiles.length) {
     return { ok: false, errors: ['manual'], files: [], protectedFiles };
   }
   if (beforeWrite && !beforeWrite([ratioFile, mapFile])) return { ok: false, errors: ['target'], files: [] };
-  const currentProtectedFiles = [ratioFile, mapFile].filter(file => !isGeneratedPython(file));
-  if (currentProtectedFiles.length && !overwriteManual) {
+  const currentProtectedFiles = unconfirmedFiles();
+  if (currentProtectedFiles.length) {
     return { ok: false, errors: ['manual'], files: [], protectedFiles: currentProtectedFiles };
   }
 
@@ -309,6 +317,6 @@ export function publishPositionsByFormat(
 ): PositionPublishResult {
   const selection = { rect: options.rect, point: options.point };
   return format === 'python'
-    ? publishPositionPython(root, directory, selection, options.pythonTargetDir, options.overwriteManual ?? false, beforeWrite, prepared)
-    : publishPositionJson(root, directory, selection, options.jsonTarget, options.overwriteManual ?? false, beforeWrite, prepared);
+    ? publishPositionPython(root, directory, selection, options.pythonTargetDir, options.overwriteManual ?? false, beforeWrite, prepared, options.confirmedManualFiles)
+    : publishPositionJson(root, directory, selection, options.jsonTarget, options.overwriteManual ?? false, beforeWrite, prepared, options.confirmedManualFiles);
 }

@@ -625,7 +625,7 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
     };
     state.positionPublish = (root, _directory, _format, options) => {
       attempts.push(options);
-      if (phase.startsWith('manual-') && !options.overwriteManual)
+      if (phase.startsWith('manual-') && !options.overwriteManual && !options.confirmedManualFiles?.includes(path.join(project, 'positions.json')))
         return { ok: false, errors: ['manual'], files: [], protectedFiles: [path.join(project, 'positions.json')] };
       positionWrites.push(root);
       if (phase === 'after-position-root') joint.data.root = combinedOther;
@@ -804,8 +804,108 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
     clearDirectory(path.join(project, relative));
   }
 
+  const confirmationScenarios = ['collect', 'probe', 'before-write'].map(phase => ({ phase, combined: true }));
+  confirmationScenarios.push({ phase: 'collect', combined: false });
+  for (const { phase, combined } of confirmationScenarios) for (const confirmSibling of [false, true]) {
+    reset();
+    const joint = controller();
+    const relative = `position-confirmation-${phase}-${combined}-${confirmSibling}`;
+    const directory = path.join(project, relative);
+    const ratioFile = path.join(directory, 'ScreenRatio.py');
+    const mapFile = path.join(directory, 'PositionMap.py');
+    const ratioText = '# handwritten ratio\n', mapText = '# newly handwritten map\n';
+    fs.mkdirSync(directory);
+    fs.writeFileSync(ratioFile, ratioText);
+    try {
+      const positionPlan = { root: project, format: 'python',
+        options: { rect: false, point: true, jsonTarget: 'unused.json', pythonTargetDir: relative } };
+      if (combined) {
+        const template = await prepare();
+        joint.prepareTemplatePublish = async () => template;
+        joint.preparePositionPublish = async () => positionPlan;
+      }
+      let collects = 0, attempts = 0, confirmations = 0;
+      state.positionCollect = () => {
+        collects++;
+        if (phase === 'collect' && collects === 2) fs.writeFileSync(mapFile, mapText);
+      };
+      state.probeHook = () => {
+        if (phase === 'probe' && collects === 2) fs.writeFileSync(mapFile, mapText);
+      };
+      state.positionPublish = (...args) => {
+        attempts++;
+        if (phase === 'before-write' && attempts === 2) {
+          const guard = args[4];
+          args[4] = files => { fs.writeFileSync(mapFile, mapText); return guard(files); };
+        }
+        return realPositionStore.publishPositionsByFormat(...args);
+      };
+      state.warningHook = (message, options, action) => {
+        if (!options?.modal) return undefined;
+        confirmations++;
+        assert.strictEqual(action, 'Overwrite');
+        assert.strictEqual(fs.readFileSync(ratioFile, 'utf8'), ratioText, 'no output is written before all conflicts are approved');
+        if (confirmations === 1) {
+          assert(message.includes('ScreenRatio.py'));
+          assert(!message.includes('PositionMap.py'), 'the first confirmation authorizes only the conflict actually shown');
+          assert.strictEqual(fs.existsSync(mapFile), false);
+          return action;
+        }
+        assert.strictEqual(confirmations, 2);
+        assert(message.includes('PositionMap.py'));
+        assert(!message.includes('ScreenRatio.py'), 'a prior confirmation is retained without asking again');
+        assert.strictEqual(fs.readFileSync(mapFile, 'utf8'), mapText);
+        return confirmSibling ? action : undefined;
+      };
+      if (combined) await methods.handlePublish.call(joint);
+      else assert.strictEqual(await methods.executePositionPublish.call(joint, positionPlan), confirmSibling);
+      assert.strictEqual(confirmations, 2, `${phase}: a new sibling conflict requires its own confirmation`);
+      assert.strictEqual(attempts, confirmSibling ? 3 : 2);
+      assert.strictEqual(collects, attempts, 'each attempt uses one fresh collection');
+      assert.strictEqual(state.writes.length, confirmSibling && combined ? 1 : 0);
+      assert.strictEqual(state.commits.length, confirmSibling && combined ? 1 : 0);
+      if (confirmSibling) {
+        assert(fs.readFileSync(ratioFile, 'utf8').startsWith(realPositionStore.GENERATED_MARKER));
+        assert(fs.readFileSync(mapFile, 'utf8').startsWith(realPositionStore.GENERATED_MARKER));
+      } else {
+        assert.strictEqual(fs.readFileSync(ratioFile, 'utf8'), ratioText);
+        assert.strictEqual(fs.readFileSync(mapFile, 'utf8'), mapText);
+        assert(!state.notices.some(message => message.startsWith('Published positions:')));
+      }
+    } finally { clearDirectory(directory); }
+  }
+
+  {
+    reset();
+    const joint = controller();
+    const template = await prepare();
+    joint.prepareTemplatePublish = async () => template;
+    joint.preparePositionPublish = async () => ({ root: project, format: 'python',
+      options: { rect: false, point: true, jsonTarget: 'unused.json', pythonTargetDir: 'unchanged-conflict' } });
+    let attempts = 0, confirmations = 0;
+    state.positionPublish = () => {
+      attempts++;
+      return { ok: false, errors: ['manual'], files: [], protectedFiles: [path.join(project, 'unchanged-conflict/ScreenRatio.py')] };
+    };
+    state.warningHook = (_message, options, action) => {
+      if (!options?.modal) return undefined;
+      confirmations++;
+      assert.strictEqual(confirmations, 1, 'an unchanged conflict must not reopen an empty approval loop');
+      return action;
+    };
+    await methods.handlePublish.call(joint);
+    assert.strictEqual(attempts, 2);
+    assert.strictEqual(confirmations, 1);
+    assert.strictEqual(state.writes.length, 0);
+    assert.strictEqual(state.commits.length, 0);
+    assert(state.errors.some(message => message === 'Could not publish positions: manual'));
+    assert(!state.notices.some(message => message.startsWith('Published positions:')));
+  }
+
+  const retargetScenarios = ['probe', 'collect', 'post-collect-probe', 'physical-ancestor']
+    .flatMap(phase => [{ phase, failRetarget: false }, { phase, failRetarget: true }]);
   for (const format of ['json', 'python']) {
-    for (const phase of ['probe', 'collect', 'post-collect-probe', 'physical-ancestor']) {
+    for (const { phase, failRetarget } of retargetScenarios) {
       reset();
       const joint = controller();
       const initialOutput = path.join(project, 'position-reviewed');
@@ -820,17 +920,24 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
         joint.prepareTemplatePublish = async () => template;
         joint.preparePositionPublish = async () => ({ root: project, format,
           options: { rect: false, point: true, jsonTarget: 'position-output-alias/positions.json', pythonTargetDir: 'position-output-alias' } });
-        let changed = false, ancestorRenamed = false;
+        let changed = false, ancestorRenamed = false, retargetError;
         const retarget = () => {
           if (changed) return;
           changed = true;
-          if (phase === 'physical-ancestor') {
-            fs.renameSync(initialOutput, initialOutput + '-old');
-            ancestorRenamed = true;
-            fs.symlinkSync(defaultSplit, initialOutput, 'junction');
-          } else {
-            fs.unlinkSync(outputAlias);
-            fs.symlinkSync(defaultSplit, outputAlias, 'junction');
+          try {
+            if (phase === 'physical-ancestor') {
+              fs.renameSync(initialOutput, initialOutput + '-old');
+              ancestorRenamed = true;
+              if (failRetarget) fs.writeFileSync(initialOutput, 'occupy the replacement entry');
+              fs.symlinkSync(defaultSplit, initialOutput, 'junction');
+            } else {
+              fs.unlinkSync(outputAlias);
+              if (failRetarget) fs.writeFileSync(outputAlias, 'occupy the replacement entry');
+              fs.symlinkSync(defaultSplit, outputAlias, 'junction');
+            }
+          } catch (error) {
+            retargetError = error;
+            throw error;
           }
         };
         if (phase === 'probe') state.probeHook = retarget;
@@ -841,8 +948,10 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
         }
         else state.positionCollect = retarget;
         state.positionPublish = (...args) => realPositionStore.publishPositionsByFormat(...args);
-        await withFixtureCleanup(async () => {
+        const attempt = withFixtureCleanup(async () => {
           await methods.handlePublish.call(joint);
+          // The controller reports probe failures through its UI; retain the fixture's original error.
+          if (retargetError !== undefined) throw retargetError;
           assert(changed);
           assert.strictEqual(state.writes.length, 0, `${format}/${phase}: templates stop after an output is retargeted`);
           assert.deepStrictEqual(fs.readdirSync(defaultSplit), [], `${format}/${phase}: no Position file enters the Split source`);
@@ -853,6 +962,21 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
             fs.renameSync(initialOutput + '-old', initialOutput);
           }
         });
+        if (failRetarget) {
+          await assert.rejects(attempt, error => {
+            assert.strictEqual(error, retargetError, `${format}/${phase}: preserve the exact junction creation error`);
+            assert.strictEqual(error.code, 'EEXIST');
+            return true;
+          });
+          if (phase === 'probe' || phase === 'post-collect-probe') {
+            assert(state.errors.some(message => message.includes(retargetError.message)), 'the controller reports the probe error before the fixture rethrows it');
+          }
+          assert.strictEqual(fs.existsSync(outputAlias), false, 'failed retargeting still removes its replacement entry');
+          assert(fs.statSync(initialOutput).isDirectory(), 'cleanup restores the original directory after a successful rename');
+          assert.strictEqual(fs.existsSync(initialOutput + '-old'), false);
+          assert.strictEqual(state.writes.length, 0);
+          assert.deepStrictEqual(fs.readdirSync(defaultSplit), []);
+        } else await attempt;
       }
       clearDirectory(initialOutput);
       clearDirectory(defaultSplit);
@@ -1013,7 +1137,8 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
   jointReserved.preparePositionPublish = async () => ({ root: project, format: 'json', options: { rect: false, point: true, jsonTarget: 'src/scene/positions.json', pythonTargetDir: 'src/scene' } });
   let confirmPositions, positionWritten = 0;
   state.positionPublish = (_root, _directory, _format, options) => {
-    if (!options.overwriteManual) return { ok: false, errors: ['manual'], files: [], protectedFiles: [path.join(project, 'src/scene/positions.json')] };
+    if (!options.overwriteManual && !options.confirmedManualFiles?.includes(path.join(project, 'src/scene/positions.json')))
+      return { ok: false, errors: ['manual'], files: [], protectedFiles: [path.join(project, 'src/scene/positions.json')] };
     positionWritten++;
     return { ok: true, errors: [], files: [path.join(project, 'src/scene/positions.json')] };
   };
