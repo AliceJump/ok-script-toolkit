@@ -93,6 +93,11 @@ function templatePublishResourceKey(file: string): string {
   return process.platform === 'win32' ? physical.toLowerCase() : physical;
 }
 
+function templatePublishResourcesOverlap(left: string, right: string): boolean {
+  return [path.relative(left, right), path.relative(right, left)].some(relative =>
+    relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`)));
+}
+
 /**
  * 扫项目里的 `.py`，找出**按旧类名 import** 的文件（相对项目根）。
  *
@@ -671,7 +676,7 @@ class AssetGalleryController {
       const enumFile = plan.generateEnum
         ? path.resolve(plan.projectRoot, plan.absEnumPath || path.join(plan.targetFolder, 'LabelEnum.py')) : undefined;
       const resources = [...new Set([plan.targetFolder, ...(enumFile ? [enumFile] : [])].map(templatePublishResourceKey))].sort();
-      const busy = resources.find(resource => publishingTemplateResources.has(resource));
+      const busy = resources.find(resource => [...publishingTemplateResources].some(held => templatePublishResourcesOverlap(resource, held)));
       if (busy) {
         void vscode.window.showWarningMessage(tr('Templates are already being published to {path}. Wait for that export to finish.', { path: busy }));
         return false;

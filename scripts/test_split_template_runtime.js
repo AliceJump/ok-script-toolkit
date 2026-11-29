@@ -92,6 +92,7 @@ try {
   const original = findRuntimeTemplateSource(root, 'button', button.imagePath);
   assert.strictEqual(original.imagePath, mainSource);
   assert.strictEqual(original.sourceRoot, root);
+  assert.strictEqual(original.sourceCocoPath, mainAuthoring);
   assert.deepStrictEqual(plain(original.bbox), [10, 20, 4, 6], 'original preview retains Python-rounded source endpoints');
   assert.deepStrictEqual(plain(findOkTemplateCocoEntry(root, 'button').bbox), [11, 21, 4, 5],
     'legacy original lookup keeps per-component Math.round instead of Python-rounded endpoints');
@@ -224,6 +225,31 @@ try {
   assert.deepStrictEqual(plain(findOkTemplateCocoEntry(root, 'button').bbox), [11, 21, 4, 5],
     'packed reverse lookup keeps the first matching annotation when later same-name rows differ');
   fs.writeFileSync(mainAuthoring, sourceBytes);
+
+  const customAuthoringBytes = fs.readFileSync(customAuthoring, 'utf8');
+  writeCoco(customAuthoring, '../../ok_templates/original.png', ['button'], [10.5, 20.5, 4, 5]);
+  assert.strictEqual(findRuntimeTemplateSource(root, 'button', mainSplit), undefined,
+    'two authoring COCO files sharing an image, box, name and ID are still distinct editable sources');
+  writeCoco(customAuthoring, '../../ok_templates/original.png', ['button'], [40, 30, 6, 7]);
+  const sharedImageSource = findRuntimeTemplateSource(root, 'button', customSplit);
+  assert.strictEqual(sharedImageSource.imagePath, mainSource);
+  assert.strictEqual(sharedImageSource.sourceRoot, customRoot);
+  assert.strictEqual(sharedImageSource.sourceCocoPath, customAuthoring,
+    'geometry may select a custom COCO record without transferring its ID to the main authoring file');
+  fs.writeFileSync(customAuthoring, customAuthoringBytes);
+  if (process.platform !== 'win32') {
+    const authoringFolder = path.dirname(customAuthoring);
+    const backupFolder = authoringFolder + '-saved';
+    fs.renameSync(authoringFolder, backupFolder);
+    try {
+      fs.symlinkSync(path.dirname(mainAuthoring), authoringFolder, 'dir');
+      assert.strictEqual(findRuntimeTemplateSource(root, 'button', mainSplit).sourceCocoPath, mainAuthoring,
+        'two path aliases of one physical authoring file still represent one source');
+    } finally {
+      fs.unlinkSync(authoringFolder);
+      fs.renameSync(backupFolder, authoringFolder);
+    }
+  }
 
   writeCoco(customAuthoring, 'custom.png', ['button', 'custom_only'], [10.5, 20.5, 4, 5]);
   assert.strictEqual(findRuntimeTemplateSource(root, 'button', mainSplit), undefined,

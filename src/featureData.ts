@@ -221,6 +221,7 @@ export interface OkTemplateCocoEntry {
   imagePath: string; // ok_templates 下的原图绝对路径
   bbox: [number, number, number, number]; // [x, y, w, h] — ok_templates COCO 中的标注坐标
   sourceRoot: string;
+  sourceCocoPath: string;
   annotationId?: number;
 }
 
@@ -288,7 +289,7 @@ function getOkTemplateCocoIndex(rootDir: string, includeCustom: boolean, splitGe
           : [bx, by, bw, bh].map(Math.round);
         if ((splitGeometry && (x < 0 || y < 0)) || w <= 0 || h <= 0) continue;
         const entries = byName.get(name) ?? [];
-        entries.push({ imagePath, bbox: [x, y, w, h], sourceRoot,
+        entries.push({ imagePath, bbox: [x, y, w, h], sourceRoot, sourceCocoPath: cocoPath,
           annotationId: Number.isInteger(ann.id) ? ann.id : undefined });
         byName.set(name, entries);
       }
@@ -341,7 +342,9 @@ export function findRuntimeTemplateSource(
   const candidates = (getOkTemplateCocoIndex(rootDir, true, true).get(name) ?? []).filter(entry => {
     try {
       if (!fs.statSync(entry.imagePath).isFile()) return false;
-      const key = JSON.stringify([fs.realpathSync(entry.imagePath), entry.bbox]);
+      // Sharing pixels and a box does not make rows from different COCO files
+      // the same editable source. Only aliases of one authoring file can collapse.
+      const key = JSON.stringify([fs.realpathSync(entry.sourceCocoPath), fs.realpathSync(entry.imagePath), entry.bbox]);
       if (seen.has(key)) return false;
       seen.add(key);
       return true;

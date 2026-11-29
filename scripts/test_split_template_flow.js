@@ -262,6 +262,39 @@ function assertOneProbe() { assert.deepStrictEqual(state.probes, [[project, 'pro
     assert.strictEqual(await execute(plan), true, 'cancellation releases the lock');
   }
 
+  for (const parentFirst of [true, false]) {
+    reset();
+    const base = await prepare();
+    const packed = { ...base, format: 'packed', absEnumPath: path.join(project, 'packed/Labels.py') };
+    const split = { ...base, format: 'split', targetFolder: path.join(project, 'ok_tasks/assets'), targetLabel: 'ok_tasks/assets',
+      absEnumPath: path.join(project, 'assets/images/NestedLabels.py') };
+    const owner = parentFirst ? packed : split;
+    const contender = parentFirst ? split : packed;
+    let failSave;
+    state.save = target => target === owner.targetFolder ? new Promise((_, reject) => { failSave = reject; }) : Promise.resolve();
+    const first = execute(owner);
+    assert.strictEqual(typeof failSave, 'function');
+    try {
+      assert.strictEqual(await methods.executeTemplatePublish.call(controller(), contender), false,
+        'an output directory and another export\'s nested enum conflict in either acquisition order');
+      assert.strictEqual(state.writes.length, 1, 'the overlapping publication must fail before saving');
+      const independent = parentFirst
+        ? { ...split, absEnumPath: path.join(project, 'independent/Labels.py') }
+        : { ...packed, targetFolder: path.join(project, 'assets2'), targetLabel: 'assets2' };
+      assert.strictEqual(await methods.executeTemplatePublish.call(controller(), independent), true,
+        'a rejected resource group leaves no partial target or enum lock');
+      assert.strictEqual(await methods.executeTemplatePublish.call(controller(), {
+        ...split, targetFolder: path.join(project, 'assets2'), targetLabel: 'assets2', absEnumPath: path.join(project, 'assets2/Labels.py'),
+      }), true, 'similar path prefixes are not ancestors and remain independent');
+    } finally {
+      failSave(new Error('injected ancestor export failure'));
+      assert.strictEqual(await first, false);
+    }
+    state.save = undefined;
+    assert.strictEqual(await execute(contender), true, 'owner failure releases overlapping target and enum resources');
+    assert.strictEqual(await execute(owner), true, 'the failed owner can publish again');
+  }
+
   reset({ cancelFormat: true });
   assert.strictEqual(await prepare(), undefined);
   assert.strictEqual(state.picks, 1);
