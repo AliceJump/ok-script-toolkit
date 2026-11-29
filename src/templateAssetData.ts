@@ -16,8 +16,8 @@ import { CocoAnnotationData, CocoData, CocoImage, CocoAnnotation, filenameKey, r
 import { AUTHORING_FILE_NAME, parseBoxCoco } from './boxResourcePure';
 import { exportSplitTemplates, SplitTemplateExportCancelledError } from './splitTemplateExport';
 import { TemplateExportFormat } from './splitTemplateFormat';
-import { enumRevisionChanged, readTemplateFileRevision, requireEnumRevision, requireTemplateFileMetadata, requireTemplateFileRevision, sameTemplateFileRevision, TemplateFileRevision } from './templateFileRevision';
-import { commitTemplateFile, discardPreparedTemplateFile, prepareTemplateFileMove, prepareTemplateFileWorkspace, probeTemplateFileRestoration, resolveTemplatePhysicalPath, rollbackTemplateFile, TemplateFileMove, verifyTemplateBackups } from './templateFileTransaction';
+import { enumRevisionChanged, readTemplateFileRevision, requireEnumRevision, requireTemplateFileMetadata, requireTemplateFileRevision, TemplateFileRevision } from './templateFileRevision';
+import { commitTemplateFile, discardPreparedTemplateFile, prepareTemplateFileMove, prepareTemplateFileWorkspace, probeTemplateFileRestoration, resolveTemplatePhysicalPath, rollbackTemplateFile, templatePathLinkInside, TemplateExportRolledBackError, TemplateFileMove, TemplateRollbackCapture, verifyTemplateBackups } from './templateFileTransaction';
 export { CocoImage, CocoAnnotation, CocoCategory, CocoData, filenameKey } from './cocoAnnotationData';
 
 const COCO_JSON = 'coco_annotations.json';
@@ -173,6 +173,8 @@ export class TemplateAssetData extends CocoAnnotationData {
       if (enumInImages && fs.lstatSync(targetImagesDir, { throwIfNoEntry: false })?.isSymbolicLink()) {
         throw new Error(tr('Packed export cannot safely publish an enum inside a linked images folder: {path}. Choose another enum path or replace the link with a regular directory.', { path: targetImagesDir }));
       }
+      const movingLink = enumFile && templatePathLinkInside(enumFile, physicalImages);
+      if (movingLink) throw new Error(tr('Packed enum path depends on a link inside the images folder: {path}. Choose the actual enum path before publishing.', { path: movingLink }));
     };
     requireMovableImages();
 
@@ -388,7 +390,6 @@ export class TemplateAssetData extends CocoAnnotationData {
         : path.join(enumStagingRoot!, 'new', path.basename(enumFile));
       this.generateLabelEnum(stagedEnum, labels, folderUri, enumFile, approvedEnumClassName);
     }
-    const installedNestedEnumRevision = enumInImages && stagedEnum ? readTemplateFileRevision(stagedEnum) : undefined;
     if (enumFile && originalEnumRevision) requireEnumRevision(enumFile, originalEnumRevision);
 
     // 逐项保留旧产物，失败时按相反顺序恢复。提交开始后不再响应取消。
@@ -431,18 +432,21 @@ export class TemplateAssetData extends CocoAnnotationData {
       }
     } catch (error) {
       const rollbackErrors: string[] = [];
+      const retained: TemplateRollbackCapture[] = [];
       for (const move of [...moves].reverse()) {
         try {
           if (move.protectedFile) {
-            rollbackTemplateFile(move.protectedFile, enumWorkspace!);
+            const captured = rollbackTemplateFile(move.protectedFile, enumWorkspace!);
+            if (captured) retained.push(captured);
             continue;
           }
           if (move.installed) {
             fs.renameSync(move.destination, move.staged);
           }
           if (move.hadOriginal) fs.renameSync(move.backup, move.destination);
-          if (move.installed && enumInImages && move.destination === targetImagesDir && !sameTemplateFileRevision(
-            readTemplateFileRevision(stagedEnum!), installedNestedEnumRevision!)) throw enumRevisionChanged(enumFile!);
+          if (move.installed && enumInImages && move.destination === targetImagesDir) {
+            retained.push({ file: enumFile!, captured: stagedEnum! });
+          }
         } catch (rollbackError) {
           rollbackErrors.push(String(rollbackError));
         }
@@ -450,7 +454,11 @@ export class TemplateAssetData extends CocoAnnotationData {
       if (rollbackErrors.length) {
         preserveStaging = true;
         const backupLocations = [stagingRoot, enumStagingRoot, enumWorkspace].filter(Boolean).join(', ');
-        throw new Error(`Export failed and rollback was incomplete; backups remain at ${backupLocations}: ${rollbackErrors.join('; ')}`);
+        throw new Error(`Export failed and rollback was incomplete; backups remain at ${backupLocations}: ${[...rollbackErrors, ...retained.map(item => `${item.file} → ${item.captured}`)].join('; ')}`);
+      }
+      if (retained.length) {
+        preserveStaging = true;
+        throw new TemplateExportRolledBackError(retained, error);
       }
       throw error;
     }

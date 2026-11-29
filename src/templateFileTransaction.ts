@@ -16,8 +16,38 @@ export function resolveTemplatePhysicalPath(file: string): string {
   return path.join(fs.realpathSync(ancestor), ...suffix);
 }
 
+/** Find links in a replaced directory even when an outside alias points through them. */
+export function templatePathLinkInside(file: string, directory: string): string | undefined {
+  const absolute = path.resolve(file);
+  let current = path.parse(absolute).root;
+  const pending = absolute.slice(current.length).split(path.sep).filter(Boolean);
+  const visited = new Set<string>();
+  while (pending.length) {
+    const component = pending.shift()!;
+    if (component === '.') continue;
+    if (component === '..') { current = path.dirname(current); continue; }
+    const entry = path.join(current, component);
+    const stat = fs.lstatSync(entry, { throwIfNoEntry: false });
+    if (!stat) return undefined;
+    if (stat.isSymbolicLink()) {
+      const physicalEntry = path.join(fs.realpathSync(path.dirname(entry)), path.basename(entry));
+      const relative = path.relative(directory, physicalEntry);
+      if (relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))) return physicalEntry;
+      // Let the platform report a cycle instead of following it indefinitely ourselves.
+      if (visited.has(physicalEntry)) fs.realpathSync(entry);
+      visited.add(physicalEntry);
+      const target = fs.readlinkSync(entry);
+      const targetRoot = path.isAbsolute(target) ? path.parse(target).root : '';
+      current = targetRoot || path.dirname(entry);
+      pending.unshift(...target.slice(targetRoot.length).split(path.sep).filter(Boolean));
+    } else current = entry;
+  }
+  return undefined;
+}
+
 export interface TemplateFileMove {
   destination: string;
+  original?: string;
   staged?: string;
   backup: string;
   expected: TemplateFileRevision;
@@ -26,6 +56,16 @@ export interface TemplateFileMove {
   installed?: TemplateFileRevision;
   preflighted?: boolean;
   prepared?: { file: string; revision: TemplateFileRevision };
+}
+
+export interface TemplateRollbackCapture { file: string; captured: string }
+
+export class TemplateExportRolledBackError extends Error {
+  constructor(readonly captures: TemplateRollbackCapture[], cause: unknown) {
+    super(tr('Template export failed, and the previous output was restored. Captured files were kept at {paths}: {error}', {
+      paths: captures.map(item => `${item.file} → ${item.captured}`).join(', '), error: String(cause),
+    }), { cause });
+  }
 }
 
 export class PublishedTemplateBackupsChangedError extends Error {
@@ -84,7 +124,7 @@ function installExclusive(source: string, target: string, changed: () => Error):
 
 /** Finish hashing and copying before the UI's last configuration check. */
 export function prepareTemplateFileMove(move: TemplateFileMove, workspace: string): void {
-  requireTemplateFileRevision(move.destination, move.expected, move.changed);
+  requireTemplateFileRevision(move.original ?? move.destination, move.expected, move.changed);
   fs.mkdirSync(path.dirname(move.backup), { recursive: true });
   if (!move.staged) { move.preflighted = true; return; }
   const temporary = path.join(workspace, `.ok-template-${randomUUID()}.tmp`);
@@ -109,11 +149,12 @@ export function discardPreparedTemplateFile(move: TemplateFileMove): void {
 export function commitTemplateFile(move: TemplateFileMove, workspace: string): void {
   if (!move.preflighted) prepareTemplateFileMove(move, workspace);
   try {
-    requireTemplateFileMetadata(move.destination, move.expected, move.changed);
+    const original = move.original ?? move.destination;
+    requireTemplateFileMetadata(original, move.expected, move.changed);
     if (move.expected.exists) {
-      try { fs.renameSync(move.destination, move.backup); }
+      try { fs.renameSync(original, move.backup); }
       catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') requireTemplateFileMetadata(move.destination, move.expected, move.changed);
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') requireTemplateFileMetadata(original, move.expected, move.changed);
         throw error;
       }
       move.hadOriginal = true;
@@ -144,7 +185,8 @@ function restoreCapturedEntry(move: TemplateFileMove, quarantine: string, error:
 }
 
 /** Check a privately captured entry, never check a public name and then unlink whatever it became. */
-export function rollbackTemplateFile(move: TemplateFileMove, workspace: string): void {
+export function rollbackTemplateFile(move: TemplateFileMove, workspace: string): TemplateRollbackCapture | undefined {
+  let retained: TemplateRollbackCapture | undefined;
   if (move.installed) {
     const publicEntry = fs.lstatSync(move.destination, { throwIfNoEntry: false });
     if (publicEntry && !publicEntry.isFile()) throw move.changed();
@@ -162,11 +204,19 @@ export function rollbackTemplateFile(move: TemplateFileMove, workspace: string):
         restoreCapturedEntry(move, quarantine, error);
         throw error;
       }
-      fs.unlinkSync(quarantine);
+      // An editor may still hold a writable descriptor to this inode. Keeping the captured
+      // pathname protects writes that arrive after the comparison, while restoring old output.
+      retained = { file: move.destination, captured: quarantine };
     }
   }
   if (move.hadOriginal) {
-    installExclusive(move.backup, move.destination, move.changed);
-    fs.unlinkSync(move.backup);
+    try {
+      installExclusive(move.backup, move.original ?? move.destination, move.changed);
+      fs.unlinkSync(move.backup);
+    } catch (error) {
+      if (retained) throw capturedEntryKept(move, retained.captured, error);
+      throw error;
+    }
   }
+  return retained;
 }

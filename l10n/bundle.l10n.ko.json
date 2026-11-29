@@ -300,5 +300,7 @@
   "Positions were published, but template publishing did not complete. Review the project before publishing templates again.": "위치 리소스는 게시되었지만 템플릿 게시가 완료되지 않았습니다. 프로젝트를 확인한 후 템플릿을 다시 게시하세요.",
   "Templates were published, but a backup changed or could not be verified. Backups were kept at {paths}: {error}": "템플릿은 게시되었지만 백업이 변경되었거나 확인할 수 없습니다. 백업 보관 위치: {paths}. 세부 정보: {error}",
   "Packed export cannot safely publish an enum inside a linked images folder: {path}. Choose another enum path or replace the link with a regular directory.": "연결된 images 폴더 안에는 열거형을 안전하게 게시할 수 없습니다: {path}. 다른 열거형 경로를 선택하거나 링크를 일반 디렉터리로 바꾸세요.",
-  "Could not safely restore {file}. The captured entry was kept at {path}: {error}": "{file}을(를) 안전하게 복원할 수 없습니다. 해당 항목은 {path}에 보관되어 있습니다: {error}"
+  "Could not safely restore {file}. The captured entry was kept at {path}: {error}": "{file}을(를) 안전하게 복원할 수 없습니다. 해당 항목은 {path}에 보관되어 있습니다: {error}",
+  "Template export failed, and the previous output was restored. Captured files were kept at {paths}: {error}": "템플릿 게시에 실패하여 이전 출력을 복원했습니다. 캡처한 파일은 {paths}에 보관되어 있습니다: {error}",
+  "Packed enum path depends on a link inside the images folder: {path}. Choose the actual enum path before publishing.": "Packed 열거형 경로가 images 폴더 안의 링크를 거칩니다: {path}. 게시하기 전에 열거형의 실제 경로를 선택하세요."
 }

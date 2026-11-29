@@ -31,7 +31,11 @@ function harness() {
   const timers = new Map();
   const requests = [];
   const watchers = [];
-  const refreshes = { features: 0, effects: 0 };
+  const refreshes = { features: 0, effects: 0, galleries: 0 };
+  let featureEntries = [];
+  let deletedImage;
+  const clearedImages = [];
+  const removedThumbs = [];
   const capture = {
     getProjectConfig: () => ({ projectDir: selectedRoot, pythonPath: `${selectedRoot}/python` }),
     probeWindowConfig: (root, python) => new Promise((resolve, reject) => {
@@ -69,7 +73,8 @@ function harness() {
           pattern, disposed: false,
           dispose() { this.disposed = true; },
           onDidChange(callback) { this.change = callback; return disposable(); },
-          onDidCreate: disposable, onDidDelete: disposable,
+          onDidCreate: disposable,
+          onDidDelete(callback) { this.delete = callback; return disposable(); },
         };
         watchers.push(watcher);
         return watcher;
@@ -89,11 +94,17 @@ function harness() {
     vscode, './cocoFeaturePath': featurePaths, './projectConfig': projectConfig,
     './screenshotCapture': capture, './localization': { tr: value => value },
     './langData': { LangData: Stub, poDirectorySetting: () => 'i18n' },
-    './featureData': { FeatureData: class extends Stub { refresh() { refreshes.features++; } } },
+    './featureData': { FeatureData: class extends Stub {
+      all() { return featureEntries; }
+      refresh() {
+        refreshes.features++;
+        if (deletedImage) featureEntries = featureEntries.filter(entry => entry.imagePath !== deletedImage);
+      }
+    } },
     './effectData': { EffectData: class extends Stub { refresh() { refreshes.effects++; } } },
     './providers': { LangCompletionProvider: Stub, LangHoverProvider: Stub, LangInlayHintsProvider: Stub },
     './effectProvider': { EffectCompletionProvider: Stub, EffectHoverProvider: Stub, EffectInlayHintsProvider: Stub },
-    './templatePanel': { TemplateGalleryPanel: Stub, TemplateGalleryViewProvider: Stub, repaintAllGalleries: noop },
+    './templatePanel': { TemplateGalleryPanel: Stub, TemplateGalleryViewProvider: Stub, repaintAllGalleries: () => { refreshes.galleries++; } },
     './consolePanel': { ConsoleViewProvider: Stub }, './characterPanel': { CharacterManagerPanel: Stub },
     './toolboxConnect': { GameConnectService: Stub }, './templateAssetData': { TemplateAssetData: Stub },
     './templateAssetPanel': { TemplateAssetViewProvider: Stub, TemplateAssetPanel: Stub, repaintAllAssetGalleries: noop },
@@ -101,7 +112,11 @@ function harness() {
     './conventionSources': { showConventionSources: noop },
     './cocoAnnotationData': { notifyAnnotationDataChanged: noop },
     './assetPack': { initAssetPackPool: noop, disposeAssetPackPool: noop },
-    './pngCrop': new Proxy({}, { get: () => noop }),
+    './pngCrop': new Proxy({
+      thumbSourceSubdir: imagePath => imagePath.replace(/\\/g, '/').includes('/ok_templates/') ? 'ok_templates' : 'assets',
+      clearCropCacheForImage: imagePath => clearedImages.push(imagePath),
+      removeTemplateThumbFile: imagePath => removedThumbs.push(imagePath),
+    }, { get: (target, key) => target[key] || noop }),
   };
   const extension = load('extension', dependencies, {
     setTimeout: (callback, delay) => { const id = ++nextTimer; timers.set(id, { callback, delay }); return id; },
@@ -113,7 +128,11 @@ function harness() {
   };
   extension.activate(context);
   return {
-    featurePaths, requests, watchers, refreshes,
+    featurePaths, requests, watchers, refreshes, clearedImages, removedThumbs,
+    deleteOnRefresh(imagePath) {
+      featureEntries = [{ imagePath, bbox: [0, 0, 5, 5] }];
+      deletedImage = imagePath;
+    },
     switchTo(root) { selectedRoot = root; onConfiguration({ affectsConfiguration: () => true }); },
     runImmediateTimers(includeDelayed = false) {
       for (const [id, timer] of timers) {
@@ -227,6 +246,26 @@ const run = (async () => {
     assert.strictEqual(edited.requests.length, 3, 'no extra probe runs without another forced request');
   } finally {
     edited.dispose();
+  }
+  const deleted = harness();
+  try {
+    const initial = deleted.featurePaths.refreshCocoFeaturePath(rootA);
+    deleted.requests[0].resolve({ templateFolder: 'ok_templates/runtime', templateFolderDeclared: true });
+    await initial;
+    await settle();
+    deleted.runImmediateTimers(true);
+    const imagePath = path.join(rootA, 'ok_templates/runtime/button_100x100_0_0.png');
+    deleted.deleteOnRefresh(imagePath);
+    const beforeGalleries = deleted.refreshes.galleries;
+    const beforeFeatures = deleted.refreshes.features;
+    deleted.watchers.at(-1).delete({ fsPath: imagePath });
+    deleted.runImmediateTimers(true);
+    assert.strictEqual(deleted.refreshes.features, beforeFeatures + 1, 'deleting a nested Split image rebuilds the index');
+    assert.strictEqual(deleted.refreshes.galleries, beforeGalleries + 1, 'a removed entry must repaint even though the rebuilt index has no matching image');
+    assert.deepStrictEqual(deleted.clearedImages, [imagePath], 'deleted image caches are still invalidated');
+    assert.strictEqual(deleted.removedThumbs.length, 0, 'the deleted record is absent from the rebuilt index');
+  } finally {
+    deleted.dispose();
   }
   console.log('COCO/Split probes: root-specific requests, stale-result protection, and project/config watcher refresh passed');
 })();

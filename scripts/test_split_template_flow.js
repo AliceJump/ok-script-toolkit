@@ -570,7 +570,7 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
   assert.strictEqual(await execute(staleMain), true);
   assert.strictEqual(state.writes.length, 1);
   assert.strictEqual(state.writes[0][0], path.join(project, 'ok_tasks/assets'), 'reselection never writes the stale main target');
-  assert(state.warnings.some(warning => warning.message.includes('runtime/changed')));
+  assert(state.warnings.some(warning => warning.message.includes(path.join(project, 'runtime', 'changed'))));
 
   reset({ format: 'packed' });
   const stalePacked = await prepare();
@@ -623,6 +623,11 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
   try { fs.symlinkSync(customSplit, defaultSplit, 'junction'); linked = true; }
   catch (error) { if (!['EPERM', 'EACCES', 'ENOTSUP'].includes(error.code)) throw error; }
   if (linked) {
+    reset({ windowConfig: { templateFolder: path.relative(project, customSplit), templateFolderDeclared: true } });
+    const physicalMain = await prepare();
+    assert.strictEqual(physicalMain.targetLabel, 'assets', 'the configured source may be the physical target of assets/templates');
+    assert.strictEqual(await execute(physicalMain), true, 'the final check also accepts the same physical Split directory');
+    assert.strictEqual(state.warnings.length, 0);
     reset();
     const aliasedMain = { ...await prepare(), generateEnum: false, absEnumPath: undefined };
     let finish;

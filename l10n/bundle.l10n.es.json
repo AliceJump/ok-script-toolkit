@@ -300,5 +300,7 @@
   "Positions were published, but template publishing did not complete. Review the project before publishing templates again.": "Se publicaron las posiciones, pero la publicación de plantillas no se completó. Revisa el proyecto antes de volver a publicar las plantillas.",
   "Templates were published, but a backup changed or could not be verified. Backups were kept at {paths}: {error}": "Las plantillas se publicaron, pero una copia de seguridad cambió o no pudo verificarse. Se conservaron las copias en {paths}: {error}",
   "Packed export cannot safely publish an enum inside a linked images folder: {path}. Choose another enum path or replace the link with a regular directory.": "No se puede publicar de forma segura una enumeración dentro de una carpeta images enlazada: {path}. Elija otra ruta para la enumeración o sustituya el enlace por un directorio normal.",
-  "Could not safely restore {file}. The captured entry was kept at {path}: {error}": "No se pudo restaurar {file} de forma segura. La entrada capturada se conservó en {path}: {error}"
+  "Could not safely restore {file}. The captured entry was kept at {path}: {error}": "No se pudo restaurar {file} de forma segura. La entrada capturada se conservó en {path}: {error}",
+  "Template export failed, and the previous output was restored. Captured files were kept at {paths}: {error}": "La exportación de plantillas falló y se restauró la salida anterior. Los archivos capturados se conservaron en {paths}: {error}",
+  "Packed enum path depends on a link inside the images folder: {path}. Choose the actual enum path before publishing.": "La ruta de la enumeración Packed pasa por un enlace dentro de la carpeta images: {path}. Elija la ruta real de la enumeración antes de publicar."
 }

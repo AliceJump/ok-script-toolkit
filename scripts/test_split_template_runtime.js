@@ -5,13 +5,16 @@ const os = require('os');
 const path = require('path');
 const vm = require('vm');
 const { createRequire } = require('module');
+const zlib = require('zlib');
 const out = path.resolve(__dirname, '../out');
+let clockOffset = 0;
 function load(name, dependencies) {
   const filename = path.join(out, name + '.js');
   const exports = {};
   const realRequire = createRequire(filename);
   vm.runInNewContext(fs.readFileSync(filename, 'utf8'), {
     exports, Buffer, process, setImmediate, setTimeout, clearTimeout, performance,
+    Date: class extends Date { static now() { return Date.now() + clockOffset; } },
     require: key => Object.hasOwn(dependencies, key) ? dependencies[key] : realRequire(key),
   }, { filename });
   return exports;
@@ -26,10 +29,13 @@ let preferredCoco;
 const mainCoco = path.join(root, 'assets/coco_annotations.json');
 const customCoco = path.join(customRoot, 'assets/coco_annotations.json');
 const warnings = [];
+let decodeCalls = 0;
+const imageDecode = require('../out/imageDecode');
 const featuresModule = load('featureData', {
   vscode: { window: { showWarningMessage: message => warnings.push(message) } },
   './localization': { tr: (key, values) => key.replace(/\{(\w+)\}/g, (_, name) => String(values?.[name])) },
   './projectConfig': { templatesDirectory: () => 'ok_templates' },
+  './imageDecode': { decodeRgba: bytes => { decodeCalls++; return imageDecode.decodeRgba(bytes); } },
   './cocoFeaturePath': {
     cocoFeatureFiles: () => (preferredCoco && fs.existsSync(preferredCoco) ? [preferredCoco] : [mainCoco, customCoco]).filter(file => fs.existsSync(file)),
     cocoFeaturePlan: () => ({ preferred: preferredCoco }),
@@ -42,6 +48,54 @@ const plain = value => JSON.parse(JSON.stringify(value));
 function writeImage(file, width, height, color = 80) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, png.encodePngRgb(width, height, Buffer.alloc(width * height * 4, color)));
+}
+function pngChunk(type, bytes) {
+  const chunk = Buffer.alloc(bytes.length + 12);
+  chunk.writeUInt32BE(bytes.length);
+  chunk.write(type, 4, 'ascii');
+  bytes.copy(chunk, 8);
+  let crc = 0xffffffff;
+  for (const value of chunk.subarray(4, -4)) {
+    crc ^= value;
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+  }
+  chunk.writeUInt32BE((crc ^ 0xffffffff) >>> 0, chunk.length - 4);
+  return chunk;
+}
+function pngFixture(bitDepth, colorType, interlaced) {
+  const width = 9, height = 9;
+  const channels = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[colorType];
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width); header.writeUInt32BE(height, 4);
+  header[8] = bitDepth; header[9] = colorType; header[12] = interlaced ? 1 : 0;
+  const passes = interlaced
+    ? [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]]
+    : [[0, 0, 1, 1]];
+  const rows = [];
+  for (const [x, y, stepX, stepY] of passes) {
+    const passWidth = Math.ceil((width - x) / stepX), passHeight = Math.ceil((height - y) / stepY);
+    rows.push(Buffer.alloc((Math.ceil(passWidth * channels * bitDepth / 8) + 1) * passHeight));
+  }
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), pngChunk('IHDR', header),
+    ...(colorType === 3 ? [pngChunk('PLTE', Buffer.from([12, 34, 56, 210, 220, 230]))] : []),
+    pngChunk('IDAT', zlib.deflateSync(Buffer.concat(rows))), pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+function pngRow(bitDepth, samples, transparentColor) {
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(samples.length / 3); header.writeUInt32BE(1, 4);
+  header[8] = bitDepth; header[9] = 2;
+  const pixels = Buffer.alloc(1 + samples.length * bitDepth / 8);
+  samples.forEach((value, index) => {
+    if (bitDepth === 16) pixels.writeUInt16BE(value, 1 + index * 2);
+    else pixels[1 + index] = value;
+  });
+  const transparency = transparentColor && Buffer.alloc(6);
+  transparentColor?.forEach((value, index) => transparency.writeUInt16BE(value, index * 2));
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), pngChunk('IHDR', header),
+    ...(transparency ? [pngChunk('tRNS', transparency)] : []),
+    pngChunk('IDAT', zlib.deflateSync(pixels)), pngChunk('IEND', Buffer.alloc(0))]);
 }
 function writeCoco(file, imageFile, names, bbox = [10, 20, 4, 5]) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -112,8 +166,8 @@ try {
   assert.strictEqual(decoded.width, 4);
   assert.strictEqual(decoded.height, 6);
   assert.strictEqual(decoded.rgba[0], 120, 'small-image preview reads the whole Split crop, not source x/y');
-  assert(png.openAnnotatedImage(button.imagePath, button.name, button.bbox, path.join(root, 'thumbs'), root));
-  assert(png.openAnnotatedImage(mainToCustom, 'from_main', [0, 0, 4, 6], path.join(root, 'thumbs'), root));
+  assert(png.openAnnotatedImage(button.imagePath, button.name, button.bbox, path.join(root, 'thumbs'), root, button.referenceGeometry));
+  assert(png.openAnnotatedImage(mainToCustom, 'from_main', [0, 0, 4, 6], path.join(root, 'thumbs'), root, parseSplitTemplateFilename(path.basename(mainToCustom))));
   assert.strictEqual(fs.readFileSync(mainAuthoring, 'utf8'), sourceBytes, 'preview and reverse lookup never rewrite annotations');
 
   for (const annotationId of [undefined, 'invalid', 1.5]) {
@@ -144,6 +198,12 @@ try {
   configuredFolder = undefined; declared = false;
   assert.deepStrictEqual(plain(findRuntimeTemplateSource(root, 'button', mainSplit, null).bbox), [11, 21, 4, 5],
     'explicit Packed provenance bypasses filename inference even inside an active Split directory');
+  assert.strictEqual(png.openAnnotatedImage(mainSplit, 'button', [0, 0, 4, 6], path.join(root, 'thumbs'), root),
+    png.annotatedImageFile(mainSource, [11, 21, 4, 5], path.join(root, 'thumbs')),
+    'the five-argument helper stays Packed even when its page has a Split filename inside an active Split directory');
+  assert.notStrictEqual(png.openAnnotatedImage(mainSplit, 'button', [0, 0, 4, 6], path.join(root, 'thumbs'), root),
+    png.openAnnotatedImage(mainSplit, 'button', [0, 0, 4, 6], path.join(root, 'thumbs'), root, button.referenceGeometry),
+    'only explicit Split provenance chooses the Python-rounded authoring box');
   configuredFolder = null; declared = true;
 
   fs.unlinkSync(mainCoco);
@@ -194,6 +254,63 @@ try {
   fs.writeFileSync(unreadable, 'not an image');
   assert.throws(() => readSplitTemplateSource(mainFolder), /Could not read.*broken/);
   fs.unlinkSync(unreadable);
+
+  const validPixels = fs.readFileSync(mainSplit);
+  const idatOffset = validPixels.indexOf(Buffer.from('IDAT'));
+  const idatLength = validPixels.readUInt32BE(idatOffset - 4);
+  const brokenCrc = Buffer.from(validPixels);
+  brokenCrc[idatOffset + 4 + idatLength] ^= 1;
+  const brokenIdat = Buffer.concat([validPixels.subarray(0, idatOffset - 4),
+    pngChunk('IDAT', Buffer.alloc(idatLength)), validPixels.subarray(idatOffset + 8 + idatLength)]);
+  const missingTrailer = Buffer.concat([validPixels.subarray(0, idatOffset - 4),
+    pngChunk('IDAT', validPixels.subarray(idatOffset + 4, idatOffset + idatLength)),
+    validPixels.subarray(idatOffset + 8 + idatLength)]);
+  data.refresh(true);
+  const unchangedDecodeCalls = decodeCalls;
+  clockOffset += 1000;
+  data.refresh();
+  assert.strictEqual(decodeCalls, unchangedDecodeCalls, 'an unchanged source signature reuses previously validated crops');
+  for (const bytes of [validPixels.subarray(0, 33), brokenCrc, brokenIdat, missingTrailer]) {
+    const stamp = fs.statSync(mainSplit);
+    fs.writeFileSync(mainSplit, bytes);
+    fs.utimesSync(mainSplit, stamp.atime, stamp.mtime);
+    clockOffset += 1000;
+    data.refresh();
+    assert.strictEqual(data.entry('button').imagePath, path.join(root, 'assets/images/1.png'),
+      'header-readable PNGs with missing pixels, invalid CRC, invalid IDAT or missing zlib trailer cannot shadow Packed');
+    assert.strictEqual(data.entry('main_only'), undefined, 'invalid pixels reject the entire Split source');
+    assert.strictEqual(data.entry('custom_only').imagePath, customOnly, 'other Split sources remain usable');
+    assert.throws(() => readSplitTemplateSource(mainFolder), /Could not read.*button/);
+    fs.writeFileSync(mainSplit, validPixels);
+    fs.utimesSync(mainSplit, stamp.atime, stamp.mtime);
+    clockOffset += 1000;
+    data.refresh();
+    assert.strictEqual(data.entry('button').imagePath, mainSplit,
+      'content repair invalidates the cache even with the original mtime and file size');
+  }
+  const variantsFolder = path.join(root, 'png-variants');
+  fs.mkdirSync(variantsFolder);
+  const pngFormats = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [2, 8], [2, 16],
+    [3, 1], [3, 2], [3, 4], [3, 8], [4, 8], [4, 16], [6, 8], [6, 16]];
+  for (const [colorType, bitDepth] of pngFormats) for (const interlaced of [false, true]) {
+    const name = `format_${colorType}_${bitDepth}_${interlaced}`;
+    const file = path.join(variantsFolder, `${name}_100x80_0_0.png`);
+    fs.writeFileSync(file, pngFixture(bitDepth, colorType, interlaced));
+    const feature = readSplitTemplateSource(variantsFolder).get(name);
+    assert.deepStrictEqual(plain(feature.bbox), [0, 0, 9, 9], `${name} remains a valid runtime PNG`);
+    const rendered = png.cropTemplateToDataUrlCached(file, feature.bbox, 9);
+    assert(rendered, `${name} is also accepted by the shared synchronous preview decoder`);
+    assert.strictEqual(png.decodeRgba(Buffer.from(rendered.split(',')[1], 'base64')).width, 9);
+  }
+  const samples16 = [0, 128, 129, 255, 256, 32768, 32896, 65535];
+  const decoded16 = png.decodeRgba(pngRow(16, samples16.flatMap(value => [value, value, value])));
+  assert.deepStrictEqual(Array.from(decoded16.rgba).filter((_, index) => index % 4 === 0),
+    [0, 0, 0, 0, 1, 128, 128, 255], '16-bit conversion matches cv2 ordinary imread high-byte truncation');
+  for (const [depth, color] of [[8, [12, 34, 56]], [16, [129, 255, 32768]]]) {
+    const rgba = png.decodeRgba(pngRow(depth, color, color)).rgba;
+    assert.deepStrictEqual(Array.from(rgba), [...color.map(value => depth === 16 ? value >>> 8 : value), 0],
+      'tRNS transparency retains the original RGB used by Packed and Split RGB exporters');
+  }
   const duplicate = path.join(mainFolder, 'button_100x80_11_20.png');
   writeImage(duplicate, 4, 6);
   assert.throws(() => readSplitTemplateSource(mainFolder), /Multiple different split templates.*button/);
@@ -221,7 +338,7 @@ try {
     fs.writeFileSync(mainAuthoring, JSON.stringify(duplicatedSource));
     assert.strictEqual(findRuntimeTemplateSource(root, 'button', mainSplit), undefined,
       'distinct annotation rows remain ambiguous even when their image, raw box and IDs are equal');
-    assert.strictEqual(png.openAnnotatedImage(mainSplit, 'button', [0, 0, 4, 6], path.join(root, 'thumbs'), root), undefined);
+    assert.strictEqual(png.openAnnotatedImage(mainSplit, 'button', [0, 0, 4, 6], path.join(root, 'thumbs'), root, parseSplitTemplateFilename(path.basename(mainSplit))), undefined);
   }
   duplicatedSource.annotations[duplicatedSource.annotations.length - 1].bbox = [60, 30, 4, 5];
   fs.writeFileSync(mainAuthoring, JSON.stringify(duplicatedSource));
@@ -277,7 +394,7 @@ try {
   writeCoco(customAuthoring, 'custom.png', ['button', 'custom_only'], [10.5, 20.5, 4, 5]);
   assert.strictEqual(findRuntimeTemplateSource(root, 'button', mainSplit), undefined,
     'same-name originals with identical geometry are ambiguous and must not be guessed');
-  assert.strictEqual(png.openAnnotatedImage(mainSplit, 'button', [0, 0, 4, 6], path.join(root, 'thumbs'), root), undefined);
+  assert.strictEqual(png.openAnnotatedImage(mainSplit, 'button', [0, 0, 4, 6], path.join(root, 'thumbs'), root, parseSplitTemplateFilename(path.basename(mainSplit))), undefined);
   writeImage(customSource, 120, 90);
   assert.strictEqual(findRuntimeTemplateSource(root, 'button', mainSplit).imagePath, mainSource,
     'source dimensions come from the actual image, even when COCO metadata is stale');
@@ -322,11 +439,11 @@ try {
   writeCoco(customAuthoring, 'custom.png', ['button', 'custom_only'], [40, 30, 6, 7]);
   assert.strictEqual(findRuntimeTemplateSource(root, 'button', mainSplit), undefined,
     'deleting the main annotations must not redirect an old main crop to the only remaining name');
-  assert(png.openAnnotatedImage(customSplit, 'button', [0, 0, 6, 7], path.join(root, 'thumbs'), root),
+  assert(png.openAnnotatedImage(customSplit, 'button', [0, 0, 6, 7], path.join(root, 'thumbs'), root, parseSplitTemplateFilename(path.basename(customSplit))),
     'annotated previews share the current-source resolver');
   fs.unlinkSync(customAuthoring);
-  assert.strictEqual(png.openAnnotatedImage(mainSplit, 'button', [0, 0, 4, 6], path.join(root, 'thumbs'), root), undefined);
-  assert.strictEqual(png.openAnnotatedImage(customSplit, 'button', [0, 0, 6, 7], path.join(root, 'thumbs'), root), undefined);
+  assert.strictEqual(png.openAnnotatedImage(mainSplit, 'button', [0, 0, 4, 6], path.join(root, 'thumbs'), root, parseSplitTemplateFilename(path.basename(mainSplit))), undefined);
+  assert.strictEqual(png.openAnnotatedImage(customSplit, 'button', [0, 0, 6, 7], path.join(root, 'thumbs'), root, parseSplitTemplateFilename(path.basename(customSplit))), undefined);
 
   fs.unlinkSync(mainSplit);
   data.refresh(true);

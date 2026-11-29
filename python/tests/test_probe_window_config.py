@@ -21,7 +21,7 @@ import json
 import os
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 
 from _test_tmp import make_tmp_dir
 
@@ -134,6 +134,50 @@ pathlib_style = probe(
     'config = {"template_matching": {"coco_feature_json": Path("assets") / "coco.json"}}\n'
 )
 check(pathlib_style.get("coco_feature_json") == "assets/coco.json", "pathlib 的 `/` 拼接也认")
+
+path_cases = (
+    ('Path("assets")', Path("assets")),
+    ('Path("assets", "templates")', Path("assets", "templates")),
+    ('PurePath("assets", "", "templates")', PurePath("assets", "", "templates")),
+    ('PurePath()', PurePath()),
+    ('PurePosixPath("ignored", "/srv", "templates")', PurePosixPath("ignored", "/srv", "templates")),
+    ('PurePosixPath("/", "templates", "")', PurePosixPath("/", "templates", "")),
+    ('pathlib.PurePosixPath("assets", "templates")', PurePosixPath("assets", "templates")),
+    ('PurePosixPath(r"assets\\images", "templates")', PurePosixPath(r"assets\images", "templates")),
+    ('PureWindowsPath("C:/ignored", "/templates")', PureWindowsPath("C:/ignored", "/templates")),
+    ('PureWindowsPath("C:/ignored", "D:/templates")', PureWindowsPath("C:/ignored", "D:/templates")),
+    ('PureWindowsPath("C:/ignored", "D:templates")', PureWindowsPath("C:/ignored", "D:templates")),
+    ('PureWindowsPath("//server/share", "templates")', PureWindowsPath("//server/share", "templates")),
+    ('Path("ignored") / "/srv/templates"', Path("ignored") / "/srv/templates"),
+    ('PurePosixPath("ignored") / "/srv" / "templates"', PurePosixPath("ignored") / "/srv" / "templates"),
+    ('PureWindowsPath("C:/base") / "nested" / "/templates"', PureWindowsPath("C:/base") / "nested" / "/templates"),
+    ('PureWindowsPath("C:/base") / "D:/templates"', PureWindowsPath("C:/base") / "D:/templates"),
+    ('PureWindowsPath("//server/share/base") / "/templates"', PureWindowsPath("//server/share/base") / "/templates"),
+    ('"ignored" / PurePosixPath("/srv/templates")', "ignored" / PurePosixPath("/srv/templates")),
+    ('PurePosixPath(PureWindowsPath("C:/assets"), "templates")', PurePosixPath(PureWindowsPath("C:/assets"), "templates")),
+)
+for expression, expected in path_cases:
+    result = probe('config = {"template_matching": {"template_folder": ' + expression +
+                   ', "coco_feature_json": ' + expression + '}, "template_tab": {'
+                   '"label_enum_relative_path": ' + expression + '}}\n')
+    check(all(result.get(key) == expected.as_posix() for key in
+              ("template_folder", "coco_feature_json", "label_enum_relative_path")),
+          f"路径构造和除法使用真实 pathlib 语义：{expression}")
+    check(result.get("template_folder_declared") is True, f"静态 pathlib 路径保持显式声明：{expression}")
+
+string_path = probe('config = {"template_matching": {"template_folder": str(Path("assets", "templates"))}}\n')
+check(string_path.get("template_folder") == str(Path("assets", "templates")), "str(Path(...)) 保留本机字符串语义")
+
+for expression in (
+    'Path("assets", runtime_path)',
+    'PureWindowsPath("C:/assets", runtime_path)',
+    'PurePosixPath("assets") / runtime_path',
+    'Path("assets", 17)',
+    '"assets" / "templates"',
+):
+    result = probe('config = {"template_matching": {"template_folder": ' + expression + '}}\n')
+    check(result.get("template_folder") is None and result.get("template_folder_declared") is False,
+          f"动态或无效 pathlib 参数不被误认成静态目录：{expression}")
 
 with_variable = probe(
     'import os\n'

@@ -113,6 +113,9 @@ export function activate(context: vscode.ExtensionContext): void {
         const tplDir = templatesDirectory(targetRoot);
         for (const src of sources) {
           if (src === tplDir) {
+            // Refresh may already have removed a deleted or invalid Split entry.
+            // Repaint from the source event even when the rebuilt index is empty.
+            cacheInvalidated = true;
             const pngRe = /\.png$/i;
             const tplPrefix = `${tplDir}/`;
             const pngUris = changedUris.filter(u => {
@@ -123,7 +126,6 @@ export function activate(context: vscode.ExtensionContext): void {
               for (const ft of features.all()) {
                 if (ft.imagePath === uri.fsPath) {
                   removeTemplateThumbFile(ft.imagePath, ft.bbox, thumbDir);
-                  cacheInvalidated = true;
                 }
               }
               clearCropCacheForImage(uri.fsPath);

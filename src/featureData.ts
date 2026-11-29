@@ -4,6 +4,7 @@ import * as vscode from 'vscode';
 import { cocoFeatureFiles, cocoFeaturePlan, splitFeatureFolders } from './cocoFeaturePath';
 import { templatesDirectory } from './projectConfig';
 import { readImageHeaderSize } from './cocoAnnotationData';
+import { decodeRgba } from './imageDecode';
 import { parseSplitTemplateFilename, roundTemplateCoordinate, SplitTemplateFilename } from './splitTemplateFormat';
 import { tr } from './localization';
 
@@ -44,7 +45,13 @@ function readSplitTemplateFiles(files: readonly string[], sourceRoot: string): M
   for (const imagePath of files) {
     const info = parseSplitTemplateFilename(path.basename(imagePath));
     if (!info) throw new Error(tr('Split template folder contains an unsupported file: {file}', { file: imagePath }));
-    const size = readImageHeaderSize(imagePath);
+    let size: { width: number; height: number } | undefined;
+    try {
+      // Only decodable pixels may shadow this source's usable Packed fallback.
+      // FeatureData's source signature avoids re-decoding unchanged runtime files.
+      const decoded = decodeRgba(fs.readFileSync(imagePath));
+      size = { width: decoded.width, height: decoded.height };
+    } catch { /* Report the file using the same localized diagnostic as unreadable headers. */ }
     if (!size) throw new Error(tr('Could not read template source image: {file}', { file: imagePath }));
     if (size.width < 1 || size.height < 1 ||
         info.x + size.width > info.referenceWidth || info.y + size.height > info.referenceHeight) {
@@ -118,7 +125,10 @@ export class FeatureData {
         (preferredCoco !== undefined && path.resolve(file) === path.resolve(preferredCoco))), folder: folders.main },
     ];
     const version = (file: string): string => {
-      try { const s = fs.statSync(file); return `${file}:${s.mtimeMs}:${s.ctimeMs}:${s.size}`; }
+      try {
+        const s = fs.statSync(file, { bigint: true });
+        return `${file}:${s.dev}:${s.ino}:${s.mtimeNs}:${s.ctimeNs}:${s.size}`;
+      }
       catch { return `${file}:missing`; }
     };
     const snapshots = sources.map(source => {

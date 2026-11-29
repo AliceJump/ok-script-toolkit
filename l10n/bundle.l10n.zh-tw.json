@@ -300,5 +300,7 @@
   "Positions were published, but template publishing did not complete. Review the project before publishing templates again.": "位置資源已發佈，但範本發佈未完成。請檢查專案後重新發佈範本。",
   "Templates were published, but a backup changed or could not be verified. Backups were kept at {paths}: {error}": "範本已發佈，但備份發生變更或無法核實。備份已保留於 {paths}：{error}",
   "Packed export cannot safely publish an enum inside a linked images folder: {path}. Choose another enum path or replace the link with a regular directory.": "無法在連結形式的 images 目錄內安全發佈列舉：{path}。請選擇其他列舉路徑，或將該連結替換為一般目錄。",
-  "Could not safely restore {file}. The captured entry was kept at {path}: {error}": "無法安全還原 {file}。該項目已保留在 {path}：{error}"
+  "Could not safely restore {file}. The captured entry was kept at {path}: {error}": "無法安全還原 {file}。該項目已保留在 {path}：{error}",
+  "Template export failed, and the previous output was restored. Captured files were kept at {paths}: {error}": "範本發佈失敗，已還原原有輸出。擷取的檔案已保留在 {paths}：{error}",
+  "Packed enum path depends on a link inside the images folder: {path}. Choose the actual enum path before publishing.": "Packed 列舉路徑經過 images 目錄內的連結：{path}。請在發佈前選擇列舉的實際路徑。"
 }

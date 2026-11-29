@@ -300,5 +300,7 @@
   "Positions were published, but template publishing did not complete. Review the project before publishing templates again.": "Positions were published, but template publishing did not complete. Review the project before publishing templates again.",
   "Templates were published, but a backup changed or could not be verified. Backups were kept at {paths}: {error}": "Templates were published, but a backup changed or could not be verified. Backups were kept at {paths}: {error}",
   "Packed export cannot safely publish an enum inside a linked images folder: {path}. Choose another enum path or replace the link with a regular directory.": "Packed export cannot safely publish an enum inside a linked images folder: {path}. Choose another enum path or replace the link with a regular directory.",
-  "Could not safely restore {file}. The captured entry was kept at {path}: {error}": "Could not safely restore {file}. The captured entry was kept at {path}: {error}"
+  "Could not safely restore {file}. The captured entry was kept at {path}: {error}": "Could not safely restore {file}. The captured entry was kept at {path}: {error}",
+  "Template export failed, and the previous output was restored. Captured files were kept at {paths}: {error}": "Template export failed, and the previous output was restored. Captured files were kept at {paths}: {error}",
+  "Packed enum path depends on a link inside the images folder: {path}. Choose the actual enum path before publishing.": "Packed enum path depends on a link inside the images folder: {path}. Choose the actual enum path before publishing."
 }

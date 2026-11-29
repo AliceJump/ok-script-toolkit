@@ -148,7 +148,7 @@ async function checkTemplatePublishTarget(
       let warning: string | undefined;
       if (!config) warning = tr('Could not read the project template configuration. Choose ok_tasks/assets or fix the project interpreter/configuration before publishing Split templates.');
       else if (!sources.main) warning = tr('The main Split source is disabled. Choose ok_tasks/assets or enable template_matching.template_folder before publishing Split templates.');
-      else if (!sameAnnotationFile(sources.main, path.join(targetFolder, 'templates'))) {
+      else if (templatePublishResourceKey(sources.main) !== templatePublishResourceKey(path.join(targetFolder, 'templates'))) {
         warning = tr('The main project reads Split templates from {path}. Choose ok_tasks/assets or set template_matching.template_folder to assets/templates before publishing here.', { path: sources.main });
       }
       if (warning) {

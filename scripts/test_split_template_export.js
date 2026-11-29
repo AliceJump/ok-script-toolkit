@@ -20,13 +20,13 @@ Module._load = function (request, parent, isMain) {
   };
   return originalLoad.call(this, request, parent, isMain);
 };
-let TemplateAssetData, decodeRgba, encodePngRgb, format, readTemplateFileRevision, readTemplateFileSnapshot, readSplitTemplateSource, EnumRevisionChangedError, requireEnumRevision, TemplateFileChangedDuringReadError, PublishedTemplateBackupsChangedError, prepareTemplateFileWorkspace, commitTemplateFile, rollbackTemplateFile;
+let TemplateAssetData, decodeRgba, encodePngRgb, format, readTemplateFileRevision, readTemplateFileSnapshot, readSplitTemplateSource, EnumRevisionChangedError, requireEnumRevision, TemplateFileChangedDuringReadError, PublishedTemplateBackupsChangedError, TemplateExportRolledBackError, prepareTemplateFileWorkspace, commitTemplateFile, rollbackTemplateFile;
 try {
   ({ TemplateAssetData } = require('../out/templateAssetData'));
   ({ decodeRgba, encodePngRgb } = require('../out/pngCrop'));
   format = require('../out/splitTemplateFormat');
   ({ readTemplateFileRevision, readTemplateFileSnapshot, EnumRevisionChangedError, requireEnumRevision, TemplateFileChangedDuringReadError } = require('../out/templateFileRevision'));
-  ({ PublishedTemplateBackupsChangedError, prepareTemplateFileWorkspace, commitTemplateFile, rollbackTemplateFile } = require('../out/templateFileTransaction'));
+  ({ PublishedTemplateBackupsChangedError, TemplateExportRolledBackError, prepareTemplateFileWorkspace, commitTemplateFile, rollbackTemplateFile } = require('../out/templateFileTransaction'));
   ({ readSplitTemplateSource } = require('../out/featureData'));
 } finally {
   Module._load = originalLoad;
@@ -43,11 +43,12 @@ function pixels(width = 30, height = 20, seed = 0) {
   return { width, height, rgba };
 }
 
-function snapshot(directory) {
+function snapshot(directory, includeRecovery = true) {
   if (!fs.existsSync(directory)) return {};
   const entries = {};
   for (const item of fs.readdirSync(directory, { withFileTypes: true })) {
-    entries[item.name] = item.isDirectory() ? snapshot(path.join(directory, item.name))
+    if (!includeRecovery && item.isDirectory() && item.name.startsWith('.ok-toolkit-')) continue;
+    entries[item.name] = item.isDirectory() ? snapshot(path.join(directory, item.name), includeRecovery)
       : fs.readFileSync(path.join(directory, item.name)).toString('base64');
   }
   return entries;
@@ -114,6 +115,21 @@ test('native filenames preserve labels and Python rounding; RGB crops and box_ o
   assert(enumeration.includes('"保存 button_1920x1080_10_20"'));
   assert(!enumeration.includes('unused'));
   assert.deepEqual(progress, [[1, 2], [2, 2]]);
+}));
+
+test('a valid Adam7 PNG source exports its original RGB pixel and actual dimensions', () => fixture(async f => {
+  // One RGB pixel (17, 53, 91), encoded with the Adam7 interlace flag and valid chunk CRCs.
+  const source = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAAHncGNIAAAADElEQVR4nGMQNI0GAAD8AKKX/vJMAAAAAElFTkSuQmCC', 'base64');
+  assert.equal(source[28], 1);
+  fs.writeFileSync(path.join(f.source, 'screen.png'), source);
+  f.data.categories[0].name = 'Adam7';
+  f.data.annotations = [{ ...f.data.annotations[0], bbox: [0, 0, 1, 1], area: 1 }];
+  await f.publish();
+  const output = decodeRgba(fs.readFileSync(path.join(f.target, 'Adam7_1x1_0_0.png')));
+  assert.equal(output.width, 1);
+  assert.equal(output.height, 1);
+  assert.deepEqual([...output.rgba], [17, 53, 91, 255]);
+  assert.deepEqual(fs.readFileSync(path.join(f.source, 'screen.png')), source);
 }));
 
 test('identical duplicate names are deduplicated while conflicting position, dimensions and RGB are rejected', () => fixture(async f => {
@@ -302,7 +318,7 @@ test('new destinations created after commit checks are never replaced and previo
     assert(collided, 'create the competing entry after its final existence check');
     if (fault === 'crop') expected.templates[newCrop] = Buffer.from('external content').toString('base64');
     else expected['Labels.py'] = Buffer.from('external content').toString('base64');
-    assert.deepEqual(snapshot(f.assets), expected, `${fault}: preserve external entry and roll back every installed crop`);
+    assert.deepEqual(snapshot(f.assets, false), expected, `${fault}: preserve external entry and roll back every installed crop`);
   });
 });
 
@@ -349,7 +365,7 @@ test('commit failures roll back every crop, stale deletion and enum together', (
   };
   try { await assert.rejects(f.publish({ enumFile }), /injected enum installation failure/); }
   finally { fs.linkSync = link; }
-  assert.deepEqual(snapshot(f.assets), before);
+  assert.deepEqual(snapshot(f.assets, false), before);
 }));
 
 test('a version captured by backup is rechecked and external edits are restored without replacement', async () => {
@@ -376,7 +392,7 @@ test('a version captured by backup is rechecked and external edits are restored 
     if (target === 'crop') expected.templates[path.basename(destination)] = value;
     else if (target === 'enum') expected['Labels.py'] = value;
     else expected.images['Labels.py'] = value;
-    assert.deepEqual(snapshot(f.assets), expected, target);
+    assert.deepEqual(snapshot(f.assets, false), expected, target);
   });
 });
 
@@ -521,7 +537,7 @@ test('Packed rollback retains a nested enum edited after the new images director
     }
     return rename(from, to);
   };
-  try { await assert.rejects(f.publish({ enumFile, format: 'packed' }), /rollback was incomplete; backups remain at/); }
+  try { await assert.rejects(f.publish({ enumFile, format: 'packed' }), TemplateExportRolledBackError); }
   finally { fs.renameSync = rename; }
   assert(raced);
   const stage = fs.readdirSync(f.assets).find(name => name.startsWith('.ok-toolkit-export-'));
@@ -636,10 +652,13 @@ test('last commit enum checks and captured backups classify confirmed races and 
       return lstat(file, ...args);
     };
     try {
-      await assert.rejects(f.publish({ enumFile, format }), error => permission ? error === failure : error instanceof EnumRevisionChangedError);
+      await assert.rejects(f.publish({ enumFile, format }), error => {
+        const original = error instanceof TemplateExportRolledBackError ? error.cause : error;
+        return permission ? original === failure : original instanceof EnumRevisionChangedError;
+      });
     } finally { fs.openSync = open; fs.lstatSync = lstat; fs.linkSync = link; fs.renameSync = rename; }
     assert(intercepted, `${format}: inject at ${phase} after the earlier output installs`);
-    assert.deepEqual(snapshot(f.assets), expected);
+    assert.deepEqual(snapshot(f.assets, false), expected);
   });
 });
 
@@ -797,7 +816,7 @@ test('late extra public files abort Split publication and roll back installed ou
     finally { fs.linkSync = link; }
     assert(added, 'add only after the last installation, beyond all precommit checks');
     expected.templates[filename] = Buffer.from('external late entry').toString('base64');
-    assert.deepEqual(snapshot(f.assets), expected);
+    assert.deepEqual(snapshot(f.assets, false), expected);
   });
 });
 
@@ -806,7 +825,7 @@ test('Packed enum directory aliases into ordinary images publish existing and mi
     const images = path.join(f.assets, 'images');
     fs.mkdirSync(images, { recursive: true });
     const alias = path.join(f.root, 'image-alias');
-    fs.symlinkSync(images, alias, 'dir');
+    fs.symlinkSync(images, alias, 'junction');
     const enumFile = path.join(alias, 'Labels.py');
     if (present) fs.writeFileSync(enumFile, 'old enum');
     await f.publish({ enumFile, format: 'packed', enumClassName: 'ApprovedLabels' });
@@ -816,15 +835,134 @@ test('Packed enum directory aliases into ordinary images publish existing and mi
   });
 });
 
+test('Packed enum paths depending on a link inside images are rejected before rendering', async () => {
+  for (const outsideEntry of [false, true]) await fixture(async f => {
+    const images = path.join(f.assets, 'images');
+    const actual = path.join(images, 'real');
+    fs.mkdirSync(actual, { recursive: true });
+    fs.writeFileSync(path.join(actual, 'Labels.py'), 'original enum');
+    fs.writeFileSync(path.join(f.assets, 'coco_annotations.json'), 'original COCO');
+    const internal = path.join(images, 'alias');
+    fs.symlinkSync(actual, internal, 'junction');
+    const alias = path.join(f.root, 'outside-alias');
+    if (outsideEntry) fs.symlinkSync(internal, alias, 'junction');
+    const enumFile = path.join(outsideEntry ? alias : internal, 'Labels.py');
+    let progress = 0;
+    await assert.rejects(f.publish({ enumFile, format: 'packed', progress: () => progress++ }), error =>
+      /depends on a link inside the images folder/.test(error.message) && error.message.includes(internal));
+    assert.equal(progress, 0);
+    assert.equal(fs.readFileSync(enumFile, 'utf8'), 'original enum');
+    assert.equal(fs.readFileSync(path.join(f.assets, 'coco_annotations.json'), 'utf8'), 'original COCO');
+    assert(fs.lstatSync(internal).isSymbolicLink());
+    assert.deepEqual(fs.readdirSync(f.assets).sort(), ['coco_annotations.json', 'images']);
+  });
+});
+
+test('a stable external link may appear twice while resolving a not yet created Packed enum', () => fixture(async f => {
+  const directory = path.join(f.root, 'enum-directory');
+  fs.mkdirSync(path.join(directory, 'sub'), { recursive: true });
+  const alias = path.join(f.root, 'a');
+  fs.symlinkSync(directory, alias, 'junction');
+  fs.symlinkSync(path.join(alias, 'sub'), path.join(directory, 'b'), 'junction');
+  const enumFile = path.join(alias, 'b', 'new.py');
+  await f.publish({ enumFile, format: 'packed', enumClassName: 'ApprovedLabels' });
+  assert.match(fs.readFileSync(enumFile, 'utf8'), /class ApprovedLabels\(str, Enum\)/);
+}));
+
+test('case-only Split renames publish the new spelling and failed commits restore the original spelling', async () => {
+  for (const insensitive of [false, true]) for (const fail of [false, true]) await fixture(async f => {
+    f.data.annotations = [f.data.annotations[0]];
+    f.data.categories[0].name = 'Foo';
+    const enumFile = path.join(f.assets, 'Labels.py');
+    await f.publish({ enumFile });
+    const oldName = 'Foo_30x20_2_4.png';
+    const newName = 'foo_30x20_2_4.png';
+    const oldFile = path.join(f.target, oldName);
+    const newFile = path.join(f.target, newName);
+    const original = fs.readFileSync(oldFile);
+    f.data.categories[0].name = 'foo';
+    const lstat = fs.lstatSync;
+    const open = fs.openSync;
+    const link = fs.linkSync;
+    const alias = file => insensitive && file === newFile && !fs.existsSync(newFile) && fs.existsSync(oldFile) ? oldFile : file;
+    // Simulate only the filesystem's case-insensitive alias queries; all writes/moves remain real.
+    fs.lstatSync = (file, ...args) => lstat(alias(file), ...args);
+    fs.openSync = (file, ...args) => open(alias(file), ...args);
+    fs.linkSync = (from, to) => {
+      if (fail && to === enumFile && path.basename(from).startsWith('.ok-template-')) throw new Error('injected case-only final failure');
+      return link(from, to);
+    };
+    try {
+      if (fail) await assert.rejects(f.publish({ enumFile }), TemplateExportRolledBackError);
+      else await f.publish({ enumFile });
+    } finally { fs.lstatSync = lstat; fs.openSync = open; fs.linkSync = link; }
+    assert.deepEqual(fs.readdirSync(f.target).filter(name => !name.startsWith('.ok-toolkit-')), [fail ? oldName : newName]);
+    assert.deepEqual(fs.readFileSync(fail ? oldFile : newFile), original);
+    if (!fail) assert.deepEqual(fs.readdirSync(f.assets).sort(), ['Labels.py', 'templates'], 'successful exports leave no recovery materials');
+  });
+});
+
+test('failed publication retains late descriptor writes while restoring the previous Split and nested Packed output', async () => {
+  for (const format of ['split', 'packed']) await fixture(async f => {
+    const enumFile = path.join(f.assets, ...(format === 'packed' ? ['images', 'Labels.py'] : ['Labels.py']));
+    await f.publish({ enumFile, format });
+    const destination = format === 'split' ? path.join(f.target, 'box_area_30x20_15_8.png') : enumFile;
+    const original = fs.readFileSync(destination);
+    const link = fs.linkSync;
+    const rename = fs.renameSync;
+    let descriptor;
+    let lateWrite = false;
+    fs.linkSync = (from, to) => {
+      if (format === 'split' && to === enumFile && path.basename(from).startsWith('.ok-template-')) throw new Error('injected final Split failure');
+      const result = link(from, to);
+      if (format === 'split' && to === destination) {
+        if (path.basename(from).startsWith('.ok-template-')) descriptor = fs.openSync(destination, 'r+');
+        else if (path.basename(path.dirname(from)) === 'old' && descriptor !== undefined) {
+          fs.writeFileSync(descriptor, 'late external write after the quarantine comparison');
+          lateWrite = true;
+        }
+      }
+      return result;
+    };
+    fs.renameSync = (from, to) => {
+      if (format === 'packed' && to === path.join(f.assets, 'coco_annotations.json') && path.basename(from) === 'coco_annotations.json') {
+        throw new Error('injected final Packed failure');
+      }
+      const result = rename(from, to);
+      if (format === 'packed' && to === path.join(f.assets, 'images')) {
+        if (path.basename(from) === 'images') descriptor = fs.openSync(enumFile, 'r+');
+        else if (path.basename(from) === 'old-images' && descriptor !== undefined) {
+          fs.writeFileSync(descriptor, 'late external write after the quarantine comparison');
+          lateWrite = true;
+        }
+      }
+      return result;
+    };
+    let failure;
+    try {
+      await assert.rejects(f.publish({ enumFile, format }), error => { failure = error; return error instanceof TemplateExportRolledBackError; });
+    } finally {
+      fs.linkSync = link; fs.renameSync = rename;
+      if (descriptor !== undefined) fs.closeSync(descriptor);
+    }
+    assert(lateWrite);
+    assert.deepEqual(fs.readFileSync(destination), original);
+    const capture = failure.captures.find(item => item.file === destination);
+    assert(capture && failure.message.includes(capture.captured));
+    assert.match(fs.readFileSync(capture.captured, 'utf8'), /^late external write after the quarantine comparison/);
+    assert(!/rollback was incomplete|rollback failed/.test(failure.message));
+  });
+});
+
 test('Packed linked images with physically nested enums fail before rendering and preserve the original layout', async () => {
   for (const viaAlias of [false, true]) await fixture(async f => {
     const images = path.join(f.assets, 'images');
     await f.publish({ format: 'packed', enumFile: path.join(images, 'Labels.py') });
     const physical = path.join(f.root, 'physical-images');
     fs.renameSync(images, physical);
-    fs.symlinkSync(physical, images, 'dir');
+    fs.symlinkSync(physical, images, 'junction');
     const alias = path.join(f.root, 'fixed-alias');
-    fs.symlinkSync(physical, alias, 'dir');
+    fs.symlinkSync(physical, alias, 'junction');
     const enumFile = path.join(viaAlias ? alias : images, 'Labels.py');
     const before = snapshot(physical);
     const coco = fs.readFileSync(path.join(f.assets, 'coco_annotations.json'));
@@ -866,6 +1004,11 @@ test('review snapshots bind the displayed bytes to their revision and unstable r
 
 test('rollback leaves known directories and links in place and reports captured nonregular recovery paths', async () => {
   for (const race of ['directory', 'symlink', 'captured-directory', 'captured-with-new-public']) await fixture(async f => {
+    if (race === 'symlink' && process.platform === 'win32') {
+      const probe = path.join(f.root, 'file-link-probe');
+      try { fs.symlinkSync(f.sourceJson, probe); fs.unlinkSync(probe); }
+      catch (error) { if (error.code === 'EPERM' || error.code === 'EACCES') return; throw error; }
+    }
     fs.mkdirSync(f.assets, { recursive: true });
     const destination = path.join(f.assets, 'file.py');
     fs.writeFileSync(destination, 'original');
@@ -974,7 +1117,7 @@ test('source and enum paths are isolated from the split output', () => fixture(a
   assert(!fs.existsSync(f.target));
   if (process.platform !== 'win32') {
     fs.mkdirSync(f.assets);
-    fs.symlinkSync(f.source, f.target, 'dir');
+    fs.symlinkSync(f.source, f.target, 'junction');
     await assert.rejects(f.publish(), /must not overlap/);
     assert.equal(fs.lstatSync(f.target).isSymbolicLink(), true);
   }

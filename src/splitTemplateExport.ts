@@ -5,7 +5,7 @@ import { decodeRgba, encodePngRgb } from './pngCrop';
 import { tr } from './localization';
 import { parseSplitTemplateFilename, roundTemplateCoordinate, splitTemplateFilenameKey } from './splitTemplateFormat';
 import { enumRevisionChanged, readTemplateFileRevision, requireEnumRevision, requireTemplateFileMetadata, TemplateFileRevision } from './templateFileRevision';
-import { commitTemplateFile, discardPreparedTemplateFile, prepareTemplateFileMove, prepareTemplateFileWorkspace, probeTemplateFileRestoration, rollbackTemplateFile, TemplateFileMove, verifyTemplateBackups } from './templateFileTransaction';
+import { commitTemplateFile, discardPreparedTemplateFile, prepareTemplateFileMove, prepareTemplateFileWorkspace, probeTemplateFileRestoration, rollbackTemplateFile, TemplateExportRolledBackError, TemplateFileMove, TemplateRollbackCapture, verifyTemplateBackups } from './templateFileTransaction';
 
 export class SplitTemplateExportCancelledError extends Error {}
 
@@ -107,8 +107,6 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
       let decoded: ReturnType<typeof decodeRgba>;
       try {
         const bytes = fs.readFileSync(source);
-        // The shared screenshot decoder supports non-interlaced PNG, JPEG, and BMP.
-        if (bytes.length > 28 && bytes.readUInt32BE(0) === 0x89504e47 && bytes[28] !== 0) throw new Error('interlaced PNG');
         decoded = decodeRgba(bytes);
       } catch {
         throw new Error(tr('Could not read template source image: {file}', { file: path.basename(source) }));
@@ -174,13 +172,31 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
       throw outputChanged();
     }
     const newFiles = new Set([...seen.values()].map(entry => entry.filename));
-    moves.push(...[...new Set([...oldFiles, ...newFiles])].map(filename => ({
-      destination: path.join(targetDirectory, filename),
-      staged: newFiles.has(filename) ? path.join(stagedDirectory, filename) : undefined,
-      backup: path.join(stagingRoot, 'old', filename),
-      expected: oldRevisions.get(filename) ?? { exists: false },
-      changed: outputChanged,
-    })));
+    const replacements = new Map<string, string>();
+    for (const filename of newFiles) {
+      if (oldRevisions.has(filename)) { replacements.set(filename, filename); continue; }
+      const current = readTemplateFileRevision(path.join(targetDirectory, filename));
+      if (!current.exists) continue;
+      // On case-insensitive filesystems the new spelling still names the old inode.
+      const original = oldFiles.find(old => {
+        const previous = oldRevisions.get(old)!;
+        return splitTemplateFilenameKey(old) === splitTemplateFilenameKey(filename) && previous.exists && previous.identity === current.identity;
+      });
+      if (original) replacements.set(original, filename);
+    }
+    for (const original of oldFiles) {
+      const replacement = replacements.get(original);
+      moves.push({
+        destination: path.join(targetDirectory, replacement ?? original), original: path.join(targetDirectory, original),
+        staged: replacement ? path.join(stagedDirectory, replacement) : undefined,
+        backup: path.join(stagingRoot, 'old', original), expected: oldRevisions.get(original)!, changed: outputChanged,
+      });
+    }
+    const replaced = new Set(replacements.values());
+    for (const filename of newFiles) if (!replaced.has(filename)) moves.push({
+      destination: path.join(targetDirectory, filename), staged: path.join(stagedDirectory, filename),
+      backup: path.join(stagingRoot, 'old', filename), expected: { exists: false }, changed: outputChanged,
+    });
     if (enumFile && stagedEnum) moves.push({
       destination: enumFile, staged: stagedEnum, backup: path.join(enumStagingRoot!, 'old', path.basename(enumFile)),
       expected: originalEnumRevision!, changed: () => enumRevisionChanged(enumFile),
@@ -192,14 +208,14 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
     }
     for (const move of moves) prepareTemplateFileMove(move, workspaces.get(path.dirname(move.destination))!);
     for (const move of moves) {
-      if (move.expected.exists) probeTemplateFileRestoration(move.destination, workspaces.get(path.dirname(move.destination))!);
+      if (move.expected.exists) probeTemplateFileRestoration(move.original ?? move.destination, workspaces.get(path.dirname(move.destination))!);
     }
     await beforeCommit?.();
     cancelled();
     // Only short checks remain before capture; each captured backup is then fully hashed.
     const readyFiles = existingCrops(targetDirectory);
     if (readyFiles.length !== oldFiles.length || readyFiles.some((filename, index) => filename !== oldFiles[index])) throw outputChanged();
-    for (const move of moves) requireTemplateFileMetadata(move.destination, move.expected, move.changed);
+    for (const move of moves) requireTemplateFileMetadata(move.original ?? move.destination, move.expected, move.changed);
     try {
       for (const move of moves) {
         commitTemplateFile(move, workspaces.get(path.dirname(move.destination))!);
@@ -208,15 +224,24 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
       if (publishedFiles.length !== newFiles.size || publishedFiles.some(filename => !newFiles.has(filename))) throw outputChanged();
     } catch (error) {
       const rollbackErrors: string[] = [];
+      const retained: TemplateRollbackCapture[] = [];
       for (const move of [...moves].reverse()) {
-        try { rollbackTemplateFile(move, workspaces.get(path.dirname(move.destination))!); }
+        try {
+          const captured = rollbackTemplateFile(move, workspaces.get(path.dirname(move.destination))!);
+          if (captured) retained.push(captured);
+        }
         catch (rollbackError) { rollbackErrors.push(String(rollbackError)); }
       }
       if (rollbackErrors.length) {
         preserveStaging = true;
         throw new Error(tr('Split export rollback failed; backups remain at {paths}: {error}', {
-          paths: [stagingRoot, enumStagingRoot, ...workspaces.values()].filter(Boolean).join(', '), error: rollbackErrors.join('; '),
+          paths: [stagingRoot, enumStagingRoot, ...workspaces.values()].filter(Boolean).join(', '),
+          error: [...rollbackErrors, ...retained.map(item => `${item.file} → ${item.captured}`)].join('; '),
         }));
+      }
+      if (retained.length) {
+        preserveStaging = true;
+        throw new TemplateExportRolledBackError(retained, error);
       }
       throw error;
     }

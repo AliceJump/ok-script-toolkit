@@ -13,6 +13,7 @@
  *  - 图片被替换后 removeTemplateThumbFile 删掉的是「改动前」那份
  *  - purgeLegacyThumbFiles 只清旧命名（t_/a_），保留新命名（t2_/a2_）
  *  - worker 落盘的文件名与主线程按内容 hash 算出的名字一致
+ *  - worker 实际消息入口保留 Adam7 / 16-bit / palette / tRNS 像素，拒绝损坏 CRC
  *
  * out/pngCrop.js 经 featureData 间接依赖 vscode（扩展宿主注入的模块），
  * Node 下 require 不到，这里做一个空壳桩顶上；被测函数只用 fs/path/crypto。
@@ -23,6 +24,7 @@ const path = require('path');
 
 const Module = require('module');
 const { makeTmpDir } = require('./test-tmp');
+const { pngWorkerFixtures, corruptPixelCrc, workerMessage } = require('./worker-image-fixtures');
 const stubDir = makeTmpDir('ok-vscode-stub');
 const VSCODE_STUB = path.join(stubDir, 'vscode.js');
 fs.writeFileSync(VSCODE_STUB, 'module.exports = {};\n');
@@ -144,6 +146,38 @@ async function main() {
   } finally {
     pngCrop.disposeCropWorkerPool();
   }
+
+  // Direct messages guarantee these cases exercise the worker, not the synchronous cache-miss fallback.
+  for (const image of pngWorkerFixtures()) {
+    const imagePath = path.join(tmpRoot, 'worker-formats', `${image.name}.png`);
+    fs.mkdirSync(path.dirname(imagePath), { recursive: true });
+    fs.writeFileSync(imagePath, image.bytes);
+    const bbox = [0, 0, image.width, image.height];
+    const reply = await workerMessage(path.join(root, 'out', 'pngCropWorker.js'), {
+      id: image.name, imagePath, bboxes: [{ bbox, targetHeight: image.height }],
+      thumbDir: path.join(thumbDir, 'worker-formats'),
+    });
+    assert.ok(!reply.error, `${image.name}: ${reply.error}`);
+    assert.strictEqual(reply.results.length, 1, `${image.name}: the actual worker returns a crop`);
+    assert.strictEqual(reply.results[0].fromDisk, false, `${image.name}: the worker decoded these pixels`);
+    const workerBytes = fs.readFileSync(reply.results[0].filePath);
+    const workerImage = pngCrop.decodeRgba(workerBytes);
+    assert.deepStrictEqual([workerImage.width, workerImage.height], [image.width, image.height]);
+    assert.deepStrictEqual(workerImage.rgba, image.expected, `${image.name}: worker output preserves the source samples`);
+    const inlineUrl = pngCrop.cropTemplateToDataUrlCached(imagePath, bbox, image.height);
+    assert.ok(inlineUrl);
+    assert.deepStrictEqual(workerBytes, Buffer.from(inlineUrl.split(',')[1], 'base64'),
+      `${image.name}: worker and synchronous crop pixels and encoding agree`);
+  }
+  const corruptPath = path.join(tmpRoot, 'worker-formats', 'bad-pixel-crc.png');
+  fs.writeFileSync(corruptPath, corruptPixelCrc(solidPng(8, RED)));
+  const corruptReply = await workerMessage(path.join(root, 'out', 'pngCropWorker.js'), {
+    id: 'crc', imagePath: corruptPath, bboxes: [{ bbox: BBOX, targetHeight: 8 }],
+    thumbDir: path.join(thumbDir, 'worker-formats'),
+  });
+  assert.ok(corruptReply.error, 'the worker reports a damaged CRC instead of caching invalid pixels');
+  assert.deepStrictEqual(corruptReply.results, []);
+  console.log('ok  thumbnail worker PNG pixels: Adam7 / 16-bit / palette / tRNS + CRC rejection');
 
   /* ---- 8. 模板目录名可配：来源判定必须跟着注入值走 ---- */
   //
