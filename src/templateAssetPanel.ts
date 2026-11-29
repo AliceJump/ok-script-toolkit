@@ -23,8 +23,10 @@ import { readPoints } from './pointResourceStore';
 import { positionResources } from './resourceAuthoring';
 import { applySharedAssets, getNonce } from './webviewHtml';
 import {
+  collectPositionRuntime,
   PositionPublishFormat,
   PositionPublishOptions,
+  PositionPublishResult,
   publishPositionsByFormat,
   positionPublishOutputFiles,
 } from './positionPublishStore';
@@ -55,6 +57,7 @@ interface TemplatePublishPlan {
   packedWarning?: string;
   combinedPositions?: PositionPublishPlan;
   positionProtectedPaths?: readonly string[];
+  approvedPositionSources?: readonly string[];
 }
 
 class TemplatePublishPlanChangedError extends Error {
@@ -156,12 +159,14 @@ async function checkTemplatePublishTarget(
   enumFile?: string,
   allowConfirmation = true,
   positionFiles?: readonly string[],
-): Promise<{ status: 'ready' | 'retry' | 'cancel'; packedWarning?: string; positionProtectedPaths?: readonly string[] }> {
+  approvedPositionSources?: readonly string[],
+): Promise<{ status: 'ready' | 'retry' | 'cancel'; packedWarning?: string; positionProtectedPaths?: readonly string[]; positionSources?: readonly string[] }> {
   for (;;) {
     const { pythonPath } = getProjectConfig();
     const config = await probeWindowConfig(projectRoot, pythonPath);
     const sources = resolveSplitFeatureFolders(projectRoot, config?.templateFolder, config?.templateFolderDeclared);
     let positionProtectedPaths: readonly string[] | undefined;
+    let positionSources: readonly string[] | undefined;
     if (format === 'packed' && !config) {
       void vscode.window.showWarningMessage(tr('The runtime template configuration could not be read. Fix the interpreter or configuration before publishing Packed COCO.'));
       return { status: 'retry' };
@@ -175,6 +180,10 @@ async function checkTemplatePublishTarget(
         void vscode.window.showWarningMessage(tr('The runtime template configuration could not be read. Fix the interpreter or configuration before publishing templates and positions together.'));
         return { status: 'retry' };
       }
+      positionSources = [sources.main, sources.custom].filter((directory): directory is string => !!directory)
+        .map(directory => templatePublishPhysicalKey(path.resolve(directory)));
+      if (approvedPositionSources && (positionSources.length !== approvedPositionSources.length ||
+        positionSources.some((directory, index) => directory !== approvedPositionSources[index]))) return { status: 'retry' };
       const splitFolders = [sources.main, sources.custom,
         ...(format === 'split' ? [path.join(targetFolder, 'templates')] : [])].filter((directory): directory is string => !!directory);
       const templateOutputs = [
@@ -255,7 +264,7 @@ async function checkTemplatePublishTarget(
         continue;
       }
     }
-    return { status: 'ready', packedWarning: warningIdentity, positionProtectedPaths };
+    return { status: 'ready', packedWarning: warningIdentity, positionProtectedPaths, positionSources };
   }
 }
 
@@ -724,7 +733,21 @@ class AssetGalleryController {
     if (beforeWrite && !(await beforeWrite())) return false;
     if (!rootStillMatches()) return false;
     const directory = templatesDirectory(plan.root);
-    let result = publishPositionsByFormat(plan.root, directory, plan.format, plan.options, checkOutputs);
+    const publish = async (options: PositionPublishOptions): Promise<PositionPublishResult | undefined> => {
+      if (!rootStillMatches()) return undefined;
+      // Collection may take long enough for the runtime configuration to change.
+      // Revalidate afterwards, then write this detached projection without collecting again.
+      const prepared = beforeWrite ? collectPositionRuntime(plan.root, directory, options) : undefined;
+      if (prepared) {
+        if (prepared.errors.length || !prepared.file.positions.length) {
+          return { ok: false, errors: prepared.errors.length ? prepared.errors : ['empty'], files: [] };
+        }
+        if (!(await beforeWrite!()) || !rootStillMatches()) return undefined;
+      }
+      return publishPositionsByFormat(plan.root, directory, plan.format, options, checkOutputs, prepared);
+    };
+    let result = await publish(plan.options);
+    if (!result) return false;
     if (!result.ok && result.errors.includes('manual') && result.protectedFiles?.length) {
       const names = result.protectedFiles.map(file => path.relative(plan.root, file)).join('\n');
       const overwrite = await vscode.window.showWarningMessage(
@@ -733,12 +756,11 @@ class AssetGalleryController {
         tr('Overwrite'),
       );
       if (overwrite !== tr('Overwrite')) return false;
-      if (beforeWrite && !(await beforeWrite())) return false;
-      if (!rootStillMatches()) return false;
-      result = publishPositionsByFormat(plan.root, directory, plan.format, {
+      result = await publish({
         ...plan.options,
         overwriteManual: true,
-      }, checkOutputs);
+      });
+      if (!result) return false;
     }
 
     if (!result.ok) {
@@ -925,7 +947,7 @@ class AssetGalleryController {
       if (positions.expectedPhysicalOutputs) requirePositionPublishOutputs(positions, positionFiles);
     }
     const check = await checkTemplatePublishTarget(plan.projectRoot, plan.targetFolder, plan.format, plan.packedWarning,
-      plan.generateEnum ? plan.absEnumPath : undefined, allowConfirmation, positionFiles);
+      plan.generateEnum ? plan.absEnumPath : undefined, allowConfirmation, positionFiles, plan.approvedPositionSources);
     if (!publicationRootMatches(this.data, plan.projectRoot)) throw new vscode.CancellationError();
     if (check.status === 'ready') {
       if (positions?.expectedPhysicalOutputs) requirePositionPublishOutputs(positions,
@@ -933,6 +955,7 @@ class AssetGalleryController {
       this.requireReviewedEnum(plan);
       plan.packedWarning = check.packedWarning;
       plan.positionProtectedPaths = check.positionProtectedPaths;
+      plan.approvedPositionSources ??= check.positionSources;
     }
     return check.status;
   }

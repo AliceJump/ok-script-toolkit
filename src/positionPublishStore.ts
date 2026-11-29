@@ -37,6 +37,11 @@ export interface PositionPublishResult {
   protectedFiles?: string[];
 }
 
+export interface PositionRuntimeSnapshot {
+  file: RuntimePositionFile;
+  errors: string[];
+}
+
 interface FileSnapshot {
   exists: boolean;
   text?: string;
@@ -72,7 +77,7 @@ export function collectPositionRuntime(
   root: string,
   directory: string,
   selection: PositionResourceSelection,
-): { file: RuntimePositionFile; errors: string[] } {
+): PositionRuntimeSnapshot {
   if (!selection.rect && !selection.point) {
     return { file: { version: 2, positions: [] }, errors: ['selection'] };
   }
@@ -225,8 +230,9 @@ export function publishPositionJson(
   relativeTarget: string,
   overwriteExisting = false,
   beforeWrite?: (files: readonly string[]) => boolean,
+  prepared?: PositionRuntimeSnapshot,
 ): PositionPublishResult {
-  const projected = collectPositionRuntime(root, directory, selection);
+  const projected = prepared ?? collectPositionRuntime(root, directory, selection);
   if (projected.errors.length) return { ok: false, errors: projected.errors, files: [] };
   if (!projected.file.positions.length) return { ok: false, errors: ['empty'], files: [] };
   const target = ensureInsideRoot(root, relativeTarget);
@@ -250,8 +256,9 @@ export function publishPositionPython(
   relativeTargetDir: string,
   overwriteManual = false,
   beforeWrite?: (files: readonly string[]) => boolean,
+  prepared?: PositionRuntimeSnapshot,
 ): PositionPublishResult {
-  const projected = collectPositionRuntime(root, directory, selection);
+  const projected = prepared ?? collectPositionRuntime(root, directory, selection);
   if (projected.errors.length) return { ok: false, errors: projected.errors, files: [] };
   if (!projected.file.positions.length) return { ok: false, errors: ['empty'], files: [] };
   const targetDir = ensureInsideRoot(root, relativeTargetDir);
@@ -291,9 +298,10 @@ export function publishPositionsByFormat(
   format: PositionPublishFormat,
   options: PositionPublishOptions,
   beforeWrite?: (files: readonly string[]) => boolean,
+  prepared?: PositionRuntimeSnapshot,
 ): PositionPublishResult {
   const selection = { rect: options.rect, point: options.point };
   return format === 'python'
-    ? publishPositionPython(root, directory, selection, options.pythonTargetDir, options.overwriteManual ?? false, beforeWrite)
-    : publishPositionJson(root, directory, selection, options.jsonTarget, options.overwriteManual ?? false, beforeWrite);
+    ? publishPositionPython(root, directory, selection, options.pythonTargetDir, options.overwriteManual ?? false, beforeWrite, prepared)
+    : publishPositionJson(root, directory, selection, options.jsonTarget, options.overwriteManual ?? false, beforeWrite, prepared);
 }

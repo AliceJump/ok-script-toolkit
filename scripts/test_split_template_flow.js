@@ -18,7 +18,7 @@ function reset(overrides = {}) {
     probes: [], writes: [], commits: [], warnings: [], notices: [], errors: [], settings: [], inputs: 0,
     save: undefined, probeHook: undefined, beforeProgress: undefined, warningHook: undefined,
     enumName: 'Labels',
-    resources: ['template', 'point'], positionPublish: undefined, positionCollect: undefined,
+    resources: ['template', 'point'], positionPublish: undefined, positionCollect: undefined, positionPoint: { x: 20, y: 30 },
   }, overrides);
 }
 reset();
@@ -79,7 +79,7 @@ const positionDependencies = {
   './pointResourceStore': { pointAuthoringPositions: () => {
     state.positionCollect?.();
     return { errors: [], images: [{ file: 'source.png', width: 100, height: 100 }],
-      items: [{ path: 'screen.button', image: 'source.png', kind: 'point', point: { x: 20, y: 30 } }] };
+      items: [{ path: 'screen.button', image: 'source.png', kind: 'point', point: state.positionPoint }] };
   } },
   './boxResourceStore': { authoringReadErrors: () => [], readAuthoringFile: () => ({ boxes: [], images: [] }) },
 };
@@ -112,6 +112,7 @@ const dependencies = {
   './boxResourceStore': { boxAnnotationData: () => ({ readErrors: [], data: { annotations: [] } }) },
   './pointResourceStore': { readPoints: () => ({ errors: [], file: { points: [{}] } }) },
   './positionPublishStore': {
+    collectPositionRuntime: (...args) => realPositionStore.collectPositionRuntime(...args),
     publishPositionsByFormat: (...args) => state.positionPublish(...args),
     positionPublishOutputFiles: require('../out/positionPublishStore').positionPublishOutputFiles,
   },
@@ -631,7 +632,81 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
   }
 
   for (const format of ['json', 'python']) {
-    for (const phase of ['probe', 'collect', 'physical-ancestor']) {
+    for (const phase of ['collect', 'overwrite']) for (const change of ['conflict', 'safe', 'disabled', 'unknown']) {
+      reset({ targets: ['ok_tasks/assets'], enumPath: '',
+        windowConfig: { templateFolder: 'approved-position-source', templateFolderDeclared: true } });
+      const joint = controller();
+      const relative = `fresh-position-${format}-${phase}-${change}`;
+      const directory = path.join(project, relative);
+      const names = format === 'json' ? ['positions.json'] : ['ScreenRatio.py', 'PositionMap.py'];
+      fs.mkdirSync(directory);
+      if (phase === 'overwrite') for (const name of names) fs.writeFileSync(path.join(directory, name), `manual ${name}`);
+      joint.preparePositionPublish = async () => ({ root: project, format,
+        options: { rect: false, point: true, jsonTarget: `${relative}/positions.json`, pythonTargetDir: relative } });
+      const changeConfig = () => {
+        state.windowConfig = change === 'unknown' ? undefined : {
+          templateFolder: change === 'conflict' ? relative : change === 'disabled' ? null : 'another-safe-position-source',
+          templateFolderDeclared: true,
+        };
+      };
+      let collected = 0, probesAfterCollect = 0, writerCalls = 0;
+      state.positionCollect = () => { collected++; if (phase === 'collect') changeConfig(); };
+      state.probeHook = () => { if (collected) probesAfterCollect++; };
+      state.warningHook = (_message, options, action) => {
+        if (!options?.modal) return undefined;
+        assert.strictEqual(action, 'Overwrite');
+        assert.strictEqual(phase, 'overwrite');
+        changeConfig();
+        return action;
+      };
+      state.positionPublish = (...args) => { writerCalls++; return realPositionStore.publishPositionsByFormat(...args); };
+      try {
+        await methods.handlePublish.call(joint);
+        assert.strictEqual(collected, phase === 'collect' ? 1 : 2, `${format}/${phase}/${change}: each attempt collects only once`);
+        assert.strictEqual(probesAfterCollect, collected, 'each collected snapshot is followed by a fresh configuration probe');
+        assert.strictEqual(writerCalls, phase === 'collect' ? 0 : 1, 'changed or unknown sources stop before any actual write');
+        assert.strictEqual(state.writes.length, 0);
+        if (phase === 'overwrite') for (const name of names) assert.strictEqual(fs.readFileSync(path.join(directory, name), 'utf8'), `manual ${name}`);
+        else assert.deepStrictEqual(fs.readdirSync(directory), []);
+        assert(state.warnings.some(warning => /publishing options changed|configuration could not be read/.test(warning.message)));
+      } finally { clearDirectory(directory); }
+    }
+
+    reset();
+    const joint = controller();
+    const relative = `prepared-position-${format}`;
+    joint.preparePositionPublish = async () => ({ root: project, format,
+      options: { rect: false, point: true, jsonTarget: `${relative}/positions.json`, pythonTargetDir: relative } });
+    let collected = 0;
+    const events = [];
+    state.positionCollect = () => { collected++; events.push('collect'); };
+    state.probeHook = () => {
+      if (collected) { events.push('probe'); state.positionPoint = { x: 90, y: 80 }; }
+    };
+    state.positionPublish = (...args) => { events.push('write'); return realPositionStore.publishPositionsByFormat(...args); };
+    await methods.handlePublish.call(joint);
+    assert.strictEqual(collected, 1, 'writing the prepared projection cannot collect again after the last probe');
+    assert.deepStrictEqual(events.slice(0, 3), ['collect', 'probe', 'write']);
+    const output = path.join(project, relative, format === 'json' ? 'positions.json' : 'PositionMap.py');
+    if (format === 'json') assert.deepStrictEqual(JSON.parse(fs.readFileSync(output, 'utf8')).positions[0].coordinates, [0.2, 0.3]);
+    else assert(fs.readFileSync(output, 'utf8').includes('button = ScreenRatio(0.2, 0.3)'));
+    assert.strictEqual(state.writes.length, 1);
+    clearDirectory(path.join(project, relative));
+
+    reset({ windowConfig: undefined });
+    const standalone = controller();
+    let standaloneCollects = 0;
+    state.positionCollect = () => { standaloneCollects++; };
+    state.positionPublish = (...args) => realPositionStore.publishPositionsByFormat(...args);
+    assert.strictEqual(await methods.executePositionPublish.call(standalone, { root: project, format,
+      options: { rect: false, point: true, jsonTarget: `${relative}/positions.json`, pythonTargetDir: relative } }), true);
+    assert.strictEqual(standaloneCollects, 1);
+    assert.strictEqual(state.probes.length, 0, 'standalone Position publishing retains its synchronous writer and does not need template configuration');
+    clearDirectory(path.join(project, relative));
+  }
+
+  for (const format of ['json', 'python']) {
+    for (const phase of ['probe', 'collect', 'post-collect-probe', 'physical-ancestor']) {
       reset();
       const joint = controller();
       const initialOutput = path.join(project, 'position-reviewed');
@@ -659,6 +734,11 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
           }
         };
         if (phase === 'probe') state.probeHook = retarget;
+        else if (phase === 'post-collect-probe') {
+          let collected = false;
+          state.positionCollect = () => { collected = true; };
+          state.probeHook = () => { if (collected) retarget(); };
+        }
         else state.positionCollect = retarget;
         state.positionPublish = (...args) => realPositionStore.publishPositionsByFormat(...args);
         try {
@@ -709,7 +789,7 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
         for (const directory of [first, second]) for (const name of names) {
           assert.strictEqual(fs.readFileSync(path.join(directory, name), 'utf8'), `manual ${directory}/${name}`);
         }
-        assert(state.warnings.some(warning => warning.message.includes('publishing options changed')));
+        assert(state.warnings.some(warning => /publishing options changed|active Split template folder/.test(warning.message)));
       } finally { fs.unlinkSync(alias); }
     }
     clearDirectory(first); clearDirectory(second);
