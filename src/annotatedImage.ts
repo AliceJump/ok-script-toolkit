@@ -1,4 +1,5 @@
 import * as crypto from 'crypto';
+import { ANNOTATED_THUMB_PREFIX } from './thumbnailCacheVersion';
 
 function strokeRectInward(
   rgba: Buffer, imgW: number, imgH: number,
@@ -83,5 +84,5 @@ export function renderAnnotatedPixels(
 
 export function annotatedFileName(contentHash: string, bbox: [number, number, number, number]): string {
   const key = crypto.createHash('sha1').update(`v4|${contentHash}|${bbox.join(',')}`).digest('hex').slice(0, 16);
-  return `a2_${key}.png`;
+  return `${ANNOTATED_THUMB_PREFIX}_${key}.png`;
 }

@@ -324,6 +324,24 @@ function write(kind, name, bbox, file = 'source.png') {
     assert.strictEqual(viewed.at(-1)[1].fsPath, path.join(customFolder, 'next.png'));
     assert.strictEqual(viewed.length, 2, 'membership alone cannot authorize a different COCO image row');
 
+    // Hard-linked authoring roots are aliases of one physical annotation row.
+    // A byte-for-byte copy remains a distinct source and must not pick an editor.
+    write('coco_annotations', 'button', [20, 30, 40, 50], 'next.png');
+    fs.unlinkSync(customCocoPath);
+    fs.linkSync(authoringPath, customCocoPath);
+    const linkedImage = path.join(customFolder, 'next.png');
+    fs.unlinkSync(linkedImage);
+    fs.linkSync(nextImage, linkedImage);
+    const beforeLinkedOpen = opened.length;
+    await openCurrentTemplate();
+    assert.strictEqual(opened.length, beforeLinkedOpen + 1, 'hard-linked COCO and image aliases allow exact Split source editing');
+    assert.strictEqual(opened.at(-1)[3], nextImage);
+    assert.strictEqual(opened.at(-1)[8], 1, 'the selected physical row keeps its exact annotation ID');
+    fs.unlinkSync(customCocoPath);
+    fs.copyFileSync(authoringPath, customCocoPath);
+    await openCurrentTemplate();
+    assert.strictEqual(opened.length, beforeLinkedOpen + 1, 'independent identical COCO copies do not open an arbitrary editor');
+
     write('points', 'screen.panel', [90, 80, 0, 0]);
     const ambiguous = items('self.pos.screen.').find(item => item.label === 'panel');
     assert.strictEqual(ambiguous.detail, 'Box · 30×40 / Point · (90, 80)', 'same-name leaf keeps both resource types in one namespace');

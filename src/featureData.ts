@@ -4,7 +4,7 @@ import * as vscode from 'vscode';
 import { cocoFeatureFiles, cocoFeaturePlan, splitFeatureFolders } from './cocoFeaturePath';
 import { templatesDirectory } from './projectConfig';
 import { readImageHeaderSize } from './cocoAnnotationData';
-import { decodeRgba } from './imageDecode';
+import { decodeRgba, requireUnorientedSplitImage } from './imageDecode';
 import { parseSplitTemplateFilename, roundTemplateCoordinate, SplitTemplateFilename } from './splitTemplateFormat';
 import { tr } from './localization';
 
@@ -40,19 +40,61 @@ function splitTemplateFiles(folder: string): string[] {
   }).map(entry => path.join(folder, entry.name)).sort();
 }
 
-function readSplitTemplateFiles(files: readonly string[], sourceRoot: string): Map<string, FeatureTemplate> {
+interface DecodedImageSize {
+  width: number;
+  height: number;
+}
+interface DecodedImageVersion {
+  version: string;
+  size: DecodedImageSize;
+}
+
+class TemplateImageReadError extends Error {
+  constructor(file: string, readonly retryable: boolean) {
+    super(tr('Could not read template source image: {file}', { file }));
+  }
+}
+
+function imageVersion(stat: fs.BigIntStats): string {
+  return `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`;
+}
+
+/** Cache only successfully decoded, stable file versions; failed reads remain retryable. */
+function readDecodedImageSize(file: string, cache?: Map<string, DecodedImageVersion>): DecodedImageSize {
+  let version: string;
+  try {
+    const stat = fs.statSync(file, { bigint: true });
+    if (!stat.isFile()) throw new Error('Not a regular image');
+    version = imageVersion(stat);
+  } catch { throw new TemplateImageReadError(file, true); }
+  const hit = cache?.get(file);
+  if (hit?.version === version) return hit.size;
+  cache?.delete(file);
+  let bytes: Buffer;
+  try { bytes = fs.readFileSync(file); }
+  catch { throw new TemplateImageReadError(file, true); }
+  let size: DecodedImageSize | undefined;
+  try {
+    requireUnorientedSplitImage(bytes);
+    const decoded = decodeRgba(bytes);
+    size = { width: decoded.width, height: decoded.height };
+  } catch { /* A stable but invalid image is distinct from an unavailable read. */ }
+  try {
+    if (imageVersion(fs.statSync(file, { bigint: true })) !== version) throw new Error('Image changed while reading');
+  } catch { throw new TemplateImageReadError(file, true); }
+  if (!size) throw new TemplateImageReadError(file, false);
+  cache?.set(file, { version, size });
+  return size;
+}
+
+function readSplitTemplateFiles(files: readonly string[], sourceRoot: string,
+  imageSizes?: Map<string, DecodedImageVersion>): Map<string, FeatureTemplate> {
   const entries = new Map<string, FeatureTemplate>();
   for (const imagePath of files) {
     const info = parseSplitTemplateFilename(path.basename(imagePath));
     if (!info) throw new Error(tr('Split template folder contains an unsupported file: {file}', { file: imagePath }));
-    let size: { width: number; height: number } | undefined;
-    try {
-      // Only decodable pixels may shadow this source's usable Packed fallback.
-      // FeatureData's source signature avoids re-decoding unchanged runtime files.
-      const decoded = decodeRgba(fs.readFileSync(imagePath));
-      size = { width: decoded.width, height: decoded.height };
-    } catch { /* Report the file using the same localized diagnostic as unreadable headers. */ }
-    if (!size) throw new Error(tr('Could not read template source image: {file}', { file: imagePath }));
+    // Only decodable pixels may shadow this source's usable Packed fallback.
+    const size = readDecodedImageSize(imagePath, imageSizes);
     if (size.width < 1 || size.height < 1 ||
         info.x + size.width > info.referenceWidth || info.y + size.height > info.referenceHeight) {
       throw new Error(tr('Invalid split template geometry: {name}', { name: info.name }));
@@ -85,6 +127,7 @@ export class FeatureData {
   private sourceSignature = '';
   private lastScanMs = 0;
   private reportedSplitErrors = new Map<string, string>();
+  private decodedImageSizes = new Map<string, DecodedImageVersion>();
 
   constructor(root: vscode.WorkspaceFolder | string | undefined) {
     this.rootDir = typeof root === 'string' ? root : root ? root.uri.fsPath : '';
@@ -96,6 +139,7 @@ export class FeatureData {
     this.sourceSignature = '';
     this.lastScanMs = 0;
     this.reportedSplitErrors.clear();
+    this.decodedImageSizes.clear();
   }
 
   /** 需要扫描的 coco 标注文件列表（运行时模板库） */
@@ -124,26 +168,34 @@ export class FeatureData {
         path.resolve(file) !== path.resolve(customCoco) ||
         (preferredCoco !== undefined && path.resolve(file) === path.resolve(preferredCoco))), folder: folders.main },
     ];
+    let retryNeeded = false;
     const version = (file: string): string => {
       try {
         const s = fs.statSync(file, { bigint: true });
-        return `${file}:${s.dev}:${s.ino}:${s.mtimeNs}:${s.ctimeNs}:${s.size}`;
+        return `${file}:${imageVersion(s)}`;
       }
-      catch { return `${file}:missing`; }
+      catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') retryNeeded = true;
+        return `${file}:${code ?? 'unavailable'}`;
+      }
     };
     const snapshots = sources.map(source => {
       let images: string[] = [];
       let error: unknown;
       if (source.folder) {
         try { images = splitTemplateFiles(source.folder); }
-        catch (failure) { error = failure; }
+        catch (failure) { error = failure; retryNeeded = true; }
       }
       return { ...source, images, error };
     });
     const signature = JSON.stringify(snapshots.map(source => [source.root, source.folder, String(source.error ?? ''),
       ...source.coco.map(version), ...source.images.map(version)]));
-    if (!force && signature === this.sourceSignature) return;
-    this.sourceSignature = signature;
+    if (!retryNeeded && signature === this.sourceSignature) return;
+    const currentImages = new Set(snapshots.flatMap(source => source.images));
+    for (const image of this.decodedImageSizes.keys()) {
+      if (!currentImages.has(image)) this.decodedImageSizes.delete(image);
+    }
     this.cache.clear();
     for (const folder of this.reportedSplitErrors.keys()) {
       if (!snapshots.some(source => source.folder === folder)) this.reportedSplitErrors.delete(folder);
@@ -151,14 +203,19 @@ export class FeatureData {
     for (const source of snapshots) {
       for (const cocoPath of source.coco) {
         try { this.loadCoco(cocoPath, JSON.parse(fs.readFileSync(cocoPath, 'utf-8')), source.root); }
-        catch { /* Invalid/missing runtime COCO must not disable Split previews. */ }
+        catch (error) {
+          // Invalid/missing runtime COCO must not disable Split previews. Other IO failures may recover.
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code && code !== 'ENOENT' && code !== 'ENOTDIR') retryNeeded = true;
+        }
       }
       if (source.folder) {
         try {
           if (source.error) throw source.error;
-          for (const [name, entry] of readSplitTemplateFiles(source.images, source.root)) this.cache.set(name, entry);
+          for (const [name, entry] of readSplitTemplateFiles(source.images, source.root, this.decodedImageSizes)) this.cache.set(name, entry);
           this.reportedSplitErrors.delete(source.folder);
         } catch (error) {
+          if (error instanceof TemplateImageReadError && error.retryable) retryNeeded = true;
           const message = error instanceof Error ? error.message : String(error);
           if (this.reportedSplitErrors.get(source.folder) !== message) {
             this.reportedSplitErrors.set(source.folder, message);
@@ -169,6 +226,9 @@ export class FeatureData {
         }
       }
     }
+    // Accessors retry transient IO after the normal scan interval. Confirmed bad
+    // content keeps its processed signature until that file's version changes.
+    this.sourceSignature = retryNeeded ? '' : signature;
   }
 
   private loadCoco(cocoPath: string, data: any, sourceRoot: string): void {
@@ -352,10 +412,10 @@ export function findRuntimeTemplateSource(
   const seen = new Set<string>();
   const candidates = (getOkTemplateCocoIndex(rootDir, true, true).get(name) ?? []).filter(entry => {
     try {
-      if (!fs.statSync(entry.imagePath).isFile()) return false;
       // A rounded crop does not identify an authoring row. Only repeated reads
       // of the same row through aliases of its COCO and image can collapse.
-      const key = JSON.stringify([fs.realpathSync(entry.sourceCocoPath), entry.sourceAnnotationIndex, fs.realpathSync(entry.imagePath)]);
+      const key = JSON.stringify([physicalFileIdentity(entry.sourceCocoPath), entry.sourceAnnotationIndex,
+        physicalFileIdentity(entry.imagePath)]);
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
@@ -371,5 +431,20 @@ export function findRuntimeTemplateSource(
     return source?.width === split.referenceWidth && source.height === split.referenceHeight
       && x === split.x && y === split.y && w === crop.width && h === crop.height;
   });
-  return matches.length === 1 && Number.isInteger(matches[0].annotationId) ? matches[0] : undefined;
+  if (matches.length !== 1 || !Number.isInteger(matches[0].annotationId)) return undefined;
+  const match = matches[0];
+  try {
+    const size = readDecodedImageSize(match.imagePath, originalImageSizes);
+    return size.width === split.referenceWidth && size.height === split.referenceHeight ? match : undefined;
+  } catch { return undefined; }
+}
+
+const originalImageSizes = new Map<string, DecodedImageVersion>();
+
+function physicalFileIdentity(file: string): string {
+  const stat = fs.statSync(file, { bigint: true });
+  if (!stat.isFile()) throw new Error('Not a regular source file');
+  // realpath resolves symlinks but not hard links. If this filesystem has no
+  // usable inode, retain path identity rather than collapse independent files.
+  return stat.ino !== 0n ? `inode:${stat.dev}:${stat.ino}` : `path:${fs.realpathSync(file)}`;
 }

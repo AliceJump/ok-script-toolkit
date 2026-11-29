@@ -172,6 +172,15 @@ function ensureInsideRoot(root: string, relative: string): string | undefined {
   return target;
 }
 
+/** The same concrete destinations checked by the JSON and Python writers. */
+export function positionPublishOutputFiles(root: string, format: PositionPublishFormat, options: PositionPublishOptions): string[] {
+  const names = format === 'python'
+    ? [path.join(options.pythonTargetDir, 'ScreenRatio.py'), path.join(options.pythonTargetDir, 'PositionMap.py')]
+    : [options.jsonTarget];
+  const files = names.map(name => ensureInsideRoot(root, name));
+  return files.every((file): file is string => file !== undefined) ? files : [];
+}
+
 function isGeneratedPython(file: string): boolean {
   if (!fs.existsSync(file)) return true;
   try {

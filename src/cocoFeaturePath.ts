@@ -129,5 +129,6 @@ export function splitFeatureRelPaths(rootDir: string): string[] {
   const { main, custom } = splitFeatureFolders(rootDir);
   return [...new Set([main, custom].filter((value): value is string => !!value))]
     .map(folder => path.relative(rootDir, folder).replace(/\\/g, '/'))
-    .filter(rel => rel.length > 0 && rel !== '..' && !rel.startsWith('../') && !path.isAbsolute(rel));
+    .filter(rel => rel !== '..' && !rel.startsWith('../') && !path.isAbsolute(rel))
+    .map(rel => rel || '.');
 }

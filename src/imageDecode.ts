@@ -2,6 +2,47 @@ import { decode as jpegDecode } from 'jpeg-js';
 import { PNG } from 'pngjs';
 import { inflateSync } from 'zlib';
 
+/** IFD0 orientation only: thumbnails and non-EXIF APP1 segments do not orient the source. */
+export function jpegExifOrientation(buf: Buffer): number {
+  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return 1;
+  for (let offset = 2; offset < buf.length;) {
+    if (buf[offset++] !== 0xff) return 1;
+    while (offset < buf.length && buf[offset] === 0xff) offset++;
+    const marker = buf[offset++];
+    if (marker === 0xda || marker === 0xd9) return 1;
+    if (marker === 0x01 || marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (offset + 2 > buf.length) return 1;
+    const length = buf.readUInt16BE(offset), end = offset + length;
+    if (length < 2 || end > buf.length) return 1;
+    const start = offset + 2;
+    if (marker === 0xe1 && length >= 16 && buf.toString('ascii', start, start + 6) === 'Exif\0\0') {
+      const tiff = buf.subarray(start + 6, end);
+      const order = tiff.toString('ascii', 0, 2);
+      if (order !== 'II' && order !== 'MM') return 1;
+      const short = (at: number) => order === 'II' ? tiff.readUInt16LE(at) : tiff.readUInt16BE(at);
+      const long = (at: number) => order === 'II' ? tiff.readUInt32LE(at) : tiff.readUInt32BE(at);
+      if (short(2) !== 42) return 1;
+      const ifd = long(4);
+      if (ifd > tiff.length - 2) return 1;
+      const count = short(ifd);
+      if (count > Math.floor((tiff.length - ifd - 2) / 12)) return 1;
+      for (let entry = ifd + 2; entry < ifd + 2 + count * 12; entry += 12) {
+        if (short(entry) !== 0x0112 || short(entry + 2) !== 3 || long(entry + 4) !== 1) continue;
+        const orientation = short(entry + 8);
+        return orientation >= 1 && orientation <= 8 ? orientation : 1;
+      }
+    }
+    offset = end;
+  }
+  return 1;
+}
+
+/** Split geometry follows cv2.imread, which rotates EXIF-oriented JPEGs. */
+export function requireUnorientedSplitImage(buf: Buffer): void {
+  const orientation = jpegExifOrientation(buf);
+  if (orientation !== 1) throw new Error(`JPEG EXIF orientation ${orientation} is not supported for Split sources. Rotate the image and save it as PNG before publishing Split templates.`);
+}
+
 // Pure Node image decoding, shared by runtime validation and synchronous previews.
 function validatePngInflate(buf: Buffer): number[] | undefined {
   if (buf.length < 33) throw new Error('truncated png header');
@@ -53,10 +94,11 @@ function decodeJpegRgba(buf: Buffer): { width: number; height: number; rgba: Buf
 
 /** 解码 BMP 为 RGBA8 像素（支持 24/32bpp BI_RGB 与 BI_BITFIELDS） */
 function decodeBmpRgba(buf: Buffer): { width: number; height: number; rgba: Buffer } {
-  if (buf.length < 26 || buf[0] !== 0x42 || buf[1] !== 0x4d) throw new Error('not a bmp');
+  if (buf.length < 54 || buf[0] !== 0x42 || buf[1] !== 0x4d) throw new Error('not a bmp');
   const pixelOffset = buf.readUInt32LE(10);
   const headerSize = buf.readUInt32LE(14);
   if (headerSize < 40) throw new Error(`unsupported bmp header size ${headerSize}`);
+  if (headerSize > buf.length - 14 || pixelOffset < 14 + headerSize) throw new Error('truncated bmp header');
   const width = buf.readInt32LE(18);
   const heightRaw = buf.readInt32LE(22);
   const height = Math.abs(heightRaw);
@@ -66,15 +108,23 @@ function decodeBmpRgba(buf: Buffer): { width: number; height: number; rgba: Buff
   if (width <= 0 || height <= 0) throw new Error('invalid bmp dimensions');
   if (compression !== 0 && compression !== 3) throw new Error(`unsupported bmp compression ${compression}`);
   if (bpp !== 24 && bpp !== 32) throw new Error(`unsupported bmp bpp ${bpp}`);
-  // BITMAPV4HEADER（108 字节）起才有显式 alpha 掩码；BI_RGB 32bpp 第 4 字节视作不透明
-  const alphaMask = bpp === 32 && compression === 3 && headerSize >= 108 ? buf.readUInt32LE(66) >>> 0 : 0;
-  const maskShift = (mask: number) => {
-    let m = mask;
-    let s = 0;
-    while (m > 0 && (m & 1) === 0) { m >>>= 1; s++; }
-    return s;
+  const bitfields = bpp === 32 && compression === 3;
+  if (compression === 3 && !bitfields) throw new Error('unsupported bmp bitfields depth');
+  // RGB masks follow BITMAPINFOHEADER, or occupy the same offsets inside V2+ headers.
+  if (bitfields && (buf.length < 66 || pixelOffset < 66)) throw new Error('truncated bmp masks');
+  const rgbMasks = bitfields ? [buf.readUInt32LE(54), buf.readUInt32LE(58), buf.readUInt32LE(62)] : [];
+  const alphaMask = bitfields && headerSize >= 56 ? buf.readUInt32LE(66) : 0;
+  const channel = (mask: number): ((pixel: number) => number) => {
+    if (!mask) throw new Error('invalid bmp channel mask');
+    let shift = 0;
+    while (((mask >>> shift) & 1) === 0) shift++;
+    const maximum = mask >>> shift;
+    if ((maximum & (maximum + 1)) !== 0) throw new Error('noncontiguous bmp channel mask');
+    return pixel => Math.floor(((pixel & mask) >>> shift) * 255 / maximum);
   };
-  const alphaShift = alphaMask ? maskShift(alphaMask) : 24;
+  const masks = [...rgbMasks, ...(alphaMask ? [alphaMask] : [])];
+  if (masks.some((mask, index) => masks.slice(index + 1).some(other => (mask & other) !== 0))) throw new Error('overlapping bmp channel masks');
+  const rgb = rgbMasks.map(channel), alpha = alphaMask ? channel(alphaMask) : undefined;
   const rowBytes = (bpp * width + 7) >> 3;
   const rowSize = (rowBytes + 3) & ~3; // 每行按 4 字节对齐
   const rgba = Buffer.alloc(width * height * 4);
@@ -84,10 +134,18 @@ function decodeBmpRgba(buf: Buffer): { width: number; height: number; rgba: Buff
     let src = srcRow;
     let dst = y * width * 4;
     for (let x = 0; x < width; x++, src += bpp / 8, dst += 4) {
-      rgba[dst] = buf[src + 2];     // BGR 内存序 → RGBA
-      rgba[dst + 1] = buf[src + 1];
-      rgba[dst + 2] = buf[src];
-      rgba[dst + 3] = bpp === 24 ? 255 : alphaMask ? (buf.readUInt32LE(src) & alphaMask) >>> alphaShift : 255;
+      if (bitfields) {
+        const pixel = buf.readUInt32LE(src);
+        rgba[dst] = rgb[0](pixel);
+        rgba[dst + 1] = rgb[1](pixel);
+        rgba[dst + 2] = rgb[2](pixel);
+        rgba[dst + 3] = alpha ? alpha(pixel) : 255;
+      } else {
+        rgba[dst] = buf[src + 2]; // BI_RGB stores BGR bytes; its spare byte is not alpha.
+        rgba[dst + 1] = buf[src + 1];
+        rgba[dst + 2] = buf[src];
+        rgba[dst + 3] = 255;
+      }
     }
   }
   return { width, height, rgba };

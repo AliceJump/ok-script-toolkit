@@ -267,6 +267,43 @@ const run = (async () => {
   } finally {
     deleted.dispose();
   }
+  const rootSource = harness();
+  try {
+    const initial = rootSource.featurePaths.refreshCocoFeaturePath(rootA);
+    rootSource.requests[0].resolve({ templateFolder: '.', templateFolderDeclared: true });
+    await initial;
+    await settle();
+    rootSource.runImmediateTimers(true);
+    assert(Array.from(rootSource.featurePaths.splitFeatureRelPaths(rootA)).includes('.'),
+      'a configured project-root Split source keeps an explicit relative identity');
+    const watcher = rootSource.watchers.at(-1);
+    assert(watcher.pattern.pattern.startsWith('{*.[pP][nN][gG],**/'),
+      'the root PNG glob is outside the recursive pattern');
+    assert(!watcher.pattern.pattern.includes('**/{'), 'VS Code receives a flat brace group, not nested unions');
+    const imagePath = path.join(rootA, 'button_100x100_0_0.png');
+    rootSource.deleteOnRefresh(imagePath);
+    const beforeFeatures = rootSource.refreshes.features;
+    const beforeGalleries = rootSource.refreshes.galleries;
+    watcher.delete({ fsPath: imagePath });
+    rootSource.runImmediateTimers(true);
+    assert.strictEqual(rootSource.refreshes.features, beforeFeatures + 1);
+    assert.strictEqual(rootSource.refreshes.galleries, beforeGalleries + 1,
+      'removing a root-level PNG repaints the gallery after the entry disappears');
+    const afterRoot = rootSource.refreshes.features;
+    for (const relative of ['nested/button_100x100_0_0.png', 'notes.txt', '../outside/button_100x100_0_0.png']) {
+      watcher.change({ fsPath: path.join(rootA, relative) });
+      rootSource.runImmediateTimers(true);
+    }
+    assert.strictEqual(rootSource.refreshes.features, afterRoot,
+      'the root Split source includes only direct PNG children and never external paths');
+    const next = rootSource.featurePaths.refreshCocoFeaturePath(rootA);
+    rootSource.requests[1].resolve({ templateFolder: path.join(rootA, '../outside'), templateFolderDeclared: true });
+    await next;
+    assert.deepStrictEqual(Array.from(rootSource.featurePaths.splitFeatureRelPaths(rootA)), ['ok_tasks/assets/templates'],
+      'declaring an external Split folder does not create a project-relative watcher');
+  } finally {
+    rootSource.dispose();
+  }
   console.log('COCO/Split probes: root-specific requests, stale-result protection, and project/config watcher refresh passed');
 })();
 let completionTimer;

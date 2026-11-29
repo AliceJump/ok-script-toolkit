@@ -13,7 +13,7 @@ const cropName = `button_${png.readUInt32BE(16)}x${png.readUInt32BE(20)}_0_0.png
 const state = {};
 function reset(overrides = {}) {
   Object.assign(state, {
-    format: 'split', cancelFormat: false, targets: ['assets'], picks: 0, formatChoices: [],
+    format: 'split', formatQueue: [], cancelFormat: false, targets: ['assets'], picks: 0, formatChoices: [], inputValues: [],
     enumPath: 'assets/Labels.py', windowConfig: {}, continuePacked: false,
     probes: [], writes: [], commits: [], warnings: [], notices: [], errors: [], settings: [], inputs: 0,
     save: undefined, probeHook: undefined, beforeProgress: undefined, warningHook: undefined,
@@ -34,12 +34,15 @@ const vscode = {
       if (items.some(item => item.format)) {
         assert.deepStrictEqual(Array.from(items, item => item.format).sort(), ['packed', 'split']);
         state.formatChoices.push(Array.from(items, item => item.format));
-        return state.cancelFormat ? undefined : items.find(item => item.format === state.format);
+        const selected = state.formatQueue.shift() ?? state.format;
+        return state.cancelFormat ? undefined : items.find(item => item.format === selected);
       }
       const target = state.targets.shift();
+      if (target === 'change-format') return items.find(item => item.changeFormat);
+      if (target?.startsWith('edit-')) return items.find(item => item.edit === target.slice(5));
       return items.find(item => item.target && item.label === target);
     },
-    showInputBox: async () => { state.inputs++; return ''; },
+    showInputBox: async () => { state.inputs++; return state.inputValues.shift() ?? ''; },
     withProgress: async (_, run) => { state.beforeProgress?.(); return run({ report() {} }, { isCancellationRequested: false }); },
     showInformationMessage: message => state.notices.push(message),
     showWarningMessage: async (message, options, action) => {
@@ -93,7 +96,10 @@ const dependencies = {
   },
   './boxResourceStore': { boxAnnotationData: () => ({ readErrors: [], data: { annotations: [] } }) },
   './pointResourceStore': { readPoints: () => ({ errors: [], file: { points: [{}] } }) },
-  './positionPublishStore': { publishPositionsByFormat: (...args) => state.positionPublish(...args) },
+  './positionPublishStore': {
+    publishPositionsByFormat: (...args) => state.positionPublish(...args),
+    positionPublishOutputFiles: require('../out/positionPublishStore').positionPublishOutputFiles,
+  },
 };
 const exportsObject = {};
 vm.runInNewContext(fs.readFileSync(path.join(root, 'out/templateAssetPanel.js'), 'utf8') +
@@ -117,12 +123,17 @@ function controller() {
         state.commits.push(args);
       },
     },
-    confirmLabelEnumRename: async file => revisionExports.readTemplateFileRevision(file),
+    confirmLabelEnumRename: async file => ({ revision: revisionExports.readTemplateFileRevision(file),
+      physicalPath: transactionExports.resolveTemplatePhysicalPath(file) }),
   });
 }
 const host = controller();
 const prepare = () => methods.prepareTemplatePublish.call(host);
 const execute = plan => methods.executeTemplatePublish.call(host, plan);
+function withEnum(plan, file) {
+  return { ...plan, absEnumPath: file, expectedEnumRevision: revisionExports.readTemplateFileRevision(file),
+    enumPhysicalPath: transactionExports.resolveTemplatePhysicalPath(file) };
+}
 function crop(directory, name = cropName, bytes = png) {
   fs.mkdirSync(directory, { recursive: true });
   const file = path.join(directory, name);
@@ -154,13 +165,25 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
   assertProbes();
   assert.strictEqual(state.inputs, 0, 'enum fallback reuses the config probe');
 
-  reset({ windowConfig: undefined, targets: ['assets', 'ok_tasks/assets'] });
+  reset({ enumPath: '', windowConfig: undefined, targets: ['assets', 'ok_tasks/assets'] });
   assert.strictEqual((await prepare()).targetLabel, 'ok_tasks/assets');
   assertProbes(4);
   assert.strictEqual(state.picks, 3);
   assert(state.warnings[0].message.startsWith('Could not read the project template configuration.'));
   assert.strictEqual(state.warnings[0].modal, false);
   assert.strictEqual(state.writes.length, 0, 'an unknown main Split source must not silently use its default');
+  reset({ windowConfig: undefined, targets: ['ok_tasks/assets'], enumPath: 'generated/Labels.py' });
+  assert.strictEqual(await prepare(), undefined, 'custom Split with an enum still requires the main active source configuration');
+  assert(state.warnings.some(warning => warning.message.includes('or publish Split without an enum file')));
+  assert.strictEqual(state.writes.length, 0);
+  reset({ windowConfig: { templateFolder: null, templateFolderDeclared: true },
+    formatQueue: ['split', 'packed'], targets: ['edit-enumPath', 'edit-enumName', 'assets', 'change-format', 'assets'],
+    inputValues: ['reviewed-choice/Labels.py', 'ChosenLabels'] });
+  const changedInitialFormat = await prepare();
+  assert.strictEqual(changedInitialFormat.format, 'packed', 'an initially unsupported Split target can return to the format picker');
+  assert.strictEqual(changedInitialFormat.absEnumPath, path.join(project, 'reviewed-choice/Labels.py'));
+  assert.strictEqual(state.inputs, 2, 'format changes retain the enum decisions instead of asking again');
+  assert.deepStrictEqual(state.settings.map(setting => setting.slice(0, 2)), [['labelEnumPath', 'reviewed-choice/Labels.py'], ['labelEnumName', 'ChosenLabels']]);
   for (const target of ['assets', 'ok_tasks/assets']) {
     for (const continuePacked of [false, true]) {
       reset({ format: 'packed', windowConfig: undefined, continuePacked, targets: [target] });
@@ -171,7 +194,7 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
       assert.strictEqual(state.writes.length, 0);
     }
   }
-  reset({ windowConfig: undefined, targets: ['ok_tasks/assets'] });
+  reset({ enumPath: '', windowConfig: undefined, targets: ['ok_tasks/assets'] });
   assert.strictEqual((await prepare()).targetLabel, 'ok_tasks/assets');
   assert.strictEqual(state.warnings.length, 0, 'custom Split has a fixed source even when the main probe failed');
   reset({ format: 'packed', windowConfig: undefined, targets: ['ok_tasks/assets', 'ok_tasks/assets'] });
@@ -366,8 +389,53 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
       assert.strictEqual(state.writes.length, 2);
       assert.strictEqual(state.writes[1][7].sha256, revisionExports.readTemplateFileRevision(reviewedEnum).sha256);
       assert.strictEqual(state.warnings.filter(warning => warning.modal).length, 1);
+
+      reset({ format, enumPath: 'reviewed/Labels.py' });
+      fs.writeFileSync(reviewedEnum, 'class Labels(str, Enum):\n    old = "old"\n');
+      const wrappedPlan = await prepare();
+      state.targets = ['assets'];
+      state.save = async () => {
+        if (state.writes.length !== 1) return;
+        fs.writeFileSync(reviewedEnum, 'class WrappedLabels(str, Enum):\n    external = "external"\n');
+        throw new transactionExports.TemplateExportRolledBackError([{ file: 'installed.png', captured: 'retained-capture/installed.png' }],
+          new revisionExports.EnumRevisionChangedError(reviewedEnum));
+      };
+      state.warningHook = (_message, options, action) => options?.modal ? action : undefined;
+      assert.strictEqual(await execute(wrappedPlan), true, 'a complete rollback wrapping an enum conflict allows a fresh independent review');
+      assert.strictEqual(state.writes.length, 2);
+      assert(state.warnings.some(warning => warning.message.includes('retained-capture/installed.png')));
     }
   } finally { host.confirmLabelEnumRename = stubConfirmation; }
+
+  const enumA = path.join(project, 'missing-enum-a'), enumB = path.join(project, 'missing-enum-b');
+  const enumLink = path.join(project, 'missing-enum-alias');
+  fs.mkdirSync(enumA); fs.mkdirSync(enumB);
+  let enumLinked = false;
+  try { fs.symlinkSync(enumA, enumLink, 'junction'); enumLinked = true; }
+  catch (error) { if (!['EPERM', 'EACCES', 'ENOTSUP'].includes(error.code)) throw error; }
+  if (enumLinked) {
+    reset({ enumPath: 'missing-enum-alias/Labels.py' });
+    const reviewedMissing = await prepare();
+    assert.strictEqual(reviewedMissing.enumPhysicalPath, path.join(enumA, 'Labels.py'));
+    fs.unlinkSync(enumLink); fs.symlinkSync(enumB, enumLink, 'junction');
+    state.targets = ['assets'];
+    assert.strictEqual(await execute(reviewedMissing), true);
+    assert.strictEqual(state.formatChoices.length, 2, 'Missing-to-Missing retargeting still requires a new plan');
+    assert.strictEqual(state.writes.length, 1, 'the original physical destination is never staged');
+    assert(state.warnings.some(warning => warning.message.includes('The enum file changed before publishing')));
+    fs.unlinkSync(enumLink);
+    fs.symlinkSync(enumA, enumLink, 'junction');
+    reset({ enumPath: 'missing-enum-alias/Labels.py' });
+    const replacedPhysical = await prepare();
+    fs.renameSync(enumA, enumA + '-old');
+    fs.symlinkSync(enumB, enumA, 'junction');
+    state.targets = ['assets'];
+    assert.strictEqual(await execute(replacedPhysical), true);
+    assert.strictEqual(state.formatChoices.length, 2, 'replacing the frozen physical ancestor with a link cannot redefine the reviewed destination');
+    assert.strictEqual(state.writes.length, 1);
+    fs.unlinkSync(enumLink); fs.unlinkSync(enumA);
+    fs.renameSync(enumA + '-old', enumA);
+  }
 
   for (const target of ['assets', 'ok_tasks/assets']) {
     for (const nested of ['images', 'images/runtime', 'coco_annotations.json', 'coco_annotations.json/runtime']) {
@@ -472,6 +540,92 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
   }
 
   const sharedFolder = path.join(project, 'shared');
+
+  for (const [format, jsonTarget, pythonTargetDir] of [
+    ['json', 'assets/templates/positions.json', 'src/scene'],
+    ['python', 'positions.json', 'ok_tasks/assets/templates'],
+    ['json', 'runtime-active/positions.json', 'src/scene'],
+  ]) {
+    reset({ windowConfig: { templateFolder: 'runtime-active', templateFolderDeclared: true }, targets: ['ok_tasks/assets'] });
+    const joint = controller();
+    joint.preparePositionPublish = async () => ({ root: project, format,
+      options: { rect: false, point: true, jsonTarget, pythonTargetDir } });
+    // The first case targets the planned Split output; the others target an active source.
+    if (jsonTarget.startsWith('assets/templates')) state.windowConfig = {};
+    if (jsonTarget.startsWith('assets/templates')) state.targets = ['assets'];
+    state.positionPublish = () => { throw new Error('conflicting positions must not reach the writer'); };
+    await methods.handlePublish.call(joint);
+    assert.strictEqual(state.writes.length, 0);
+    assert(state.warnings.some(warning => warning.message.includes('The position output conflicts with an active Split template folder')));
+  }
+
+  reset();
+  const heldPlan = await prepare();
+  const invalidPositionAlias = path.join(project, 'invalid-position-alias');
+  const outsidePositions = fs.mkdtempSync(path.join(os.tmpdir(), 'split-position-outside-'));
+  let invalidPositionLinked = false;
+  try { fs.symlinkSync(outsidePositions, invalidPositionAlias, 'junction'); invalidPositionLinked = true; }
+  catch (error) { if (!['EPERM', 'EACCES', 'ENOTSUP'].includes(error.code)) throw error; }
+  try {
+    if (invalidPositionLinked) {
+      const joint = controller();
+      joint.prepareTemplatePublish = async () => heldPlan;
+      joint.preparePositionPublish = async () => ({ root: project, format: 'json', options: { rect: false, point: true, jsonTarget: 'invalid-position-alias/positions.json', pythonTargetDir: 'src/scene' } });
+      const probesBeforeInvalid = state.probes.length;
+      state.probeHook = () => {
+        fs.unlinkSync(invalidPositionAlias);
+        fs.mkdirSync(defaultSplit, { recursive: true });
+        fs.symlinkSync(defaultSplit, invalidPositionAlias, 'junction');
+      };
+      state.positionPublish = () => { throw new Error('invalid concrete output must stop before its alias can be retargeted during a probe'); };
+      await methods.handlePublish.call(joint);
+      assert.strictEqual(state.probes.length, probesBeforeInvalid, 'an invalid destination is rejected before any asynchronous configuration check');
+      assert.strictEqual(state.writes.length, 0);
+      assert(state.errors.some(message => message.includes('Could not publish positions: target')));
+      state.probeHook = undefined;
+    }
+  } finally {
+    if (invalidPositionLinked) fs.unlinkSync(invalidPositionAlias);
+    clearDirectory(outsidePositions);
+  }
+  let releaseHeld;
+  state.save = () => new Promise(resolve => { releaseHeld = resolve; });
+  const heldExport = execute(heldPlan);
+  await new Promise(resolve => setImmediate(resolve));
+  try {
+    const joint = controller();
+    joint.prepareTemplatePublish = async () => heldPlan;
+    joint.preparePositionPublish = async () => ({ root: project, format: 'json', options: { rect: false, point: true, jsonTarget: 'src/scene/positions.json', pythonTargetDir: 'src/scene' } });
+    state.positionPublish = () => { throw new Error('busy Template must stop before the first Position write'); };
+    await methods.handlePublish.call(joint);
+    assert.strictEqual(state.writes.length, 1);
+    assert(state.warnings.some(warning => warning.message.includes('already being published')));
+  } finally { releaseHeld(); await heldExport; }
+
+  reset();
+  const reservedPlan = await prepare();
+  const jointReserved = controller();
+  jointReserved.prepareTemplatePublish = async () => reservedPlan;
+  jointReserved.preparePositionPublish = async () => ({ root: project, format: 'json', options: { rect: false, point: true, jsonTarget: 'src/scene/positions.json', pythonTargetDir: 'src/scene' } });
+  let confirmPositions, positionWritten = 0;
+  state.positionPublish = (_root, _directory, _format, options) => {
+    if (!options.overwriteManual) return { ok: false, errors: ['manual'], files: [], protectedFiles: [path.join(project, 'src/scene/positions.json')] };
+    positionWritten++;
+    return { ok: true, errors: [], files: [path.join(project, 'src/scene/positions.json')] };
+  };
+  state.warningHook = (_message, options, action) => options?.modal
+    ? new Promise(resolve => { confirmPositions = () => resolve(action); }) : undefined;
+  const jointInProgress = methods.handlePublish.call(jointReserved);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.strictEqual(typeof confirmPositions, 'function');
+  assert.strictEqual(await execute(reservedPlan), false, 'the combined reservation remains held during Position confirmation');
+  assert.strictEqual(positionWritten, 0);
+  confirmPositions();
+  await jointInProgress;
+  assert.strictEqual(positionWritten, 1);
+  assert.strictEqual(state.writes.length, 1, 'the reserved Template step can use its own group and finish');
+  assert.strictEqual(await execute(reservedPlan), true, 'finishing the combined group releases its reservation');
+
   fs.mkdirSync(sharedFolder);
   const sharedEnum = path.join(sharedFolder, 'Labels.py');
   fs.writeFileSync(sharedEnum, 'old enum');
@@ -481,8 +635,7 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
   catch { aliasedEnum = path.join(sharedFolder, '..', 'shared', 'Labels.py'); }
   for (const format of ['split', 'packed']) {
     reset();
-    const plan = { ...await prepare(), format, absEnumPath: sharedEnum,
-      expectedEnumRevision: revisionExports.readTemplateFileRevision(sharedEnum) };
+    const plan = withEnum({ ...await prepare(), format }, sharedEnum);
     let finishSave;
     state.save = target => target === plan.targetFolder ? new Promise(resolve => { finishSave = resolve; }) : Promise.resolve();
     const first = execute(plan);
@@ -493,13 +646,13 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
       assert.strictEqual(await methods.executeTemplatePublish.call(controller(), duplicatePlan), false);
       assert.strictEqual(state.writes.length, 1, 'the normalized target lock is shared by controllers');
       assert(state.warnings[0].message.includes('already being published'));
-      const otherPlan = { ...plan, targetFolder: path.join(project, 'ok_tasks/assets'), targetLabel: 'ok_tasks/assets',
-        format: format === 'split' ? 'packed' : 'split', absEnumPath: aliasedEnum };
+      const otherPlan = withEnum({ ...plan, targetFolder: path.join(project, 'ok_tasks/assets'), targetLabel: 'ok_tasks/assets',
+        format: format === 'split' ? 'packed' : 'split' }, aliasedEnum);
       assert.strictEqual(await methods.executeTemplatePublish.call(controller(), otherPlan), false, 'different destinations and formats still conflict on the physical enum path');
       assert.strictEqual(state.writes.length, 1);
       assert(state.warnings.at(-1).message.toLowerCase().includes(fs.realpathSync(sharedEnum).toLowerCase()));
-      assert.strictEqual(await methods.executeTemplatePublish.call(controller(), { ...otherPlan,
-        absEnumPath: path.join(project, 'separate/Labels.py'), expectedEnumRevision: { exists: false } }), true,
+      assert.strictEqual(await methods.executeTemplatePublish.call(controller(), withEnum(otherPlan,
+        path.join(project, 'separate/Labels.py'))), true,
         'a rejected group keeps no partial locks; a different target and enum can publish concurrently');
       assert.strictEqual(state.writes.length, 2);
     } finally { finishSave(); await first; }
@@ -520,9 +673,9 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
   for (const parentFirst of [true, false]) {
     reset();
     const base = await prepare();
-    const packed = { ...base, format: 'packed', absEnumPath: path.join(project, 'packed/Labels.py') };
-    const split = { ...base, format: 'split', targetFolder: path.join(project, 'ok_tasks/assets'), targetLabel: 'ok_tasks/assets',
-      absEnumPath: path.join(project, 'assets/images/NestedLabels.py') };
+    const packed = withEnum({ ...base, format: 'packed' }, path.join(project, 'packed/Labels.py'));
+    const split = withEnum({ ...base, format: 'split', targetFolder: path.join(project, 'ok_tasks/assets'), targetLabel: 'ok_tasks/assets' },
+      path.join(project, 'assets/images/NestedLabels.py'));
     const owner = parentFirst ? packed : split;
     const contender = parentFirst ? split : packed;
     let failSave;
@@ -535,13 +688,13 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
         'an output directory and another export\'s nested enum conflict in either acquisition order');
       assert.strictEqual(state.writes.length, 1, 'the overlapping publication must fail before saving');
       const independent = parentFirst
-        ? { ...split, absEnumPath: path.join(project, 'independent/Labels.py') }
+        ? withEnum(split, path.join(project, 'independent/Labels.py'))
         : { ...packed, targetFolder: path.join(project, 'assets2'), targetLabel: 'assets2' };
       assert.strictEqual(await methods.executeTemplatePublish.call(controller(), independent), true,
         'a rejected resource group leaves no partial target or enum lock');
-      assert.strictEqual(await methods.executeTemplatePublish.call(controller(), {
-        ...split, format: 'packed', targetFolder: path.join(project, 'assets2'), targetLabel: 'assets2', absEnumPath: path.join(project, 'assets2/Labels.py'),
-      }), true, 'similar path prefixes are not ancestors and remain independent');
+      assert.strictEqual(await methods.executeTemplatePublish.call(controller(), withEnum({
+        ...split, format: 'packed', targetFolder: path.join(project, 'assets2'), targetLabel: 'assets2',
+      }, path.join(project, 'assets2/Labels.py'))), true, 'similar path prefixes are not ancestors and remain independent');
     } finally {
       failSave(new Error('injected ancestor export failure'));
       assert.strictEqual(await first, false);

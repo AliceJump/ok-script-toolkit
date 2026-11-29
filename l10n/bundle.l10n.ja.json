@@ -302,5 +302,9 @@
   "Packed export cannot safely publish an enum inside a linked images folder: {path}. Choose another enum path or replace the link with a regular directory.": "リンクされた images フォルダー内には列挙型を安全に公開できません：{path}。別の列挙型パスを選択するか、リンクを通常のディレクトリに置き換えてください。",
   "Could not safely restore {file}. The captured entry was kept at {path}: {error}": "{file} を安全に復元できませんでした。取得した項目は {path} に保存されています：{error}",
   "Template export failed, and the previous output was restored. Captured files were kept at {paths}: {error}": "テンプレートの公開に失敗し、以前の出力を復元しました。取得したファイルは {paths} に保存されています：{error}",
-  "Packed enum path depends on a link inside the images folder: {path}. Choose the actual enum path before publishing.": "Packed の列挙型パスは images フォルダー内のリンクを経由しています：{path}。公開前に列挙型の実際のパスを選択してください。"
+  "Packed enum path depends on a link inside the images folder: {path}. Choose the actual enum path before publishing.": "Packed の列挙型パスは images フォルダー内のリンクを経由しています：{path}。公開前に列挙型の実際のパスを選択してください。",
+  "The runtime template configuration could not be read. Fix the interpreter or configuration, or publish Split without an enum file.": "実行時のテンプレート設定を読み取れませんでした。インタープリターまたは設定を修正するか、列挙ファイルを生成せずに Split を公開してください。",
+  "Change export format…": "エクスポート形式を変更…",
+  "The position output conflicts with an active Split template folder: {path}. Choose a different position output path.": "位置データの出力先が有効な Split テンプレートフォルダーと競合しています：{path}。別の位置データ出力先を選択してください。",
+  "The runtime template configuration could not be read. Fix the interpreter or configuration before publishing templates and positions together.": "実行時のテンプレート設定を読み取れませんでした。テンプレートと位置データをまとめて公開する前に、インタープリターまたは設定を修正してください。"
 }

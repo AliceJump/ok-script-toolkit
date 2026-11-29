@@ -170,11 +170,17 @@ export function activate(context: vscode.ExtensionContext): void {
     const langGlob = i18nLangDirectorySetting().split('/').map(escapeGlobSeg).join('/');
     const effectsFile = effectsFileSetting();
     const cocoGlobs = cocoFeatureRelPaths(targetRoot)
-      .map((rel) => rel.split('/').map(escapeGlobSeg).join('/'))
-      .join(',');
-    const splitGlobs = splitFeatureRelPaths(targetRoot)
-      .map(rel => `${rel.split('/').map(escapeGlobSeg).join('/')}/*`).join(',');
-    return `**/{${langGlob}/*.json,${poGlob}/**/*.po,${cocoGlobs},${splitGlobs},${tplGlob}/coco_annotations.json,${tplGlob}/boxes.json,${tplGlob}/points.json,assets/images/*.png,ok_tasks/assets/images/*.png,${tplGlob}/*.png,${effectsFile},config.py}`;
+      .map((rel) => rel.split('/').map(escapeGlobSeg).join('/'));
+    const splitFolders = splitFeatureRelPaths(targetRoot);
+    const splitGlobs = splitFolders.filter(rel => rel !== '.')
+      .map(rel => `${rel.split('/').map(escapeGlobSeg).join('/')}/*`);
+    const recursive = [`${langGlob}/*.json`, `${poGlob}/**/*.po`, ...cocoGlobs, ...splitGlobs,
+      `${tplGlob}/coco_annotations.json`, `${tplGlob}/boxes.json`, `${tplGlob}/points.json`,
+      'assets/images/*.png', 'ok_tasks/assets/images/*.png', `${tplGlob}/*.png`, effectsFile, 'config.py'];
+    // VS Code's glob parser does not support nested brace groups.
+    return splitFolders.includes('.')
+      ? `{*.[pP][nN][gG],${recursive.map(glob => `**/${glob}`).join(',')}}`
+      : `**/{${recursive.join(',')}}`;
   };
 
   const getAffectedSources = (uri: vscode.Uri): RefreshTarget => {
@@ -220,7 +226,8 @@ export function activate(context: vscode.ExtensionContext): void {
     if (cocoFeatureRelPaths(targetRoot).includes(rel)) {
       return { ...affected, features: true };
     }
-    if (splitFeatureRelPaths(targetRoot).some(folder => rel.startsWith(`${folder}/`))) {
+    if (splitFeatureRelPaths(targetRoot).some(folder => folder === '.'
+      ? !rel.includes('/') && pngRe.test(rel) : rel.startsWith(`${folder}/`))) {
       return { ...affected, features: true };
     }
     if (

@@ -20,12 +20,12 @@ Module._load = function (request, parent, isMain) {
   };
   return originalLoad.call(this, request, parent, isMain);
 };
-let TemplateAssetData, decodeRgba, encodePngRgb, format, readTemplateFileRevision, readTemplateFileSnapshot, readSplitTemplateSource, EnumRevisionChangedError, requireEnumRevision, TemplateFileChangedDuringReadError, PublishedTemplateBackupsChangedError, TemplateExportRolledBackError, prepareTemplateFileWorkspace, commitTemplateFile, rollbackTemplateFile;
+let TemplateAssetData, decodeRgba, encodePngRgb, format, readTemplateFileRevision, readTemplateFileSnapshot, readSplitTemplateSource, EnumRevisionChangedError, requireEnumRevision, TemplateFileChangedDuringReadError, TemplateFileNotRegularError, PublishedTemplateBackupsChangedError, TemplateExportRolledBackError, prepareTemplateFileWorkspace, commitTemplateFile, rollbackTemplateFile;
 try {
   ({ TemplateAssetData } = require('../out/templateAssetData'));
   ({ decodeRgba, encodePngRgb } = require('../out/pngCrop'));
   format = require('../out/splitTemplateFormat');
-  ({ readTemplateFileRevision, readTemplateFileSnapshot, EnumRevisionChangedError, requireEnumRevision, TemplateFileChangedDuringReadError } = require('../out/templateFileRevision'));
+  ({ readTemplateFileRevision, readTemplateFileSnapshot, EnumRevisionChangedError, requireEnumRevision, TemplateFileChangedDuringReadError, TemplateFileNotRegularError } = require('../out/templateFileRevision'));
   ({ PublishedTemplateBackupsChangedError, TemplateExportRolledBackError, prepareTemplateFileWorkspace, commitTemplateFile, rollbackTemplateFile } = require('../out/templateFileTransaction'));
   ({ readSplitTemplateSource } = require('../out/featureData'));
 } finally {
@@ -48,7 +48,8 @@ function snapshot(directory, includeRecovery = true) {
   const entries = {};
   for (const item of fs.readdirSync(directory, { withFileTypes: true })) {
     if (!includeRecovery && item.isDirectory() && item.name.startsWith('.ok-toolkit-')) continue;
-    entries[item.name] = item.isDirectory() ? snapshot(path.join(directory, item.name), includeRecovery)
+    entries[item.name] = item.isSymbolicLink() ? { link: fs.readlinkSync(path.join(directory, item.name)) }
+      : item.isDirectory() ? snapshot(path.join(directory, item.name), includeRecovery)
       : fs.readFileSync(path.join(directory, item.name)).toString('base64');
   }
   return entries;
@@ -88,6 +89,7 @@ async function fixture(callback) {
 
 const tests = [];
 const test = (name, run) => tests.push({ name, run });
+const isReadFlag = flags => flags === 'r' || (typeof flags === 'number' && (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR)) === 0);
 
 test('native filenames preserve labels and Python rounding; RGB crops and box_ output are exact', () => fixture(async f => {
   fs.mkdirSync(path.join(f.assets, 'images'), { recursive: true });
@@ -130,6 +132,40 @@ test('a valid Adam7 PNG source exports its original RGB pixel and actual dimensi
   assert.equal(output.height, 1);
   assert.deepEqual([...output.rgba], [17, 53, 91, 255]);
   assert.deepEqual(fs.readFileSync(path.join(f.source, 'screen.png')), source);
+}));
+
+test('Split rejects rotated EXIF JPEG sources without touching existing output and accepts orientation one or absent', () => fixture(async f => {
+  const enumFile = path.join(f.assets, 'Labels.py');
+  await f.publish({ enumFile });
+  const oldOutput = snapshot(f.assets);
+  const jpeg = require('jpeg-js').encode({ width: 3, height: 2, data: Buffer.from([
+    255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255,
+    255, 255, 0, 255, 0, 255, 255, 255, 255, 0, 255, 255,
+  ]) }, 100).data;
+  const oriented = orientation => {
+    const exif = Buffer.alloc(32);
+    exif.write('Exif\0\0', 'ascii'); exif.write('II', 6, 'ascii');
+    exif.writeUInt16LE(42, 8); exif.writeUInt32LE(8, 10); exif.writeUInt16LE(1, 14);
+    exif.writeUInt16LE(0x112, 16); exif.writeUInt16LE(3, 18); exif.writeUInt32LE(1, 20); exif.writeUInt16LE(orientation, 24);
+    return Buffer.concat([jpeg.subarray(0, 2), Buffer.from([0xff, 0xe1, 0, exif.length + 2]), exif, jpeg.subarray(2)]);
+  };
+  f.data.images = [{ id: 1, file_name: 'screen.jpg', width: 3, height: 2 }];
+  f.data.categories = [{ id: 1, name: 'jpeg', supercategory: '' }];
+  f.data.annotations = [{ id: 1, image_id: 1, category_id: 1, bbox: [0, 0, 3, 2], area: 6, iscrowd: 0 }];
+  const source = path.join(f.source, 'screen.jpg');
+  fs.writeFileSync(source, oriented(6));
+  await assert.rejects(f.publish({ enumFile }), /JPEG EXIF orientation 6.*Rotate the image and save it as PNG/);
+  assert.deepEqual(snapshot(f.assets), oldOutput, 'the rejected source must preserve both old crops and enum without staging debris');
+  for (const bytes of [oriented(1), jpeg]) {
+    fs.writeFileSync(source, bytes);
+    await f.publish({ enumFile });
+    assert.deepEqual(fs.readdirSync(f.target), ['jpeg_3x2_0_0.png']);
+    const actual = decodeRgba(fs.readFileSync(path.join(f.target, 'jpeg_3x2_0_0.png')));
+    const expected = decodeRgba(bytes);
+    assert.deepEqual([actual.width, actual.height], [3, 2]);
+    assert.deepEqual(actual.rgba, expected.rgba);
+    assert(fs.readFileSync(enumFile, 'utf8').includes('jpeg'));
+  }
 }));
 
 test('identical duplicate names are deduplicated while conflicting position, dimensions and RGB are rejected', () => fixture(async f => {
@@ -590,7 +626,7 @@ test('enum validation classifies disappearance between stat and open without mas
     const injected = Object.assign(new Error(`injected ${race}`), { code: race === 'permission' ? 'EACCES' : 'ENOENT' });
     let intercepted = false;
     fs.openSync = (file, flags, ...args) => {
-      if (file === enumFile && flags === 'r' && !intercepted) {
+      if (file === enumFile && isReadFlag(flags) && !intercepted) {
         intercepted = true;
         if (race === 'missing') fs.unlinkSync(enumFile);
         else if (race === 'replacement') fs.writeFileSync(enumFile, 'replacement enum');
@@ -632,7 +668,7 @@ test('last commit enum checks and captured backups classify confirmed races and 
     fs.openSync = (file, flags, ...args) => {
       const matches = typeof file === 'string' && phase === 'backup'
         && path.basename(file) === 'Labels.py' && path.basename(path.dirname(file)) === 'old';
-      if (flags === 'r' && matches && !intercepted) {
+      if (isReadFlag(flags) && matches && !intercepted) {
         intercepted = true;
         if (!permission) {
           fs.writeFileSync(file, 'external replacement enum');
@@ -758,7 +794,7 @@ test('successful publication retains changed or unreadable backups and keeps the
       return result;
     };
     fs.openSync = (file, flags, ...args) => {
-      if (target === 'unreadable-backup' && committed && flags === 'r' && path.basename(file) === path.basename(crop)
+      if (target === 'unreadable-backup' && committed && isReadFlag(flags) && path.basename(file) === path.basename(crop)
         && path.basename(path.dirname(file)) === 'old') {
         throw Object.assign(new Error('backup could not be inspected'), { code: 'EACCES' });
       }
@@ -849,7 +885,8 @@ test('Packed enum paths depending on a link inside images are rejected before re
     const enumFile = path.join(outsideEntry ? alias : internal, 'Labels.py');
     let progress = 0;
     await assert.rejects(f.publish({ enumFile, format: 'packed', progress: () => progress++ }), error =>
-      /depends on a link inside the images folder/.test(error.message) && error.message.includes(internal));
+      /depends on a link inside the images folder/.test(error.message)
+      && error.message.includes(path.join(fs.realpathSync(path.dirname(internal)), path.basename(internal))));
     assert.equal(progress, 0);
     assert.equal(fs.readFileSync(enumFile, 'utf8'), 'original enum');
     assert.equal(fs.readFileSync(path.join(f.assets, 'coco_annotations.json'), 'utf8'), 'original COCO');
@@ -1091,7 +1128,7 @@ test('final validation runs after all preflight links hashes and prepared copies
       return link(from, to);
     };
     fs.openSync = (file, flags, ...args) => {
-      if (approved && !captured && flags === 'r') assert.fail(`full file read after final validation before capture: ${file}`);
+      if (approved && !captured && isReadFlag(flags)) assert.fail(`full file read after final validation before capture: ${file}`);
       return open(file, flags, ...args);
     };
     fs.renameSync = (...args) => { captured = true; return rename(...args); };
@@ -1106,6 +1143,151 @@ test('final validation runs after all preflight links hashes and prepared copies
       } });
     } finally { fs.linkSync = link; fs.openSync = open; fs.renameSync = rename; }
     assert(approved && captured);
+  });
+});
+
+test('final callback cannot redirect an enum alias between missing physical files in either format', async () => {
+  for (const format of ['packed', 'split']) await fixture(async f => {
+    await f.publish({ format });
+    const first = path.join(f.assets, 'images', 'a');
+    const second = path.join(f.assets, 'images', 'b');
+    fs.mkdirSync(first, { recursive: true }); fs.mkdirSync(second);
+    const alias = path.join(f.root, 'labels');
+    fs.symlinkSync(first, alias, 'junction');
+    const before = snapshot(f.assets);
+    let called = false;
+    await assert.rejects(f.publish({ format, enumFile: path.join(alias, 'Labels.py'), expectedEnumRevision: { exists: false },
+      beforeCommit: async () => {
+        fs.unlinkSync(alias); fs.symlinkSync(second, alias, 'junction'); called = true;
+      } }), EnumRevisionChangedError);
+    assert(called);
+    assert.deepEqual(snapshot(f.assets), before, 'old output and both enum targets remain unchanged without staging leftovers');
+  });
+});
+
+test('both formats keep staged output anchored when the requested assets alias is redirected', async () => {
+  for (const format of ['packed', 'split']) await fixture(async f => {
+    await f.publish({ format });
+    const other = path.join(f.root, 'other-assets');
+    fs.mkdirSync(other); fs.writeFileSync(path.join(other, 'keep.txt'), 'external target');
+    const alias = path.join(f.root, 'publish-assets');
+    fs.symlinkSync(f.assets, alias, 'junction');
+    const before = snapshot(f.assets), otherBefore = snapshot(other);
+    const enumFile = path.join(f.root, 'Labels.py');
+    await assert.rejects(f.publish({ format, assets: alias, enumFile, beforeCommit: async () => {
+      fs.unlinkSync(alias); fs.symlinkSync(other, alias, 'junction');
+    } }), format === 'split' ? /Split output changed/ : /publishing options changed/);
+    assert.deepEqual(snapshot(f.assets), before);
+    assert.deepEqual(snapshot(other), otherBefore);
+    assert(!fs.existsSync(enumFile));
+    assert(!fs.readdirSync(f.root).some(name => name.startsWith('.ok-toolkit-')));
+  });
+});
+
+test('Split templates and Packed images aliases cannot change physical targets in the final callback', async () => {
+  for (const format of ['packed', 'split']) await fixture(async f => {
+    await f.publish({ format });
+    const requested = path.join(f.assets, format === 'split' ? 'templates' : 'images');
+    const original = path.join(f.root, 'original-output'), replacement = path.join(f.root, 'replacement-output');
+    fs.renameSync(requested, original); fs.mkdirSync(replacement);
+    fs.writeFileSync(path.join(replacement, 'keep.txt'), 'external replacement');
+    fs.symlinkSync(original, requested, 'junction');
+    const oldBefore = snapshot(original), replacementBefore = snapshot(replacement);
+    const enumFile = path.join(f.root, 'Labels.py');
+    await assert.rejects(f.publish({ format, enumFile, beforeCommit: async () => {
+      fs.unlinkSync(requested); fs.symlinkSync(replacement, requested, 'junction');
+    } }), format === 'split' ? /Split output changed/ : /publishing options changed/);
+    assert.deepEqual(snapshot(original), oldBefore);
+    assert.deepEqual(snapshot(replacement), replacementBefore);
+    assert(!fs.existsSync(enumFile));
+    assert(!fs.readdirSync(f.assets).some(name => name.startsWith('.ok-toolkit-')));
+  });
+});
+
+test('Split binds source bytes to the validated path and inode across yields and open races', async () => {
+  for (const race of ['alias-after-yield', 'inode-at-open']) await fixture(async f => {
+    await f.publish();
+    const oldOutput = snapshot(f.assets);
+    const source = path.join(f.source, 'screen.png');
+    const inside = path.join(f.source, 'inside'), outside = path.join(f.root, 'outside');
+    fs.mkdirSync(inside); fs.mkdirSync(outside);
+    const actual = path.join(inside, 'screen.png');
+    fs.renameSync(source, actual);
+    const foreign = pixels(30, 20, 41);
+    fs.writeFileSync(path.join(outside, 'screen.png'), encodePngRgb(foreign.width, foreign.height, foreign.rgba));
+    const alias = path.join(f.source, 'view');
+    fs.symlinkSync(inside, alias, 'junction');
+    f.data.images[0].file_name = 'view/screen.png';
+    const immediate = global.setImmediate, open = fs.openSync;
+    let injected = false;
+    if (race === 'alias-after-yield') global.setImmediate = (callback, ...args) => immediate(() => {
+      if (!injected) { fs.unlinkSync(alias); fs.symlinkSync(outside, alias, 'junction'); injected = true; }
+      callback(...args);
+    });
+    else fs.openSync = (file, ...args) => {
+      if (file === fs.realpathSync(actual) && !injected) {
+        fs.renameSync(actual, path.join(inside, 'original.png'));
+        fs.copyFileSync(path.join(outside, 'screen.png'), actual);
+        injected = true;
+      }
+      return open(file, ...args);
+    };
+    try { await assert.rejects(f.publish(), /Could not read template source image/); }
+    finally { global.setImmediate = immediate; fs.openSync = open; }
+    assert(injected);
+    assert.deepEqual(snapshot(f.assets), oldOutput);
+  });
+});
+
+test('revision checks reject nonregular replacements with a typed enum conflict and never block on a FIFO', () => fixture(async f => {
+  const file = path.join(f.root, 'Labels.py');
+  fs.writeFileSync(file, 'approved enum');
+  const expected = readTemplateFileRevision(file);
+  fs.unlinkSync(file); fs.mkdirSync(file);
+  assert.throws(() => requireEnumRevision(file, expected), EnumRevisionChangedError);
+  assert.throws(() => readTemplateFileSnapshot(file), TemplateFileNotRegularError);
+  fs.rmdirSync(file);
+  if (process.platform === 'win32') return;
+  fs.writeFileSync(file, 'approved enum');
+  const fifoExpected = readTemplateFileRevision(file);
+  const open = fs.openSync;
+  let replaced = false;
+  fs.openSync = (name, flags, ...rest) => {
+    if (name === file && !replaced) {
+      assert.equal(typeof flags, 'number');
+      assert(flags & fs.constants.O_NONBLOCK, 'the actual FIFO open must be nonblocking');
+      assert(flags & fs.constants.O_NOFOLLOW, 'a replacement final link must not be followed');
+      fs.unlinkSync(file);
+      require('node:child_process').execFileSync('mkfifo', [file]);
+      replaced = true;
+    }
+    return open(name, flags, ...rest);
+  };
+  try { assert.throws(() => requireEnumRevision(file, fifoExpected), EnumRevisionChangedError); }
+  finally { fs.openSync = open; }
+  assert(replaced && fs.lstatSync(file).isFIFO());
+}));
+
+test('Packed fails on missing or undecodable annotated sources in workers and inline without changing old output', async () => {
+  const pool = require('../out/assetPack');
+  for (const workers of [false, true]) for (const failure of ['crc', 'missing']) await fixture(async f => {
+    await f.publish({ format: 'packed' });
+    const enumFile = path.join(f.root, 'Labels.py');
+    fs.writeFileSync(enumFile, 'approved enum');
+    const before = snapshot(f.assets);
+    const image = path.join(f.source, 'screen.png');
+    if (failure === 'missing') fs.unlinkSync(image);
+    else {
+      const bytes = fs.readFileSync(image);
+      const marker = bytes.indexOf(Buffer.from('IDAT'));
+      assert(marker > 0); bytes[marker + 4] ^= 1;
+      fs.writeFileSync(image, bytes);
+    }
+    if (workers) pool.initAssetPackPool(path.resolve(__dirname, '..'), 2);
+    try { await assert.rejects(f.publish({ format: 'packed', enumFile }), error => /Could not read template source image/.test(error.message) && error.message.includes('screen.png')); }
+    finally { pool.disposeAssetPackPool(); }
+    assert.deepEqual(snapshot(f.assets), before);
+    assert.equal(fs.readFileSync(enumFile, 'utf8'), 'approved enum');
   });
 });
 

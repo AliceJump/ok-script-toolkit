@@ -302,5 +302,9 @@
   "Packed export cannot safely publish an enum inside a linked images folder: {path}. Choose another enum path or replace the link with a regular directory.": "Packed export cannot safely publish an enum inside a linked images folder: {path}. Choose another enum path or replace the link with a regular directory.",
   "Could not safely restore {file}. The captured entry was kept at {path}: {error}": "Could not safely restore {file}. The captured entry was kept at {path}: {error}",
   "Template export failed, and the previous output was restored. Captured files were kept at {paths}: {error}": "Template export failed, and the previous output was restored. Captured files were kept at {paths}: {error}",
-  "Packed enum path depends on a link inside the images folder: {path}. Choose the actual enum path before publishing.": "Packed enum path depends on a link inside the images folder: {path}. Choose the actual enum path before publishing."
+  "Packed enum path depends on a link inside the images folder: {path}. Choose the actual enum path before publishing.": "Packed enum path depends on a link inside the images folder: {path}. Choose the actual enum path before publishing.",
+  "The runtime template configuration could not be read. Fix the interpreter or configuration, or publish Split without an enum file.": "The runtime template configuration could not be read. Fix the interpreter or configuration, or publish Split without an enum file.",
+  "Change export format…": "Change export format…",
+  "The position output conflicts with an active Split template folder: {path}. Choose a different position output path.": "The position output conflicts with an active Split template folder: {path}. Choose a different position output path.",
+  "The runtime template configuration could not be read. Fix the interpreter or configuration before publishing templates and positions together.": "The runtime template configuration could not be read. Fix the interpreter or configuration before publishing templates and positions together."
 }

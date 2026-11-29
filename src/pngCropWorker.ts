@@ -14,6 +14,7 @@ import * as path from 'path';
 import * as crypto from 'crypto';
 import * as zlib from 'zlib';
 import { decodeRgba } from './imageDecode';
+import { TEMPLATE_THUMB_PREFIX } from './thumbnailCacheVersion';
 import { annotatedFileName, renderAnnotatedPixels } from './annotatedImage';
 
 const CRC_TABLE = (() => {
@@ -103,7 +104,7 @@ function cropAndEncodeSync(
 function thumbFileName(contentHash: string, bbox: [number, number, number, number], targetHeight: number): string {
   const key = `${contentHash}|${bbox.join(',')}|${targetHeight}`;
   const hash = crypto.createHash('sha1').update(key).digest('hex').slice(0, 16);
-  return `t2_${hash}.png`;
+  return `${TEMPLATE_THUMB_PREFIX}_${hash}.png`;
 }
 
 /* ==================== 消息处理 ==================== */

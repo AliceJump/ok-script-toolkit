@@ -302,5 +302,9 @@
   "Packed export cannot safely publish an enum inside a linked images folder: {path}. Choose another enum path or replace the link with a regular directory.": "無法在連結形式的 images 目錄內安全發佈列舉：{path}。請選擇其他列舉路徑，或將該連結替換為一般目錄。",
   "Could not safely restore {file}. The captured entry was kept at {path}: {error}": "無法安全還原 {file}。該項目已保留在 {path}：{error}",
   "Template export failed, and the previous output was restored. Captured files were kept at {paths}: {error}": "範本發佈失敗，已還原原有輸出。擷取的檔案已保留在 {paths}：{error}",
-  "Packed enum path depends on a link inside the images folder: {path}. Choose the actual enum path before publishing.": "Packed 列舉路徑經過 images 目錄內的連結：{path}。請在發佈前選擇列舉的實際路徑。"
+  "Packed enum path depends on a link inside the images folder: {path}. Choose the actual enum path before publishing.": "Packed 列舉路徑經過 images 目錄內的連結：{path}。請在發佈前選擇列舉的實際路徑。",
+  "The runtime template configuration could not be read. Fix the interpreter or configuration, or publish Split without an enum file.": "無法讀取執行時範本設定。請修正解譯器或設定，或選擇不產生列舉檔案的 Split 發布。",
+  "Change export format…": "變更匯出格式…",
+  "The position output conflicts with an active Split template folder: {path}. Choose a different position output path.": "位置資源的輸出與目前啟用的 Split 範本目錄衝突：{path}。請選擇其他位置資源輸出路徑。",
+  "The runtime template configuration could not be read. Fix the interpreter or configuration before publishing templates and positions together.": "無法讀取執行時範本設定。請先修正解譯器或設定，再同時發布範本和位置資源。"
 }

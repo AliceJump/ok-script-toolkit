@@ -122,6 +122,15 @@ if os.name == "nt":
         expression = "os.path.join(" + ", ".join(repr(part) for part in parts) + ")"
         result = probe('config = {"template_matching": {"template_folder": ' + expression + '}}\n')
         check(result.get("template_folder") == expected, f"Windows join 保留盘符与共享根：{expected}")
+else:
+    expression = 'os.path.join(r"assets\\literal", "templates")'
+    result = probe('config = {"template_matching": {"template_folder": ' + expression +
+                   ', "coco_feature_json": ' + expression + '}, "template_tab": {'
+                   '"label_enum_relative_path": ' + expression + '}}\n')
+    expected = os.path.join(r"assets\literal", "templates")
+    check(all(result.get(key) == expected for key in ("template_folder", "coco_feature_json", "label_enum_relative_path")),
+          "POSIX join 保留目录名中的字面反斜杠，不把它改成另一级目录")
+    check(result.get("template_folder_declared") is True, "含字面反斜杠的静态路径仍是显式声明")
 
 # ── 2. 其它写法 ─────────────────────────────────────────────────────
 print("\n其它写法")
@@ -168,12 +177,22 @@ for expression, expected in path_cases:
 string_path = probe('config = {"template_matching": {"template_folder": str(Path("assets", "templates"))}}\n')
 check(string_path.get("template_folder") == str(Path("assets", "templates")), "str(Path(...)) 保留本机字符串语义")
 
+for expression in ('str(os.path.join("assets", "templates"))',
+                   'str(str(os.path.join("assets", "templates")))'):
+    result = probe('config = {"template_matching": {"template_folder": ' + expression +
+                   ', "coco_feature_json": ' + expression + '}}\n')
+    check(result.get("template_folder") == "assets/templates" and result.get("coco_feature_json") == "assets/templates",
+          f"str 接受内层已静态解析的字符串：{expression}")
+    check(result.get("template_folder_declared") is True, f"外层 str 不丢失路径声明：{expression}")
+
 for expression in (
     'Path("assets", runtime_path)',
     'PureWindowsPath("C:/assets", runtime_path)',
     'PurePosixPath("assets") / runtime_path',
     'Path("assets", 17)',
     '"assets" / "templates"',
+    'str(runtime_path)',
+    'str(os.path.join("assets", runtime_path))',
 ):
     result = probe('config = {"template_matching": {"template_folder": ' + expression + '}}\n')
     check(result.get("template_folder") is None and result.get("template_folder_declared") is False,
@@ -210,6 +229,14 @@ check(split_disabled.get("template_folder") is None and split_disabled.get("temp
 check(absent.get("template_folder_declared") is False, "没有声明 Split 时由框架默认目录兜底")
 split_dynamic = probe('config = {"template_matching": {"template_folder": runtime_path}}\n')
 check(split_dynamic.get("template_folder_declared") is False, "无法静态求值不误判成显式禁用")
+
+for expression in ('b"assets/templates"', 'b"\\xff"', '17', 'True', '["templates"]'):
+    result = probe('config = {"windows": {"exe": ["game.exe"], "title": "game"}, '
+                   '"template_matching": {"coco_feature_json": "assets/coco.json", "template_folder": ' + expression + '}}\n')
+    check(result.get("ok") is True and result.get("template_folder") is None and result.get("template_folder_declared") is False,
+          f"非字符串模板路径安全输出 null，且不误判成显式禁用：{expression}")
+    check(result.get("exe") == ["game.exe"] and result.get("title") == "game" and result.get("coco_feature_json") == "assets/coco.json",
+          f"非法模板目录类型不能破坏窗口与 COCO JSON 输出：{expression}")
 
 # ── 3. windows 提取没有回归 ─────────────────────────────────────────
 print("\nwindows 提取（回归）")

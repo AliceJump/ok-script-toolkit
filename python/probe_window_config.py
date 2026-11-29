@@ -204,7 +204,8 @@ def _extract_value(node, preserve_path=False):
             if parts and all(_static_path_part(part) for part in parts):
                 # Use the same platform semantics as the project's config:
                 # absolute components replace earlier parts, and roots survive.
-                return os.path.join(*parts).replace("\\", "/")
+                joined = os.path.join(*parts)
+                return joined.replace("\\", "/") if os.name == "nt" else joined
         path_name = func.id if isinstance(func, ast.Name) else (
             func.attr if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
             and func.value.id == "pathlib" else None
@@ -219,7 +220,7 @@ def _extract_value(node, preserve_path=False):
                 return value if preserve_path else value.as_posix()
         if isinstance(func, ast.Name) and func.id == "str" and len(node.args) == 1 and not node.keywords:
             value = _extract_value(node.args[0], preserve_path=True)
-            if isinstance(value, PurePath):
+            if _static_path_part(value):
                 return str(value)
         if isinstance(func, ast.Name) and func.id in ("str", "int", "float"):
             if node.args and isinstance(node.args[0], ast.Constant):
@@ -274,13 +275,16 @@ def probe_project_config(project_dir):
     window_config = {k: _clean(v) for k, v in window_config.items()}
     coco_feature_json = _clean(template_matching.get("coco_feature_json"))
     label_enum_relative_path = _clean(template_tab.get("label_enum_relative_path"))
+    template_folder = _clean(template_matching.get("template_folder"))
+    if not isinstance(template_folder, str):
+        template_folder = None
 
     return {
         "ok": True,
         "config_path": config_path,
         **window_config,
         "coco_feature_json": coco_feature_json,
-        "template_folder": _clean(template_matching.get("template_folder")),
+        "template_folder": template_folder,
         "template_folder_declared": _template_folder_is_declared(config_dict, template_matching),
         "label_enum_relative_path": label_enum_relative_path,
     }

@@ -8,6 +8,16 @@ export type TemplateFileRevision = { exists: false } | {
 
 export interface TemplateFileSnapshot { bytes: Buffer; revision: TemplateFileRevision }
 
+// A regular file can be replaced after lstat. Nonblocking open prevents a FIFO
+// replacement from hanging the extension host; NOFOLLOW rejects a new final link.
+export const TEMPLATE_FILE_READ_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
+
+export class TemplateFileNotRegularError extends Error {
+  constructor(readonly file: string) {
+    super(tr('Template output is not a regular file: {file}', { file }));
+  }
+}
+
 export class TemplateFileChangedDuringReadError extends Error {
   constructor(readonly file: string) {
     super(tr('Template output changed while being read: {file}', { file }));
@@ -22,9 +32,14 @@ function metadata(stat: fs.BigIntStats): string {
 function readTemplateFile(file: string, includeBytes: boolean): TemplateFileSnapshot {
   const before = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
   if (!before) return { bytes: Buffer.alloc(0), revision: { exists: false } };
-  if (!before.isFile()) throw new Error(tr('Template output is not a regular file: {file}', { file }));
+  if (!before.isFile()) throw new TemplateFileNotRegularError(file);
   const changed = () => new TemplateFileChangedDuringReadError(file);
-  const descriptor = fs.openSync(file, 'r');
+  let descriptor: number;
+  try { descriptor = fs.openSync(file, TEMPLATE_FILE_READ_FLAGS); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ELOOP' && !fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) throw changed();
+    throw error;
+  }
   try {
     const opened = fs.fstatSync(descriptor, { bigint: true });
     if (!opened.isFile() || metadata(opened) !== metadata(before)) throw changed();
@@ -83,13 +98,13 @@ export function requireTemplateFileRevision(file: string, expected: TemplateFile
   let current: TemplateFileRevision;
   try { current = readTemplateFileRevision(file); }
   catch (error) {
-    if (error instanceof TemplateFileChangedDuringReadError) throw changed();
+    if (error instanceof TemplateFileChangedDuringReadError || error instanceof TemplateFileNotRegularError) throw changed();
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     // The file can disappear between lstat and open. Confirm its current state instead
     // of disguising permission or unrelated I/O failures as a changed user selection.
     try { current = readTemplateFileRevision(file); }
     catch (retryError) {
-      if (retryError instanceof TemplateFileChangedDuringReadError) throw changed();
+      if (retryError instanceof TemplateFileChangedDuringReadError || retryError instanceof TemplateFileNotRegularError) throw changed();
       if ((retryError as NodeJS.ErrnoException).code === 'ENOENT' && !fs.lstatSync(file, { throwIfNoEntry: false })) {
         throw changed();
       }

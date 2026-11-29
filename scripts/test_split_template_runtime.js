@@ -30,12 +30,21 @@ const mainCoco = path.join(root, 'assets/coco_annotations.json');
 const customCoco = path.join(customRoot, 'assets/coco_annotations.json');
 const warnings = [];
 let decodeCalls = 0;
+let unreadableImage;
+let failedImageReads = 0;
 const imageDecode = require('../out/imageDecode');
 const featuresModule = load('featureData', {
+  fs: { ...fs, readFileSync(file, ...args) {
+    if (file === unreadableImage) {
+      failedImageReads++;
+      throw Object.assign(new Error('temporary image read failure'), { code: 'EIO' });
+    }
+    return fs.readFileSync(file, ...args);
+  } },
   vscode: { window: { showWarningMessage: message => warnings.push(message) } },
   './localization': { tr: (key, values) => key.replace(/\{(\w+)\}/g, (_, name) => String(values?.[name])) },
   './projectConfig': { templatesDirectory: () => 'ok_templates' },
-  './imageDecode': { decodeRgba: bytes => { decodeCalls++; return imageDecode.decodeRgba(bytes); } },
+  './imageDecode': { ...imageDecode, decodeRgba: bytes => { decodeCalls++; return imageDecode.decodeRgba(bytes); } },
   './cocoFeaturePath': {
     cocoFeatureFiles: () => (preferredCoco && fs.existsSync(preferredCoco) ? [preferredCoco] : [mainCoco, customCoco]).filter(file => fs.existsSync(file)),
     cocoFeaturePlan: () => ({ preferred: preferredCoco }),
@@ -270,6 +279,27 @@ try {
   clockOffset += 1000;
   data.refresh();
   assert.strictEqual(decodeCalls, unchangedDecodeCalls, 'an unchanged source signature reuses previously validated crops');
+  data.refresh(true);
+  data.refresh(true);
+  assert.strictEqual(decodeCalls, unchangedDecodeCalls, 'forced gallery refresh still scans but reuses unchanged successful decodes');
+  writeImage(mainOnly, 4, 6, 150);
+  data.refresh(true);
+  assert.strictEqual(decodeCalls, unchangedDecodeCalls + 1, 'changing one crop decodes only that file, including during a forced refresh');
+  fs.writeFileSync(mainSplit, validPixels);
+  unreadableImage = mainSplit;
+  data.refresh(true);
+  assert.strictEqual(data.entry('button').imagePath, path.join(root, 'assets/images/1.png'),
+    'a transient image read failure preserves the complete-source Packed fallback');
+  assert.strictEqual(failedImageReads, 1);
+  for (let i = 0; i < 20; i++) data.entry('button');
+  assert.strictEqual(failedImageReads, 1, 'ordinary accessors throttle transient retries');
+  clockOffset += 1000;
+  data.entry('button');
+  assert.strictEqual(failedImageReads, 2, 'the next scan retries the same file version after transient IO');
+  unreadableImage = undefined;
+  clockOffset += 1000;
+  assert.strictEqual(data.entry('button').imagePath, mainSplit,
+    'a readable Split file recovers on ordinary access without a version change or forced refresh');
   for (const bytes of [validPixels.subarray(0, 33), brokenCrc, brokenIdat, missingTrailer]) {
     const stamp = fs.statSync(mainSplit);
     fs.writeFileSync(mainSplit, bytes);
@@ -280,6 +310,11 @@ try {
       'header-readable PNGs with missing pixels, invalid CRC, invalid IDAT or missing zlib trailer cannot shadow Packed');
     assert.strictEqual(data.entry('main_only'), undefined, 'invalid pixels reject the entire Split source');
     assert.strictEqual(data.entry('custom_only').imagePath, customOnly, 'other Split sources remain usable');
+    const invalidDecodeCalls = decodeCalls;
+    clockOffset += 1000;
+    data.refresh();
+    data.refresh(true);
+    assert.strictEqual(decodeCalls, invalidDecodeCalls, 'confirmed invalid content does not enter the transient retry path');
     assert.throws(() => readSplitTemplateSource(mainFolder), /Could not read.*button/);
     fs.writeFileSync(mainSplit, validPixels);
     fs.utimesSync(mainSplit, stamp.atime, stamp.mtime);
@@ -390,6 +425,51 @@ try {
       fs.renameSync(backupFolder, authoringFolder);
     }
   }
+
+  const hardlinkRoot = path.join(root, 'hardlink-project');
+  const hardlinkMain = path.join(hardlinkRoot, 'ok_templates/coco_annotations.json');
+  const hardlinkImage = path.join(hardlinkRoot, 'ok_templates/original.png');
+  const hardlinkCustom = path.join(hardlinkRoot, 'ok_tasks/ok_templates/coco_annotations.json');
+  const hardlinkCustomImage = path.join(hardlinkRoot, 'ok_tasks/ok_templates/original.png');
+  const hardlinkCrop = path.join(hardlinkRoot, 'assets/templates/button_100x80_10_20.png');
+  writeImage(hardlinkImage, 100, 80);
+  writeImage(hardlinkCrop, 4, 6);
+  writeCoco(hardlinkMain, 'original.png', ['button'], [10.5, 20.5, 4, 5]);
+  fs.mkdirSync(path.dirname(hardlinkCustom), { recursive: true });
+  fs.linkSync(hardlinkMain, hardlinkCustom);
+  fs.linkSync(hardlinkImage, hardlinkCustomImage);
+  assert.notStrictEqual(fs.realpathSync(hardlinkMain), fs.realpathSync(hardlinkCustom));
+  assert.strictEqual(fs.statSync(hardlinkMain).ino, fs.statSync(hardlinkCustom).ino,
+    'the fixture uses actual hard links instead of normalized path aliases');
+  const hardlinkGeometry = parseSplitTemplateFilename(path.basename(hardlinkCrop));
+  const linkedSource = () => findRuntimeTemplateSource(hardlinkRoot, 'button', hardlinkCrop, hardlinkGeometry);
+  assert.strictEqual(linkedSource().sourceCocoPath, hardlinkMain);
+  assert.strictEqual(linkedSource().imagePath, hardlinkImage, 'hard links retain one precise original and its authoring source');
+  assert.strictEqual(linkedSource().annotationId, 1);
+  fs.unlinkSync(hardlinkCustom);
+  fs.copyFileSync(hardlinkMain, hardlinkCustom);
+  assert.strictEqual(linkedSource(), undefined, 'independent identical COCO files remain separate ambiguous sources');
+  fs.unlinkSync(hardlinkCustom);
+  fs.linkSync(hardlinkMain, hardlinkCustom);
+  fs.unlinkSync(hardlinkCustomImage);
+  fs.copyFileSync(hardlinkImage, hardlinkCustomImage);
+  assert.strictEqual(linkedSource(), undefined, 'the same physical COCO row resolving to independent images remains ambiguous');
+
+  const originalPixels = fs.readFileSync(mainSource);
+  const originalStamp = fs.statSync(mainSource);
+  fs.writeFileSync(mainSource, originalPixels.subarray(0, 33));
+  fs.utimesSync(mainSource, originalStamp.atime, originalStamp.mtime);
+  assert.strictEqual(findRuntimeTemplateSource(root, 'button', mainSplit), undefined,
+    'matching headers and geometry cannot authorize an original with truncated pixels');
+  assert.strictEqual(findOkTemplateCocoEntry(root, 'button').imagePath, mainSource,
+    'legacy Packed lookup keeps its prior metadata-only source rule');
+  fs.writeFileSync(mainSource, originalPixels);
+  fs.utimesSync(mainSource, originalStamp.atime, originalStamp.mtime);
+  assert.strictEqual(findRuntimeTemplateSource(root, 'button', mainSplit).imagePath, mainSource,
+    'repairing original pixels invalidates failed validation even with a restored mtime');
+  const checkedOriginalDecodeCalls = decodeCalls;
+  assert.strictEqual(findRuntimeTemplateSource(root, 'button', mainSplit).imagePath, mainSource);
+  assert.strictEqual(decodeCalls, checkedOriginalDecodeCalls, 'an unchanged valid original reuses its successful full decode');
 
   writeCoco(customAuthoring, 'custom.png', ['button', 'custom_only'], [10.5, 20.5, 4, 5]);
   assert.strictEqual(findRuntimeTemplateSource(root, 'button', mainSplit), undefined,

@@ -3,7 +3,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { decodeRgba, encodePngRgb } from './pngCrop';
 import {
-  AssetPackCancelledError, AssetPackPageTask,
+  AssetPackCancelledError, AssetPackPageTask, AssetPackSourceReadError,
   isAssetPackPoolInitialized, renderPagesViaPool,
 } from './assetPack';
 import { tr } from './localization';
@@ -164,9 +164,12 @@ export class TemplateAssetData extends CocoAnnotationData {
       }
       return;
     }
-    const targetImagesDir = path.join(targetFolder, 'images');
+    const requestedImagesDir = path.join(targetFolder, 'images');
+    const physicalTargetFolder = resolveTemplatePhysicalPath(targetFolder);
+    const targetImagesDir = path.join(physicalTargetFolder, 'images');
     const physicalImages = resolveTemplatePhysicalPath(targetImagesDir);
-    const relativeEnum = enumFile ? path.relative(physicalImages, resolveTemplatePhysicalPath(enumFile)) : undefined;
+    const enumTarget = enumFile ? resolveTemplatePhysicalPath(enumFile) : undefined;
+    const relativeEnum = enumTarget ? path.relative(physicalImages, enumTarget) : undefined;
     const enumInImages = relativeEnum !== undefined && relativeEnum !== '' && relativeEnum !== '..'
       && !relativeEnum.startsWith(`..${path.sep}`) && !path.isAbsolute(relativeEnum);
     const requireMovableImages = () => {
@@ -191,7 +194,7 @@ export class TemplateAssetData extends CocoAnnotationData {
 
     for (const img of annotatedImages) {
       const src = path.join(sourceDirectory, img.file_name);
-      if (!fs.existsSync(src)) continue;
+      if (!fs.existsSync(src)) throw new Error(tr('Could not read template source image: {file}', { file: img.file_name }));
 
       let imgW = img.width;
       let imgH = img.height;
@@ -279,8 +282,8 @@ export class TemplateAssetData extends CocoAnnotationData {
     }
 
     // 图片和 COCO 落在目标目录内；枚举稍后在其目标目录所在卷单独暂存。
-    fs.mkdirSync(targetFolder, { recursive: true });
-    const stagingRoot = fs.mkdtempSync(path.join(targetFolder, '.ok-toolkit-export-'));
+    fs.mkdirSync(physicalTargetFolder, { recursive: true });
+    const stagingRoot = fs.mkdtempSync(path.join(physicalTargetFolder, '.ok-toolkit-export-'));
     const stagedImagesDir = path.join(stagingRoot, 'images');
     let enumStagingRoot: string | undefined;
     let enumWorkspace: string | undefined;
@@ -343,6 +346,9 @@ export class TemplateAssetData extends CocoAnnotationData {
         );
       } catch (err) {
         if (err instanceof AssetPackCancelledError) throw new vscode.CancellationError();
+        if (err instanceof AssetPackSourceReadError) {
+          throw new Error(tr('Could not read template source image: {file}', { file: err.files.join(', ') }));
+        }
         // worker 崩溃等异常：已落盘的 page 保留，缺失的由下面的内联回退补渲
       }
     }
@@ -372,25 +378,25 @@ export class TemplateAssetData extends CocoAnnotationData {
     croppedCoco.categories = croppedCoco.categories.filter((c) => usedCatIds.has(c.id));
 
     // COCO 与可选枚举也先写到临时目录；任何生成失败都不触碰旧产物。
-    const cocoTarget = path.join(targetFolder, COCO_JSON);
+    const cocoTarget = path.join(physicalTargetFolder, COCO_JSON);
     const stagedCoco = path.join(stagingRoot, COCO_JSON);
     fs.writeFileSync(stagedCoco, JSON.stringify(croppedCoco, null, 2), 'utf-8');
 
     let stagedEnum: string | undefined;
-    if (enumFile) {
+    if (enumFile && enumTarget) {
       const labels = croppedCoco.categories.map(c => c.name).sort();
       if (!enumInImages) {
         // enumFile 可能经挂载点指向另一卷，必须在它自己的父目录暂存与备份。
-        const enumParent = path.dirname(enumFile);
+        const enumParent = path.dirname(enumTarget);
         fs.mkdirSync(enumParent, { recursive: true });
         enumStagingRoot = fs.mkdtempSync(path.join(enumParent, '.ok-toolkit-enum-'));
       }
       stagedEnum = enumInImages
         ? path.join(stagedImagesDir, relativeEnum!)
-        : path.join(enumStagingRoot!, 'new', path.basename(enumFile));
+        : path.join(enumStagingRoot!, 'new', path.basename(enumTarget));
       this.generateLabelEnum(stagedEnum, labels, folderUri, enumFile, approvedEnumClassName);
     }
-    if (enumFile && originalEnumRevision) requireEnumRevision(enumFile, originalEnumRevision);
+    if (enumTarget && originalEnumRevision) requireEnumRevision(enumTarget, originalEnumRevision);
 
     // 逐项保留旧产物，失败时按相反顺序恢复。提交开始后不再响应取消。
     type ExportMove = { destination: string; staged: string; backup: string; hadOriginal: boolean; installed: boolean; protectedFile?: TemplateFileMove };
@@ -398,13 +404,13 @@ export class TemplateAssetData extends CocoAnnotationData {
       { destination: targetImagesDir, staged: stagedImagesDir, backup: path.join(stagingRoot, 'old-images'), hadOriginal: false, installed: false },
       { destination: cocoTarget, staged: stagedCoco, backup: path.join(stagingRoot, 'old-coco.json'), hadOriginal: false, installed: false },
     ];
-    if (enumFile && stagedEnum && !enumInImages) {
-      const backup = path.join(enumStagingRoot!, 'old', path.basename(enumFile));
-      enumWorkspace = prepareTemplateFileWorkspace(path.dirname(enumFile));
-      if (originalEnumRevision!.exists) probeTemplateFileRestoration(enumFile, enumWorkspace);
-      protectedEnum = { destination: enumFile, staged: stagedEnum, backup, expected: originalEnumRevision!, changed: () => enumRevisionChanged(enumFile) };
+    if (enumFile && enumTarget && stagedEnum && !enumInImages) {
+      const backup = path.join(enumStagingRoot!, 'old', path.basename(enumTarget));
+      enumWorkspace = prepareTemplateFileWorkspace(path.dirname(enumTarget));
+      if (originalEnumRevision!.exists) probeTemplateFileRestoration(enumTarget, enumWorkspace);
+      protectedEnum = { destination: enumTarget, staged: stagedEnum, backup, expected: originalEnumRevision!, changed: () => enumRevisionChanged(enumFile) };
       prepareTemplateFileMove(protectedEnum, enumWorkspace);
-      moves.push({ destination: enumFile, staged: stagedEnum, backup, hadOriginal: false, installed: false, protectedFile: protectedEnum });
+      moves.push({ destination: enumTarget, staged: stagedEnum, backup, hadOriginal: false, installed: false, protectedFile: protectedEnum });
     }
     for (const move of moves) {
       fs.mkdirSync(path.dirname(move.destination), { recursive: true });
@@ -412,8 +418,12 @@ export class TemplateAssetData extends CocoAnnotationData {
     }
     await beforeCommit?.();
     if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
+    if (resolveTemplatePhysicalPath(targetFolder) !== physicalTargetFolder || resolveTemplatePhysicalPath(requestedImagesDir) !== physicalImages) {
+      throw new Error(tr('Template publishing options changed. Review the selected resources and publish again.'));
+    }
+    if (enumFile && resolveTemplatePhysicalPath(enumFile) !== enumTarget) throw enumRevisionChanged(enumFile);
     requireMovableImages();
-    if (enumFile && originalEnumRevision) requireTemplateFileMetadata(enumFile, originalEnumRevision, () => enumRevisionChanged(enumFile));
+    if (enumTarget && originalEnumRevision) requireTemplateFileMetadata(enumTarget, originalEnumRevision, () => enumRevisionChanged(enumFile!));
     try {
       for (const move of moves) {
         if (move.protectedFile) {
@@ -421,7 +431,7 @@ export class TemplateAssetData extends CocoAnnotationData {
           continue;
         }
         const movingEnumDirectory = enumInImages && move.destination === targetImagesDir;
-        if (movingEnumDirectory) requireTemplateFileMetadata(enumFile!, originalEnumRevision!, () => enumRevisionChanged(enumFile!));
+        if (movingEnumDirectory) requireTemplateFileMetadata(enumTarget!, originalEnumRevision!, () => enumRevisionChanged(enumFile!));
         if (fs.existsSync(move.destination)) {
           fs.renameSync(move.destination, move.backup);
           move.hadOriginal = true;
@@ -512,7 +522,7 @@ export class TemplateAssetData extends CocoAnnotationData {
           }
         }
       } catch {
-        // 源图读取失败，跳过（与 worker 行为一致）
+        throw new Error(tr('Could not read template source image: {file}', { file: path.basename(src.imagePath) }));
       }
     }
     await yieldToLoop();

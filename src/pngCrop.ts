@@ -4,6 +4,7 @@ import * as crypto from 'crypto';
 import * as zlib from 'zlib';
 import { Worker } from 'worker_threads';
 import { decodeRgba } from './imageDecode';
+import { TEMPLATE_THUMB_PREFIX } from './thumbnailCacheVersion';
 import { SplitTemplateFilename } from './splitTemplateFormat';
 export { decodeRgba } from './imageDecode';
 import { findRuntimeTemplateSource } from './featureData';
@@ -496,9 +497,6 @@ export function clearSourceThumbs(basePath: string, source: string): void {
 
 /* ---------------- 缩略图文件路径 ---------------- */
 
-/** 缩略图文件名前缀：t2 = 内容 hash 版本（旧版 t_ 基于路径，见 purgeLegacyThumbFiles） */
-const THUMB_PREFIX = 't2';
-
 /**
  * 缩略图文件名 = hash(内容 hash + bbox + 目标高度)。
  * 不含 imagePath：同一份内容的不同路径复用同一份缩略图；
@@ -506,7 +504,7 @@ const THUMB_PREFIX = 't2';
  */
 function thumbFileName(contentHash: string, bbox: [number, number, number, number], targetHeight: number): string {
   const key = `${contentHash}|${bbox.join(',')}|${targetHeight}`;
-  return `${THUMB_PREFIX}_${crypto.createHash('sha1').update(key).digest('hex').slice(0, 16)}.png`;
+  return `${TEMPLATE_THUMB_PREFIX}_${crypto.createHash('sha1').update(key).digest('hex').slice(0, 16)}.png`;
 }
 
 /**
@@ -524,11 +522,11 @@ export function templateThumbFilePath(
 }
 
 /** 旧格式缩略图文件名：t_/a_ + 16 位 hex（基于路径命名，内容变化不感知） */
-const LEGACY_THUMB_RE = /^[ta]_[0-9a-f]{16}\.png$/i;
+const LEGACY_THUMB_RE = /^[ta]2?_[0-9a-f]{16}\.png$/i;
 
 /**
  * 清理旧格式（基于路径命名）的缩略图文件，避免切换为内容 hash 后残留垃圾。
- * 只删严格匹配旧命名的文件，新格式（t2_/a2_）与目录结构不受影响。
+ * 只删严格匹配旧命名的文件（包括旧解码器的 t2_/a2_），当前版本与目录结构不受影响。
  */
 export function purgeLegacyThumbFiles(outDir: string): void {
   let removed = 0;

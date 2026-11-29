@@ -59,7 +59,8 @@ function pngWorkerFixtures() {
   [129, 255, 32768].forEach((value, index) => transparent16.writeUInt16BE(value, index * 2));
   return [
     fixture({ name: 'adam7-rgb8', width: 9, height: 9, depth: 8, color: 2, interlaced: true,
-      pixel: () => [1, 2, 3], rgba: () => [1, 2, 3, 255] }),
+      pixel: (x, y) => [1 + x * 7 + y * 3, 2 + x * 2 + y * 19, 3 + x * 23 + y * 5],
+      rgba: (x, y) => [1 + x * 7 + y * 3, 2 + x * 2 + y * 19, 3 + x * 23 + y * 5, 255] }),
     fixture({ name: 'rgb16', width: 8, height: 2, depth: 16, color: 2,
       pixel: rgb16, rgba: (x, y) => [...rgb16(x, y).map(value => value >>> 8), 255] }),
     fixture({ name: 'palette2-alpha', width: 9, height: 3, depth: 2, color: 3, palette,

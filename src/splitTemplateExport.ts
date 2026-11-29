@@ -4,7 +4,8 @@ import type { CocoData } from './cocoAnnotationData';
 import { decodeRgba, encodePngRgb } from './pngCrop';
 import { tr } from './localization';
 import { parseSplitTemplateFilename, roundTemplateCoordinate, splitTemplateFilenameKey } from './splitTemplateFormat';
-import { enumRevisionChanged, readTemplateFileRevision, requireEnumRevision, requireTemplateFileMetadata, TemplateFileRevision } from './templateFileRevision';
+import { enumRevisionChanged, readTemplateFileRevision, requireEnumRevision, requireTemplateFileMetadata, TemplateFileRevision, TEMPLATE_FILE_READ_FLAGS } from './templateFileRevision';
+import { requireUnorientedSplitImage } from './imageDecode';
 import { commitTemplateFile, discardPreparedTemplateFile, prepareTemplateFileMove, prepareTemplateFileWorkspace, probeTemplateFileRestoration, rollbackTemplateFile, TemplateExportRolledBackError, TemplateFileMove, TemplateRollbackCapture, verifyTemplateBackups } from './templateFileTransaction';
 
 export class SplitTemplateExportCancelledError extends Error {}
@@ -54,9 +55,33 @@ function outputChanged(): Error {
   return new Error(tr('The Split output changed during export. Retry after the other operation finishes.'));
 }
 
+function sourceVersion(stat: fs.BigIntStats): string {
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
+/** Read the validated inode, rejecting path redirects before touching its bytes. */
+function readSourceImage(source: string, resolved: string, expected: fs.BigIntStats, requestedRoot: string, sourceRoot: string): Buffer {
+  if (physicalPath(requestedRoot) !== sourceRoot || physicalPath(source) !== resolved) throw outputChanged();
+  const descriptor = fs.openSync(resolved, TEMPLATE_FILE_READ_FLAGS);
+  try {
+    const opened = fs.fstatSync(descriptor, { bigint: true });
+    if (!opened.isFile() || sourceVersion(opened) !== sourceVersion(expected)
+      || physicalPath(source) !== resolved || physicalPath(requestedRoot) !== sourceRoot) throw outputChanged();
+    const bytes = fs.readFileSync(descriptor);
+    const after = fs.fstatSync(descriptor, { bigint: true });
+    const current = fs.lstatSync(resolved, { bigint: true, throwIfNoEntry: false });
+    if (!current?.isFile() || sourceVersion(after) !== sourceVersion(expected) || sourceVersion(current) !== sourceVersion(expected)
+      || physicalPath(source) !== resolved || physicalPath(requestedRoot) !== sourceRoot) throw outputChanged();
+    return bytes;
+  } finally { fs.closeSync(descriptor); }
+}
+
 /** Stage every crop and the optional enum before replacing any existing published file. */
 export async function exportSplitTemplates(options: SplitTemplateExportOptions): Promise<void> {
-  const { data, sourceDirectory, targetDirectory, enumFile, expectedEnumRevision, writeEnum, onProgress, isCancelled, beforeCommit } = options;
+  const { data, sourceDirectory, targetDirectory: requestedDirectory, enumFile: requestedEnum, expectedEnumRevision, writeEnum, onProgress, isCancelled, beforeCommit } = options;
+  // Keep staging and cleanup anchored even if a requested alias is redirected while rendering.
+  const targetDirectory = physicalPath(requestedDirectory);
+  const enumFile = requestedEnum ? physicalPath(requestedEnum) : undefined;
   const cancelled = () => {
     if (isCancelled?.()) throw new SplitTemplateExportCancelledError();
   };
@@ -70,12 +95,13 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
   }
   const oldFiles = existingCrops(targetDirectory);
   const oldRevisions = new Map(oldFiles.map(filename => [filename, readTemplateFileRevision(path.join(targetDirectory, filename))]));
-  const originalEnumRevision = enumFile && writeEnum ? expectedEnumRevision ?? readTemplateFileRevision(enumFile) : undefined;
-  if (enumFile && originalEnumRevision) requireEnumRevision(enumFile, originalEnumRevision);
+  const originalEnumRevision = requestedEnum && writeEnum ? expectedEnumRevision ?? readTemplateFileRevision(requestedEnum) : undefined;
+  if (requestedEnum && originalEnumRevision) requireEnumRevision(requestedEnum, originalEnumRevision);
   const images = new Map(data.images.map(image => [image.id, image]));
   const categories = new Map(data.categories.map(category => [category.id, category.name]));
+  const sourceRoot = physicalPath(sourceDirectory);
   // Group by source so multiple annotations decode the same full-size screenshot only once.
-  const groups = new Map<string, typeof data.annotations>();
+  const groups = new Map<string, { resolved: string; version: fs.BigIntStats; annotations: typeof data.annotations }>();
   for (const annotation of data.annotations) {
     const image = images.get(annotation.image_id);
     if (!image || !categories.has(annotation.category_id)) {
@@ -85,9 +111,15 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
     if (!within(sourceDirectory, source) || !fs.existsSync(source)) {
       throw new Error(tr('Could not read template source image: {file}', { file: image.file_name }));
     }
-    const annotations = groups.get(source) ?? [];
-    annotations.push(annotation);
-    groups.set(source, annotations);
+    let group = groups.get(source);
+    if (!group) {
+      const resolved = physicalPath(source);
+      const version = fs.lstatSync(resolved, { bigint: true });
+      if (!version.isFile()) throw new Error(tr('Could not read template source image: {file}', { file: image.file_name }));
+      group = { resolved, version, annotations: [] };
+      groups.set(source, group);
+    }
+    group.annotations.push(annotation);
   }
 
   fs.mkdirSync(targetDirectory, { recursive: true });
@@ -102,15 +134,18 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
     const seen = new Map<string, { filename: string; width: number; height: number }>();
     const filenames = new Set<string>();
     let completed = 0;
-    for (const [source, annotations] of groups) {
+    for (const [source, { resolved, version, annotations }] of groups) {
       await yieldToLoop();
       let decoded: ReturnType<typeof decodeRgba>;
+      let bytes: Buffer;
       try {
-        const bytes = fs.readFileSync(source);
-        decoded = decodeRgba(bytes);
+        bytes = readSourceImage(source, resolved, version, sourceDirectory, sourceRoot);
       } catch {
         throw new Error(tr('Could not read template source image: {file}', { file: path.basename(source) }));
       }
+      requireUnorientedSplitImage(bytes);
+      try { decoded = decodeRgba(bytes); }
+      catch { throw new Error(tr('Could not read template source image: {file}', { file: path.basename(source) })); }
       for (const annotation of annotations) {
         await yieldToLoop();
         const name = categories.get(annotation.category_id)!;
@@ -212,6 +247,8 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
     }
     await beforeCommit?.();
     cancelled();
+    if (physicalPath(requestedDirectory) !== targetDirectory) throw outputChanged();
+    if (requestedEnum && physicalPath(requestedEnum) !== enumFile) throw enumRevisionChanged(requestedEnum);
     // Only short checks remain before capture; each captured backup is then fully hashed.
     const readyFiles = existingCrops(targetDirectory);
     if (readyFiles.length !== oldFiles.length || readyFiles.some((filename, index) => filename !== oldFiles[index])) throw outputChanged();

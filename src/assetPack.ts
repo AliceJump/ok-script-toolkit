@@ -24,6 +24,11 @@ export class AssetPackUnavailableError extends Error {}
 /** 用户取消（渲染中途检测到取消信号） */
 export class AssetPackCancelledError extends Error {}
 
+/** A page with omitted source pixels is not a publishable export. */
+export class AssetPackSourceReadError extends Error {
+  constructor(readonly files: string[]) { super(files.join(', ')); }
+}
+
 interface PageReply {
   id: number;
   bytes: number;
@@ -176,17 +181,27 @@ export async function renderPagesViaPool(
 
   let next = 0;
   let done = 0;
+  let stopped = false;
   const runner = async (): Promise<void> => {
-    while (next < tasks.length) {
-      if (cancelled?.()) throw new AssetPackCancelledError('save to assets cancelled');
-      const idx = next++;
-      await submit(tasks[idx]);
-      done++;
-      try { onProgress?.(done, tasks.length); } catch { /* 进度回调异常不阻断渲染 */ }
+    try {
+      while (!stopped && next < tasks.length) {
+        if (cancelled?.()) throw new AssetPackCancelledError('save to assets cancelled');
+        const idx = next++;
+        const reply = await submit(tasks[idx]);
+        if (reply.skipped.length) throw new AssetPackSourceReadError(reply.skipped);
+        done++;
+        try { onProgress?.(done, tasks.length); } catch { /* 进度回调异常不阻断渲染 */ }
+      }
+    } catch (error) {
+      stopped = true;
+      throw error;
     }
   };
   const lanes = Math.max(1, Math.min(poolMax, tasks.length));
-  await Promise.all(Array.from({ length: lanes }, () => runner()));
+  // Drain in-flight writes before the caller removes its private staging directory.
+  const results = await Promise.allSettled(Array.from({ length: lanes }, () => runner()));
+  const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected').map(result => result.reason);
+  if (failures.length) throw failures.find(error => error instanceof AssetPackSourceReadError) ?? failures[0];
 }
 
 /** 销毁 worker 池：失败所有等待中的任务并终止线程 */
