@@ -32,7 +32,7 @@ WINDOWS_SUB_KEYS = ("exe", "title", "hwnd_class", "top_hwnd_class", "capture_met
 # `self.config.get('template_matching').get('coco_feature_json')`），
 # 实测 5/5 个 ok 系项目都声明了它，写法统一是
 # `os.path.join("assets", "coco_annotations.json")`。
-TEMPLATE_MATCHING_SUB_KEYS = ("coco_feature_json",)
+TEMPLATE_MATCHING_SUB_KEYS = ("coco_feature_json", "template_folder")
 TEMPLATE_TAB_SUB_KEYS = ("label_enum_relative_path",)
 
 
@@ -152,6 +152,22 @@ def _extract_template_tab_keys(config_path):
     return _extract_sub_dict(_find_config_dict(tree), "template_tab", TEMPLATE_TAB_SUB_KEYS)
 
 
+def _template_folder_is_declared(config_dict, template_matching):
+    """Distinguish an explicit None from a path that static analysis cannot resolve."""
+    value = template_matching.get("template_folder")
+    if isinstance(value, str) and not value.startswith("<"):
+        return True
+    if config_dict:
+        for key, section in zip(config_dict.keys, config_dict.values):
+            if isinstance(key, ast.Constant) and key.value == "template_matching" and isinstance(section, ast.Dict):
+                return any(
+                    isinstance(k, ast.Constant) and k.value == "template_folder"
+                    and isinstance(v, ast.Constant) and v.value is None
+                    for k, v in zip(section.keys, section.values)
+                )
+    return False
+
+
 def _extract_value(node):
     """递归提取 AST 节点的 Python 值。"""
     if isinstance(node, ast.Constant):
@@ -234,6 +250,8 @@ def probe_project_config(project_dir):
         "config_path": config_path,
         **window_config,
         "coco_feature_json": coco_feature_json,
+        "template_folder": _clean(template_matching.get("template_folder")),
+        "template_folder_declared": _template_folder_is_declared(config_dict, template_matching),
         "label_enum_relative_path": label_enum_relative_path,
     }
 

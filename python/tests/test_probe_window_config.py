@@ -132,6 +132,16 @@ check(enum_path.get("label_enum_relative_path") == "src/Labels", "项目模板�
 enum_variable = probe('name = "src/Labels"\nconfig = {"template_tab": {"label_enum_relative_path": name}}\n')
 check(enum_variable.get("label_enum_relative_path") is None, "无法静态求值的枚举路径不作猜测")
 
+split_path = probe('config = {"template_matching": {"template_folder": os.path.join("assets", "templates")}}\n')
+check(split_path.get("template_folder") == "assets/templates", "Split 运行时目录支持 join 写法")
+check(split_path.get("template_folder_declared") is True, "能静态解析的 Split 路径属于显式声明")
+split_disabled = probe('config = {"template_matching": {"template_folder": None}}\n')
+check(split_disabled.get("template_folder") is None and split_disabled.get("template_folder_declared") is True,
+      "显式 None 保留为禁用主项目 Split，而不是退回默认目录")
+check(absent.get("template_folder_declared") is False, "没有声明 Split 时由框架默认目录兜底")
+split_dynamic = probe('config = {"template_matching": {"template_folder": runtime_path}}\n')
+check(split_dynamic.get("template_folder_declared") is False, "无法静态求值不误判成显式禁用")
+
 # ── 3. windows 提取没有回归 ─────────────────────────────────────────
 print("\nwindows 提取（回归）")
 
