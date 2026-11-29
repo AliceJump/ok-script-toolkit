@@ -277,5 +277,10 @@
   "Combined images with one COCO annotation file.": "画像をまとめて、一つの COCO アノテーションファイルとともに出力します。",
   "Template export format": "テンプレートのエクスポート形式",
   "Save templates to...": "テンプレートの保存先…",
-  "Exporting templates {done}/{total}…": "テンプレートをエクスポート中 {done}/{total}…"
+  "Exporting templates {done}/{total}…": "テンプレートをエクスポート中 {done}/{total}…",
+  "The main Split source is disabled. Choose ok_tasks/assets or enable template_matching.template_folder before publishing Split templates.": "メインプロジェクトの分割テンプレートの読み込みは無効です。ok_tasks/assets を選ぶか、template_matching.template_folder を有効にしてから分割テンプレートを公開してください。",
+  "The main project reads Split templates from {path}. Choose ok_tasks/assets or set template_matching.template_folder to assets/templates before publishing here.": "メインプロジェクトは {path} から分割テンプレートを読み込みます。ok_tasks/assets を選ぶか、template_matching.template_folder を assets/templates に設定してからここに公開してください。",
+  "Split templates in {path} take precedence over Packed COCO templates with the same names. Continue publishing Packed COCO while keeping those Split files?": "{path} の分割テンプレートは、同名の統合 COCO テンプレートより優先されます。分割ファイルを残したまま統合 COCO の公開を続行しますか？",
+  "Continue publishing": "公開を続行",
+  "Templates are already being published to {path}. Wait for that export to finish.": "{path} へのテンプレートの公開が進行中です。エクスポートが完了するまでお待ちください。"
 }

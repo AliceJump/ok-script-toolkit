@@ -183,12 +183,12 @@ interface okTplCocoIndexData {
  * 模板目录名可配（默认 `ok_templates`，见 `projectConfig.templatesDirectory`）。
  * 结果按 TTL 缓存过期，避免标注修改后一直用旧索引。
  */
-function getOkTemplateCocoIndex(rootDir: string, includeCustom: boolean): Map<string, OkTemplateCocoEntry[]> {
+function getOkTemplateCocoIndex(rootDir: string, includeCustom: boolean, splitGeometry = false): Map<string, OkTemplateCocoEntry[]> {
   // 目录名可配，所以缓存键必须带上它 —— 否则改了 `templates.directory` 后
   // 仍会命中按旧目录名建的索引，表现为"改了设置不生效"（静默）。
   const roots = includeCustom ? [rootDir, path.join(rootDir, 'ok_tasks')] : [rootDir];
   const sources = roots.map(sourceRoot => ({ sourceRoot, directory: path.join(sourceRoot, templatesDirectory(sourceRoot)) }));
-  const cacheKey = JSON.stringify(sources);
+  const cacheKey = JSON.stringify([sources, splitGeometry]);
   const signature = JSON.stringify(sources.map(({ directory }) => {
     try {
       const stat = fs.statSync(path.join(directory, 'coco_annotations.json'));
@@ -225,9 +225,12 @@ function getOkTemplateCocoIndex(rootDir: string, includeCustom: boolean): Map<st
         if (!name || !imagePath || !Array.isArray(ann?.bbox) || ann.bbox.length < 4) continue;
         if (!ann.bbox.every((n: unknown) => typeof n === 'number' && Number.isFinite(n))) continue;
         const [bx, by, bw, bh] = ann.bbox as number[];
-        const x = roundTemplateCoordinate(bx), y = roundTemplateCoordinate(by);
-        const w = roundTemplateCoordinate(bx + bw) - x, h = roundTemplateCoordinate(by + bh) - y;
-        if (x < 0 || y < 0 || w <= 0 || h <= 0) continue;
+        const [x, y, w, h] = splitGeometry
+          ? [roundTemplateCoordinate(bx), roundTemplateCoordinate(by),
+            roundTemplateCoordinate(bx + bw) - roundTemplateCoordinate(bx),
+            roundTemplateCoordinate(by + bh) - roundTemplateCoordinate(by)]
+          : [bx, by, bw, bh].map(Math.round);
+        if ((splitGeometry && (x < 0 || y < 0)) || w <= 0 || h <= 0) continue;
         const entries = byName.get(name) ?? [];
         entries.push({ imagePath, bbox: [x, y, w, h], sourceRoot });
         byName.set(name, entries);
@@ -263,8 +266,15 @@ export function findRuntimeTemplateSource(
   const split = runtimeImagePath ? parseSplitTemplateFilename(path.basename(runtimeImagePath)) : undefined;
   // Packed exports keep the existing main-project-first name lookup.
   if (!split || split.name !== name) return findOkTemplateCocoEntry(rootDir, name);
-  const candidates = (getOkTemplateCocoIndex(rootDir, true).get(name) ?? []).filter(entry => {
-    try { return fs.statSync(entry.imagePath).isFile(); } catch { return false; }
+  const seen = new Set<string>();
+  const candidates = (getOkTemplateCocoIndex(rootDir, true, true).get(name) ?? []).filter(entry => {
+    try {
+      if (!fs.statSync(entry.imagePath).isFile()) return false;
+      const key = JSON.stringify([fs.realpathSync(entry.imagePath), entry.bbox]);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    } catch { return false; }
   });
   // A single original remains editable after its source box changes, even before re-exporting.
   if (candidates.length <= 1) return candidates[0];

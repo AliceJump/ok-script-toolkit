@@ -1,0 +1,186 @@
+'use strict';
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const vm = require('vm');
+const { createRequire } = require('module');
+const out = path.resolve(__dirname, '../out');
+const roots = ['a', 'b'].map(name => path.join(os.tmpdir(), `ok-probe-project-${name}`));
+const [rootA, rootB] = roots;
+const noop = () => {};
+const disposable = () => ({ dispose: noop });
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+function load(name, dependencies, globals = {}) {
+  const filename = path.join(out, name + '.js');
+  const exports = {};
+  const realRequire = createRequire(filename);
+  vm.runInNewContext(fs.readFileSync(filename, 'utf8'), {
+    exports, Buffer, process,
+    require: key => Object.hasOwn(dependencies, key) ? dependencies[key] : realRequire(key),
+    ...globals,
+  }, { filename });
+  return exports;
+}
+
+function harness() {
+  let selectedRoot = rootA;
+  let onConfiguration;
+  let nextTimer = 0;
+  const timers = new Map();
+  const requests = [];
+  const watchers = [];
+  const capture = {
+    getProjectConfig: () => ({ projectDir: selectedRoot, pythonPath: `${selectedRoot}/python` }),
+    probeWindowConfig: (root, python) => new Promise((resolve, reject) => {
+      requests.push({ root, python, resolve, reject });
+    }),
+    setCaptureLogger: noop, disposeCaptureWorker: noop,
+  };
+  const projectConfig = {
+    resolveProjectDir: () => selectedRoot,
+    templatesDirectory: () => 'ok_templates',
+    templatesCocoAnnotationsSetting: () => undefined,
+    effectsFileSetting: () => 'src/data/effects.py',
+    i18nLangDirectorySetting: () => 'assets/lang',
+  };
+  const featurePaths = load('cocoFeaturePath', {
+    './projectConfig': projectConfig, './screenshotCapture': capture,
+  });
+  class Stub {
+    static refreshCurrent() {}
+    constructor(root) { this.root = root; }
+    setRoot(root) { this.root = root; }
+    all() { return []; }
+    refresh() {}
+    fire() {}
+    ensure() {}
+    dispose() {}
+  }
+  const vscode = {
+    RelativePattern: class { constructor(base, pattern) { this.base = base; this.pattern = pattern; } },
+    workspace: {
+      workspaceFolders: [{ uri: { fsPath: rootA } }],
+      onDidChangeConfiguration: callback => { onConfiguration = callback; return disposable(); },
+      createFileSystemWatcher: pattern => {
+        const watcher = {
+          pattern, disposed: false,
+          dispose() { this.disposed = true; },
+          onDidChange(callback) { this.change = callback; return disposable(); },
+          onDidCreate: disposable, onDidDelete: disposable,
+        };
+        watchers.push(watcher);
+        return watcher;
+      },
+    },
+    window: {
+      createOutputChannel: () => ({ appendLine: noop, dispose: noop }),
+      registerWebviewViewProvider: disposable,
+    },
+    languages: {
+      registerInlayHintsProvider: disposable, registerHoverProvider: disposable,
+      registerCompletionItemProvider: disposable,
+    },
+    commands: { registerCommand: disposable },
+  };
+  const dependencies = {
+    vscode, './cocoFeaturePath': featurePaths, './projectConfig': projectConfig,
+    './screenshotCapture': capture, './localization': { tr: value => value },
+    './langData': { LangData: Stub, poDirectorySetting: () => 'i18n' },
+    './featureData': { FeatureData: Stub }, './effectData': { EffectData: Stub },
+    './providers': { LangCompletionProvider: Stub, LangHoverProvider: Stub, LangInlayHintsProvider: Stub },
+    './effectProvider': { EffectCompletionProvider: Stub, EffectHoverProvider: Stub, EffectInlayHintsProvider: Stub },
+    './templatePanel': { TemplateGalleryPanel: Stub, TemplateGalleryViewProvider: Stub, repaintAllGalleries: noop },
+    './consolePanel': { ConsoleViewProvider: Stub }, './characterPanel': { CharacterManagerPanel: Stub },
+    './toolboxConnect': { GameConnectService: Stub }, './templateAssetData': { TemplateAssetData: Stub },
+    './templateAssetPanel': { TemplateAssetViewProvider: Stub, TemplateAssetPanel: Stub, repaintAllAssetGalleries: noop },
+    './tempScreenshotStore': { TempScreenshotStore: Stub }, './tempScreenshotPanel': { TempScreenshotViewProvider: Stub },
+    './conventionSources': { showConventionSources: noop },
+    './cocoAnnotationData': { notifyAnnotationDataChanged: noop },
+    './assetPack': { initAssetPackPool: noop, disposeAssetPackPool: noop },
+    './pngCrop': new Proxy({}, { get: () => noop }),
+  };
+  const extension = load('extension', dependencies, {
+    setTimeout: (callback, delay) => { const id = ++nextTimer; timers.set(id, { callback, delay }); return id; },
+    clearTimeout: id => timers.delete(id),
+  });
+  const context = {
+    globalStorageUri: { fsPath: os.tmpdir() }, extensionPath: out, extensionUri: { fsPath: out },
+    globalState: { get: () => 'content-hash-v2', update: noop }, subscriptions: [],
+  };
+  extension.activate(context);
+  return {
+    featurePaths, requests, watchers,
+    switchTo(root) { selectedRoot = root; onConfiguration({ affectsConfiguration: () => true }); },
+    runImmediateTimers() {
+      for (const [id, timer] of timers) {
+        if (timer.delay !== 0) continue;
+        timers.delete(id);
+        timer.callback();
+      }
+    },
+    dispose() { for (const subscription of context.subscriptions) subscription.dispose(); },
+  };
+}
+
+(async () => {
+  const current = harness();
+  try {
+    const pendingA = current.featurePaths.refreshCocoFeaturePath(rootA);
+    assert.strictEqual(pendingA, current.featurePaths.refreshCocoFeaturePath(rootA));
+    assert.strictEqual(current.requests.length, 1, 'activation and another request for A share one probe');
+    current.switchTo(rootB);
+    assert.strictEqual(current.requests.length, 2, 'B gets its own probe while A is still pending');
+    assert.strictEqual(current.requests[1].root, rootB);
+    assert.strictEqual(current.requests[1].python, `${rootB}/python`);
+    const pendingB = current.featurePaths.refreshCocoFeaturePath(rootB);
+    current.requests[1].resolve({ cocoFeatureJson: 'data/b.json', templateFolder: 'runtime/crops', templateFolderDeclared: true });
+    await pendingB;
+    await settle();
+    const watcherB = current.watchers.at(-1);
+    assert.strictEqual(watcherB.pattern.base, rootB);
+    assert(watcherB.pattern.pattern.includes('runtime/crops/*'), 'the project-switch callback rebuilds the watcher from B\'s declared Split folder');
+    assert(watcherB.pattern.pattern.includes('data/b.json'), 'B\'s COCO declaration also enters the watcher');
+    assert(current.watchers.slice(0, -1).every(watcher => watcher.disposed));
+    const count = current.watchers.length;
+    current.requests[0].resolve({ cocoFeatureJson: 'data/a.json', templateFolder: 'a/crops', templateFolderDeclared: true });
+    await pendingA;
+    await settle();
+    assert.strictEqual(current.featurePaths.probedCocoFeatureJson(rootB), 'data/b.json', 'late A cannot overwrite B\'s cache');
+    assert.strictEqual(current.featurePaths.splitFeatureFolders(rootB).main, path.join(rootB, 'runtime/crops'));
+    assert.strictEqual(current.watchers.length, count, 'late activation work cannot rebuild the current project watcher');
+
+    watcherB.change({ fsPath: path.join(rootB, 'config.py') });
+    const editedB = current.featurePaths.refreshCocoFeaturePath(rootB);
+    current.requests[2].resolve({ templateFolder: 'runtime/edited', templateFolderDeclared: true });
+    await editedB;
+    current.runImmediateTimers();
+    assert(current.watchers.at(-1).pattern.pattern.includes('runtime/edited/*'), 'config edits also refresh the declared watcher path');
+  } finally {
+    current.dispose();
+  }
+
+  const returned = harness();
+  try {
+    const pendingA = returned.featurePaths.refreshCocoFeaturePath(rootA);
+    returned.switchTo(rootB);
+    const pendingB = returned.featurePaths.refreshCocoFeaturePath(rootB);
+    returned.switchTo(rootA);
+    assert.strictEqual(returned.requests.length, 2, 'switching back to pending A reuses its own probe');
+    returned.requests[0].resolve({ templateFolder: 'returned/crops', templateFolderDeclared: true });
+    await pendingA;
+    await settle();
+    const count = returned.watchers.length;
+    returned.requests[1].reject(new Error('stale project probe failed'));
+    await pendingB;
+    await settle();
+    assert.strictEqual(returned.featurePaths.splitFeatureFolders(rootA).main, path.join(rootA, 'returned/crops'), 'late failure for B cannot clear A\'s result');
+    assert.strictEqual(returned.watchers.length, count, 'a superseded project callback cannot rebuild the watcher');
+    assert.strictEqual(returned.watchers.at(-1).pattern.base, rootA);
+    assert(returned.watchers.at(-1).pattern.pattern.includes('returned/crops/*'));
+  } finally {
+    returned.dispose();
+  }
+  console.log('COCO/Split probes: root-specific requests, stale-result protection, and project/config watcher refresh passed');
+})().catch(error => { console.error(error); process.exitCode = 1; });

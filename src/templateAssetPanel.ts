@@ -2,7 +2,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { TemplateAssetData } from './templateAssetData';
-import { TemplateExportFormat } from './splitTemplateFormat';
+import { parseSplitTemplateFilename, TemplateExportFormat } from './splitTemplateFormat';
+import { resolveSplitFeatureFolders } from './splitFeaturePathPure';
 import { AnnotationPanel } from './annotationPanel';
 import { cropTemplateThumbFileAsync, THUMB_HEIGHT } from './pngCrop';
 import { injectWebviewLocalization, tr } from './localization';
@@ -76,6 +77,30 @@ function publishableResourceItems(data: TemplateAssetData, folder: vscode.Worksp
 /* ---------------- 控制器 ---------------- */
 
 const liveControllers = new Set<AssetGalleryController>();
+const publishingTemplateTargets = new Set<string>();
+
+function hasSplitTemplateImages(directory: string | undefined): boolean {
+  if (!directory) return false;
+  try {
+    return fs.readdirSync(directory, { withFileTypes: true }).some(entry => {
+      if (!entry.isFile()) return false;
+      const geometry = parseSplitTemplateFilename(entry.name);
+      if (!geometry) return false;
+      let fd: number | undefined;
+      try {
+        fd = fs.openSync(path.join(directory, entry.name), 'r');
+        const header = Buffer.alloc(24);
+        if (fs.readSync(fd, header, 0, header.length, 0) !== header.length
+          || !header.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+          || header.readUInt32BE(8) !== 13 || header.toString('ascii', 12, 16) !== 'IHDR') return false;
+        const width = header.readUInt32BE(16), height = header.readUInt32BE(20);
+        return width > 0 && height > 0
+          && geometry.x + width <= geometry.referenceWidth && geometry.y + height <= geometry.referenceHeight;
+      } catch { return false; }
+      finally { if (fd !== undefined) fs.closeSync(fd); }
+    });
+  } catch { return false; }
+}
 
 /**
  * 扫项目里的 `.py`，找出**按旧类名 import** 的文件（相对项目根）。
@@ -506,6 +531,9 @@ class AssetGalleryController {
     ], { placeHolder: tr('Template export format') });
     if (!formatPick) return undefined;
     const format = formatPick.format;
+    const { pythonPath } = getProjectConfig();
+    const windowConfig = await probeWindowConfig(projectRoot, pythonPath);
+    const splitSources = resolveSplitFeatureFolders(projectRoot, windowConfig?.templateFolder, windowConfig?.templateFolderDeclared);
     const targets: SaveTarget[] = [
       { label: 'assets', description: tr('saveToAssetsStandaloneApp'), folder: path.join(projectRoot, 'assets') },
       { label: 'ok_tasks/assets', description: tr('saveToAssetsCustomScripts'), folder: path.join(projectRoot, 'ok_tasks', 'assets') },
@@ -520,8 +548,7 @@ class AssetGalleryController {
         : undefined;
     let enumPath = labelEnumPathSetting(folderUri, projectRoot);
     if (!enumPath) {
-      const { pythonPath } = getProjectConfig();
-      const discovered = (await probeWindowConfig(projectRoot, pythonPath))?.labelEnumRelativePath;
+      const discovered = windowConfig?.labelEnumRelativePath;
       if (discovered) {
         try { enumPath = normalizeLabelEnumPathInput(discovered); } catch { /* invalid project path */ }
       }
@@ -552,6 +579,28 @@ class AssetGalleryController {
       if (!pick) return undefined;
       if (pick.separator) continue;
       if (pick.target) {
+        const mainTarget = sameAnnotationFile(pick.target, path.join(projectRoot, 'assets'));
+        if (format === 'split' && mainTarget) {
+          if (!splitSources.main) {
+            void vscode.window.showWarningMessage(tr('The main Split source is disabled. Choose ok_tasks/assets or enable template_matching.template_folder before publishing Split templates.'));
+            continue;
+          }
+          if (!sameAnnotationFile(splitSources.main, path.join(pick.target, 'templates'))) {
+            void vscode.window.showWarningMessage(tr('The main project reads Split templates from {path}. Choose ok_tasks/assets or set template_matching.template_folder to assets/templates before publishing here.', { path: splitSources.main }));
+            continue;
+          }
+        }
+        if (format === 'packed') {
+          const splitDirectory = mainTarget ? splitSources.main : splitSources.custom;
+          if (hasSplitTemplateImages(splitDirectory)) {
+            const proceed = tr('Continue publishing');
+            const choice = await vscode.window.showWarningMessage(
+              tr('Split templates in {path} take precedence over Packed COCO templates with the same names. Continue publishing Packed COCO while keeping those Split files?', { path: splitDirectory! }),
+              { modal: true }, proceed,
+            );
+            if (choice !== proceed) return undefined;
+          }
+        }
         targetFolder = pick.target;
         targetLabel = pick.label;
         break;
@@ -612,6 +661,13 @@ class AssetGalleryController {
   }
 
   private async executeTemplatePublish(plan: TemplatePublishPlan): Promise<boolean> {
+    const target = path.resolve(plan.targetFolder);
+    const key = process.platform === 'win32' ? target.toLowerCase() : target;
+    if (publishingTemplateTargets.has(key)) {
+      void vscode.window.showWarningMessage(tr('Templates are already being published to {path}. Wait for that export to finish.', { path: target }));
+      return false;
+    }
+    publishingTemplateTargets.add(key);
     try {
       this.data.ensureTemplateFolder();
       await vscode.window.withProgress(
@@ -647,6 +703,8 @@ class AssetGalleryController {
         void vscode.window.showErrorMessage(tr('Save failed: {error}', { error: String(e) }));
       }
       return false;
+    } finally {
+      publishingTemplateTargets.delete(key);
     }
   }
 

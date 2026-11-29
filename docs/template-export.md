@@ -27,7 +27,7 @@ PNG 本身为 160×48。每个模板一张图，原图尺寸和左上角坐标�
 }
 ```
 
-IDE 读取端遵循这个声明；显式 `None` 禁用主项目拆分源。`ok_tasks/assets/templates` 是独立的自定义脚本来源。同一来源的拆分模板覆盖同名 COCO 模板，主项目优先于自定义脚本。导出目标仍是发布对话框所选目录；如果项目声明了其他运行时路径，需要让该声明与实际发布位置一致。
+IDE 读取端遵循这个声明；显式 `None` 或空字符串禁用主项目拆分源。`ok_tasks/assets/templates` 是独立的自定义脚本来源。同一来源的拆分模板覆盖同名 COCO 模板，主项目优先于自定义脚本。发布对话框提供 `assets` 和 `ok_tasks/assets` 两个目标。如果主项目禁用了拆分源，或声明的路径不是 `assets/templates`，选择 `assets` 时会提示并要求重新选择目标。可以改选 `ok_tasks/assets`，或先调整项目配置使主项目路径与发布位置一致。
 
 ## 原图、预览与重新编辑
 
@@ -40,5 +40,7 @@ VS Code 可以进入匹配来源的标注目录编辑。JetBrains 的统一标�
 ## COCO 合图兼容
 
 「COCO 合图（旧版）」继续生成 `images/*.png` 和一份 `coco_annotations.json`。适用于仍使用旧框架或既有 COCO 资源的项目。切换导出格式不修改游戏代码、框架配置或源标注。
+
+旧拆分文件不会因发布 COCO 合图而被删除。所选来源的运行时拆分目录中已有模板时，发布前会明确提示同名 Split 模板仍然优先，并让用户选择继续或取消。相反，发布 Split 后如果仍启用旧 COCO 来源，Split 中不存在的标签仍可能从 COCO 加载；完全迁移时需按项目需要调整 `coco_feature_json` 配置。
 
 格式依据：[ok-script 拆分模板说明](https://github.com/ok-oldking/ok-script/blob/a25fb610d4fe8203099134403f6501b1ed579fcc/docs/feature-crops.md) 与 [导出及加载实现](https://github.com/ok-oldking/ok-script/blob/a25fb610d4fe8203099134403f6501b1ed579fcc/ok/feature/FeatureSet.py)。

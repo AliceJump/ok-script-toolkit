@@ -277,5 +277,10 @@
   "Combined images with one COCO annotation file.": "將圖片合併打包，並匯出一個 COCO 標註檔案。",
   "Template export format": "範本匯出格式",
   "Save templates to...": "儲存範本至…",
-  "Exporting templates {done}/{total}…": "正在匯出範本 {done}/{total}…"
+  "Exporting templates {done}/{total}…": "正在匯出範本 {done}/{total}…",
+  "The main Split source is disabled. Choose ok_tasks/assets or enable template_matching.template_folder before publishing Split templates.": "主專案的拆分範本來源已停用。請選擇 ok_tasks/assets，或先啟用 template_matching.template_folder 再發佈拆分範本。",
+  "The main project reads Split templates from {path}. Choose ok_tasks/assets or set template_matching.template_folder to assets/templates before publishing here.": "主專案從 {path} 讀取拆分範本。請選擇 ok_tasks/assets，或將 template_matching.template_folder 設為 assets/templates 後再發佈至此處。",
+  "Split templates in {path} take precedence over Packed COCO templates with the same names. Continue publishing Packed COCO while keeping those Split files?": "{path} 中的拆分範本優先於同名的 COCO 合圖範本。是否保留這些拆分檔案並繼續發佈 COCO 合圖？",
+  "Continue publishing": "繼續發佈",
+  "Templates are already being published to {path}. Wait for that export to finish.": "正在向 {path} 發佈範本，請等待目前的匯出完成。"
 }

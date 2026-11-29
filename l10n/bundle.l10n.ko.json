@@ -277,5 +277,10 @@
   "Combined images with one COCO annotation file.": "이미지를 합쳐 하나의 COCO 주석 파일과 함께 내보냅니다.",
   "Template export format": "템플릿 내보내기 형식",
   "Save templates to...": "템플릿 저장 위치…",
-  "Exporting templates {done}/{total}…": "템플릿 내보내는 중 {done}/{total}…"
+  "Exporting templates {done}/{total}…": "템플릿 내보내는 중 {done}/{total}…",
+  "The main Split source is disabled. Choose ok_tasks/assets or enable template_matching.template_folder before publishing Split templates.": "기본 프로젝트의 분할 템플릿 소스가 비활성화되어 있습니다. ok_tasks/assets를 선택하거나 template_matching.template_folder를 활성화한 뒤 분할 템플릿을 게시하세요.",
+  "The main project reads Split templates from {path}. Choose ok_tasks/assets or set template_matching.template_folder to assets/templates before publishing here.": "기본 프로젝트는 {path}에서 분할 템플릿을 읽습니다. ok_tasks/assets를 선택하거나 template_matching.template_folder를 assets/templates로 설정한 뒤 여기에 게시하세요.",
+  "Split templates in {path} take precedence over Packed COCO templates with the same names. Continue publishing Packed COCO while keeping those Split files?": "{path}의 분할 템플릿이 같은 이름의 통합 COCO 템플릿보다 우선합니다. 분할 파일을 유지하고 통합 COCO 게시를 계속할까요?",
+  "Continue publishing": "게시 계속",
+  "Templates are already being published to {path}. Wait for that export to finish.": "이미 {path}에 템플릿을 게시하고 있습니다. 현재 내보내기가 끝날 때까지 기다려 주세요."
 }

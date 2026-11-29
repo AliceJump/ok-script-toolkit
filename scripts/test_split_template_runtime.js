@@ -85,6 +85,12 @@ try {
   assert.strictEqual(original.imagePath, mainSource);
   assert.strictEqual(original.sourceRoot, root);
   assert.deepStrictEqual(plain(original.bbox), [10, 20, 4, 6], 'original preview retains Python-rounded source endpoints');
+  assert.deepStrictEqual(plain(findOkTemplateCocoEntry(root, 'button').bbox), [11, 21, 4, 5],
+    'legacy original lookup keeps per-component Math.round instead of Python-rounded endpoints');
+  assert.deepStrictEqual(plain(findRuntimeTemplateSource(root, 'button', path.join(root, 'assets/images/1.png')).bbox), [11, 21, 4, 5],
+    'packed lookup uses the same legacy geometry even after the Split index has been cached');
+  assert.deepStrictEqual(plain(findRuntimeTemplateSource(root, 'button', mainSplit).bbox), [10, 20, 4, 6],
+    'packed and Split reverse-lookup cache entries cannot contaminate each other');
   assert.strictEqual(findRuntimeTemplateSource(root, 'button', customSplit).imagePath, customSource,
     'different geometry distinguishes same-name originals across the two authoring roots');
   assert.strictEqual(findRuntimeTemplateSource(root, 'from_main', mainToCustom).imagePath, mainSource,
@@ -100,6 +106,18 @@ try {
   assert(png.openAnnotatedImage(button.imagePath, button.name, button.bbox, path.join(root, 'thumbs'), root));
   assert(png.openAnnotatedImage(mainToCustom, 'from_main', [0, 0, 4, 6], path.join(root, 'thumbs'), root));
   assert.strictEqual(fs.readFileSync(mainAuthoring, 'utf8'), sourceBytes, 'preview and reverse lookup never rewrite annotations');
+
+  const duplicatedSource = JSON.parse(sourceBytes);
+  duplicatedSource.annotations.push({ ...duplicatedSource.annotations[0], id: 99 });
+  fs.writeFileSync(mainAuthoring, JSON.stringify(duplicatedSource));
+  assert.strictEqual(findRuntimeTemplateSource(root, 'button', mainSplit).imagePath, mainSource,
+    'identical annotation rows for one original are one candidate, as in Split export deduplication');
+  assert(png.openAnnotatedImage(mainSplit, 'button', [0, 0, 4, 6], path.join(root, 'thumbs'), root));
+  duplicatedSource.annotations[duplicatedSource.annotations.length - 1].bbox = [60, 30, 4, 5];
+  fs.writeFileSync(mainAuthoring, JSON.stringify(duplicatedSource));
+  assert.deepStrictEqual(plain(findOkTemplateCocoEntry(root, 'button').bbox), [11, 21, 4, 5],
+    'packed reverse lookup keeps the first matching annotation when later same-name rows differ');
+  fs.writeFileSync(mainAuthoring, sourceBytes);
 
   writeCoco(customAuthoring, 'custom.png', ['button', 'custom_only'], [10.5, 20.5, 4, 5]);
   assert.strictEqual(findRuntimeTemplateSource(root, 'button', mainSplit), undefined,

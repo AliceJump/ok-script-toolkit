@@ -277,5 +277,10 @@
   "Combined images with one COCO annotation file.": "Combined images with one COCO annotation file.",
   "Template export format": "Template export format",
   "Save templates to...": "Save templates to...",
-  "Exporting templates {done}/{total}…": "Exporting templates {done}/{total}…"
+  "Exporting templates {done}/{total}…": "Exporting templates {done}/{total}…",
+  "The main Split source is disabled. Choose ok_tasks/assets or enable template_matching.template_folder before publishing Split templates.": "The main Split source is disabled. Choose ok_tasks/assets or enable template_matching.template_folder before publishing Split templates.",
+  "The main project reads Split templates from {path}. Choose ok_tasks/assets or set template_matching.template_folder to assets/templates before publishing here.": "The main project reads Split templates from {path}. Choose ok_tasks/assets or set template_matching.template_folder to assets/templates before publishing here.",
+  "Split templates in {path} take precedence over Packed COCO templates with the same names. Continue publishing Packed COCO while keeping those Split files?": "Split templates in {path} take precedence over Packed COCO templates with the same names. Continue publishing Packed COCO while keeping those Split files?",
+  "Continue publishing": "Continue publishing",
+  "Templates are already being published to {path}. Wait for that export to finish.": "Templates are already being published to {path}. Wait for that export to finish."
 }

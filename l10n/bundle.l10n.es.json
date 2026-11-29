@@ -277,5 +277,10 @@
   "Combined images with one COCO annotation file.": "Imágenes combinadas con un único archivo de anotaciones COCO.",
   "Template export format": "Formato de exportación de plantillas",
   "Save templates to...": "Guardar plantillas en…",
-  "Exporting templates {done}/{total}…": "Exportando plantillas {done}/{total}…"
+  "Exporting templates {done}/{total}…": "Exportando plantillas {done}/{total}…",
+  "The main Split source is disabled. Choose ok_tasks/assets or enable template_matching.template_folder before publishing Split templates.": "El origen principal de plantillas divididas está desactivado. Seleccione ok_tasks/assets o active template_matching.template_folder antes de publicar plantillas divididas.",
+  "The main project reads Split templates from {path}. Choose ok_tasks/assets or set template_matching.template_folder to assets/templates before publishing here.": "El proyecto principal lee las plantillas divididas desde {path}. Seleccione ok_tasks/assets o establezca template_matching.template_folder en assets/templates antes de publicar aquí.",
+  "Split templates in {path} take precedence over Packed COCO templates with the same names. Continue publishing Packed COCO while keeping those Split files?": "Las plantillas divididas de {path} tienen prioridad sobre las plantillas COCO empaquetadas con los mismos nombres. ¿Desea continuar publicando COCO empaquetado y conservar esos archivos divididos?",
+  "Continue publishing": "Continuar publicando",
+  "Templates are already being published to {path}. Wait for that export to finish.": "Ya se están publicando plantillas en {path}. Espere a que finalice esa exportación."
 }

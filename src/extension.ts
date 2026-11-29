@@ -240,8 +240,10 @@ export function activate(context: vscode.ExtensionContext): void {
     if (target.lang) refreshLang();
     if (target.effects) refreshEffects();
     if (target.coco) {
-      void refreshCocoFeaturePath(targetRoot).then(() => {
+      const requestedRoot = targetRoot;
+      void refreshCocoFeaturePath(requestedRoot).then(() => {
         setTimeout(() => {
+          if (targetRoot !== requestedRoot) return;
           recreateWatcher();
           refreshFeatures(uri ? [uri] : undefined);
         }, 0);
@@ -263,7 +265,9 @@ export function activate(context: vscode.ExtensionContext): void {
     return watcher;
   };
   recreateWatcher();
-  void refreshCocoFeaturePath(targetRoot).then(() => {
+  const initialRoot = targetRoot;
+  void refreshCocoFeaturePath(initialRoot).then(() => {
+    if (targetRoot !== initialRoot) return;
     recreateWatcher();
     refreshFeatures([]);
   });
@@ -397,7 +401,12 @@ export function activate(context: vscode.ExtensionContext): void {
           features.setRoot(targetRoot);
           effects.setRoot(targetRoot);
           templateAssetData.setRoot(targetRoot);
-          void refreshCocoFeaturePath(targetRoot).then(() => refreshFeatures([]));
+          const requestedRoot = targetRoot;
+          void refreshCocoFeaturePath(requestedRoot).then(() => {
+            if (targetRoot !== requestedRoot) return;
+            recreateWatcher();
+            refreshFeatures([]);
+          });
           repaintAllAssetGalleries();
         }
         const nextTemplatesDir = templatesDirectory(targetRoot);

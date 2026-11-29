@@ -25,35 +25,43 @@ import { getProjectConfig, probeWindowConfig } from './screenshotCapture';
 
 /** 探到的值 + 它是为哪个项目根探的（换项目后必须重探，否则会套用上一个项目的路径）。 */
 let probed: { rootDir: string; value?: string; templateFolder?: string | null; templateFolderDeclared?: boolean } | undefined;
-/** 并发去重：激活与配置变更可能同时触发，别拉起两个 Python 进程。 */
-let inFlight: Promise<void> | undefined;
+/** 同项目探测去重；切换项目时不能复用另一个根目录的结果。 */
+const inFlight = new Map<string, { promise: Promise<void> }>();
+let latestRoot: string | undefined;
 
 /**
  * 重新探测一次。**失败静默** —— 这是纯增量信息，探不到就退回改动前的行为，
  * 不该给用户报错。
  */
 export function refreshCocoFeaturePath(rootDir?: string): Promise<void> {
-  if (inFlight) return inFlight;
   const dir = rootDir ?? getProjectConfig().projectDir;
-  inFlight = (async () => {
+  latestRoot = dir;
+  const existing = inFlight.get(dir);
+  if (existing) return existing.promise;
+  const pending = { promise: Promise.resolve() };
+  inFlight.set(dir, pending);
+  pending.promise = (async () => {
     try {
       const { pythonPath } = getProjectConfig();
       const config = dir ? await probeWindowConfig(dir, pythonPath) : undefined;
-      probed = { rootDir: dir, value: config?.cocoFeatureJson,
-        templateFolder: config?.templateFolder, templateFolderDeclared: config?.templateFolderDeclared };
+      if (latestRoot === dir && inFlight.get(dir) === pending) {
+        probed = { rootDir: dir, value: config?.cocoFeatureJson,
+          templateFolder: config?.templateFolder, templateFolderDeclared: config?.templateFolderDeclared };
+      }
     } catch {
-      probed = { rootDir: dir };
+      if (latestRoot === dir && inFlight.get(dir) === pending) probed = { rootDir: dir };
     } finally {
-      inFlight = undefined;
+      if (inFlight.get(dir) === pending) inFlight.delete(dir);
     }
   })();
-  return inFlight;
+  return pending.promise;
 }
 
 /** 仅供测试：清掉缓存。 */
 export function clearCocoFeaturePathCache(): void {
   probed = undefined;
-  inFlight = undefined;
+  inFlight.clear();
+  latestRoot = undefined;
 }
 
 /**

@@ -27,7 +27,7 @@ The framework defaults to `assets/templates` for the main application. A project
 }
 ```
 
-IDE readers honor this declaration; explicit `None` disables the main Split source. `ok_tasks/assets/templates` remains a separate custom-script source. Split overrides COCO within a source, and the main application takes precedence over custom scripts. Export still uses the directory selected in the publishing dialog; a custom runtime declaration must match the actual publication location.
+IDE readers honor this declaration; explicit `None` or an empty string disables the main Split source. `ok_tasks/assets/templates` remains a separate custom-script source. Split overrides COCO within a source, and the main application takes precedence over custom scripts. The publishing dialog offers `assets` and `ok_tasks/assets`. If the main Split source is disabled or its declared path differs from `assets/templates`, choosing `assets` shows an explanation and returns to destination selection. Choose `ok_tasks/assets`, or first align the main project's configuration with the publication path.
 
 ## Originals, previews, and editing
 
@@ -40,5 +40,7 @@ VS Code can edit the matched authoring directory. The JetBrains unified editor i
 ## Packed COCO compatibility
 
 **Packed COCO (legacy)** still creates `images/*.png` and one `coco_annotations.json` for existing COCO consumers or older framework versions. Selecting a format does not rewrite game code, framework configuration, or authoring data.
+
+Publishing Packed COCO does not delete existing Split files. If the selected source's runtime Split directory contains templates, the dialog explains that matching Split names still take precedence and offers to continue or cancel. Conversely, after publishing Split, names missing from Split may still load from COCO while that legacy source remains enabled. A complete migration requires adjusting `coco_feature_json` as appropriate for the project.
 
 Format references: [ok-script Split documentation](https://github.com/ok-oldking/ok-script/blob/a25fb610d4fe8203099134403f6501b1ed579fcc/docs/feature-crops.md) and [exporter and loader](https://github.com/ok-oldking/ok-script/blob/a25fb610d4fe8203099134403f6501b1ed579fcc/ok/feature/FeatureSet.py).

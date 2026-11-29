@@ -7,7 +7,7 @@ const root = path.resolve(__dirname, '..');
 function load(name, dependencies, extra = '', isolated = false) {
   const exports = {};
   vm.runInNewContext(fs.readFileSync(path.join(root, 'out', name + '.js'), 'utf8') + extra, {
-    exports, require: key => {
+    exports, Buffer, process, setImmediate, setTimeout, clearTimeout, performance, require: key => {
       if (Object.hasOwn(dependencies, key)) return dependencies[key];
       if (isolated && key.startsWith('.')) throw new Error('Missing editor dependency mock: ' + key);
       return require(key.startsWith('.') ? path.join(root, 'out', key) : key);
@@ -39,6 +39,11 @@ const templateSources = load('featureData', {
   './projectConfig': config,
   './cocoFeaturePath': { cocoFeatureFiles: () => [], splitFeatureFolders: () => ({}) },
 });
+const runtimePng = load('pngCrop', { './featureData': templateSources });
+function writeImage(file, width, height) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, runtimePng.encodePngRgb(width, height, Buffer.alloc(width * height * 4, 80)));
+}
 function write(kind, name, bbox, file = 'source.png') {
   fs.writeFileSync(path.join(folder, kind + '.json'), JSON.stringify({
     images: [{ id: 1, file_name: file, width: 1000, height: 800 }],
@@ -97,6 +102,7 @@ function write(kind, name, bbox, file = 'source.png') {
     const gallery = load('templatePanel', {
       vscode, './providers': { featureAliases: () => ['Features'] }, './resourceAuthoring': resources,
       './featureData': templateSources,
+      './splitTemplateFormat': require('../out/splitTemplateFormat'),
       './pythonEditor': {}, './pngCrop': {}, './projectConfig': config, './webviewHtml': {},
       './boxResourceStore': {}, './pointResourceStore': {},
       './localization': { tr: key => key },
@@ -121,6 +127,34 @@ function write(kind, name, bbox, file = 'source.png') {
     assert.strictEqual(opened.length, 2);
     assert.strictEqual(opened[1][3], nextImage,
       'Split published to custom assets still edits the unique main-project authoring source');
+
+    const authoringPath = path.join(folder, 'coco_annotations.json');
+    const duplicated = JSON.parse(fs.readFileSync(authoringPath, 'utf8'));
+    duplicated.annotations.push({ ...duplicated.annotations[0], id: 2 });
+    fs.writeFileSync(authoringPath, JSON.stringify(duplicated));
+    await gallery.onMessage.call(host, { type: 'open', name: 'button' });
+    assert.strictEqual(opened.length, 3);
+    assert.strictEqual(opened[2][3], nextImage, 'identical source rows remain editable after Split export deduplicates them');
+
+    duplicated.images.push({ id: 2, file_name: 'source.png', width: 1000, height: 800 });
+    duplicated.annotations.push({ ...duplicated.annotations[0], id: 3, image_id: 2, bbox: [60, 70, 40, 50] });
+    fs.writeFileSync(authoringPath, JSON.stringify(duplicated));
+    writeImage(image, 1000, 800);
+    writeImage(nextImage, 1000, 800);
+    writeImage(runtimeFeatures.get('button').imagePath, 40, 50);
+    assert.strictEqual(resources.findAuthoringResource(project, 'template', 'button'), undefined,
+      'the ordinary name-only editor lookup still rejects multiple distinct source annotations');
+    await gallery.onMessage.call(host, { type: 'open', name: 'button' });
+    assert.strictEqual(opened.length, 4);
+    assert.strictEqual(opened[3][3], nextImage,
+      'Split geometry selects the right screenshot among same-name images in one authoring root');
+
+    duplicated.annotations[2].bbox = [20, 30, 40, 50];
+    const ambiguousSource = JSON.stringify(duplicated);
+    fs.writeFileSync(authoringPath, ambiguousSource);
+    await gallery.onMessage.call(host, { type: 'open', name: 'button' });
+    assert.strictEqual(opened.length, 4, 'two different originals with identical geometry do not open a guessed image');
+    assert.strictEqual(fs.readFileSync(authoringPath, 'utf8'), ambiguousSource, 'source navigation never changes duplicate rows');
 
     write('points', 'screen.panel', [90, 80, 0, 0]);
     const ambiguous = items('self.pos.screen.').find(item => item.label === 'panel');
