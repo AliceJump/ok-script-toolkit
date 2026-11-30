@@ -37,7 +37,12 @@
     "onLanguage:json",
     "onLanguage:jsonc",
     "workspaceContains:config.py",
-    "workspaceContains:src/config.py"
+    "workspaceContains:src/config.py",
+    "workspaceContains:config/__init__.py",
+    "workspaceContains:src/config/__init__.py",
+    "workspaceContains:main.py",
+    "workspaceContains:run.py",
+    "workspaceContains:run_task.py"
   ],
   "main": "./out/entrypoint.js",
   "l10n": "./l10n",
@@ -722,7 +727,7 @@
     "test:split-template-runtime": "npm run compile && node scripts/test_split_template_runtime.js",
     "test:split-template-flow": "npm run compile && node scripts/test_split_template_flow.js",
     "test:image-decode": "npm run compile && node scripts/test_image_decode.js",
-    "test:command-contract": "node scripts/test_command_contract.js && node scripts/test_command_executor_init.js"
+    "test:command-contract": "node scripts/test_command_contract.js && node scripts/test_command_executor_init.js && node scripts/test_project_detection.js"
   },
   "devDependencies": {
     "@types/jpeg-js": "^0.3.0",

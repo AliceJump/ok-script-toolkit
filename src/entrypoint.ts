@@ -41,6 +41,7 @@ export function activate(context: vscode.ExtensionContext): void {
       watcher,
       watcher.onDidCreate(() => { void updateProjectReady(); }),
       watcher.onDidDelete(() => { void updateProjectReady(); }),
+      watcher.onDidChange(() => { void updateProjectReady(); }),
     );
   };
 
@@ -48,8 +49,9 @@ export function activate(context: vscode.ExtensionContext): void {
     disposeConfigWatchers();
 
     // Workspace globs keep automatic project detection responsive.
-    addConfigWatcher('**/config.py');
-    addConfigWatcher('**/src/config.py');
+    // Entry imports can select any local Python module or package. Creation,
+    // deletion and changes must all refresh the gate, including custom names.
+    addConfigWatcher('**/*.py');
 
     // A configured project may live outside the open workspace. String globs only
     // watch workspace folders, so bind additional RelativePatterns to that directory.
@@ -60,8 +62,7 @@ export function activate(context: vscode.ExtensionContext): void {
     if (configuredPath) {
       const configuredProjectDir = resolveProjectDir();
       if (configuredProjectDir) {
-        addConfigWatcher(new vscode.RelativePattern(configuredProjectDir, 'config.py'));
-        addConfigWatcher(new vscode.RelativePattern(configuredProjectDir, 'src/config.py'));
+        addConfigWatcher(new vscode.RelativePattern(configuredProjectDir, '**/*.py'));
       }
     }
   };

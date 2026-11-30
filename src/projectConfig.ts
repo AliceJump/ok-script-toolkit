@@ -11,6 +11,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { hasProjectConfig } from './projectDetection';
 import {
   ProjectConfig,
   ResolvedSetting,
@@ -116,7 +117,7 @@ export function resolveProjectDir(): string {
 
   // 自动检测：工作区根目录本身就是 ok-script 项目
   const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
-  if (root && (fs.existsSync(path.join(root, 'src', 'config.py')) || fs.existsSync(path.join(root, 'config.py')))) {
+  if (isSupportedProject(root)) {
     return root;
   }
   return '';
@@ -415,22 +416,7 @@ export function templatesCocoAnnotationsSetting(projectDir?: string): string | u
   return normalizeRelPath(templatesOf(loadProjectConfig(projectDir)).cocoAnnotations);
 }
 
-/** 目录内存在 config.py 或 src/config.py 即视为可运行的 ok-script 项目 */
+/** 静态识别配置模块、包和入口声明，不执行项目代码。 */
 export function isSupportedProject(projectDir: string): boolean {
-  if (!projectDir) return false;
-  try {
-    if (!fs.statSync(projectDir).isDirectory()) return false;
-  } catch {
-    return false;
-  }
-  return [
-    path.join(projectDir, 'config.py'),
-    path.join(projectDir, 'src', 'config.py'),
-  ].some((file) => {
-    try {
-      return fs.statSync(file).isFile();
-    } catch {
-      return false;
-    }
-  });
+  return hasProjectConfig(projectDir);
 }
