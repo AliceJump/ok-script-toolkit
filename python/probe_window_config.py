@@ -16,6 +16,7 @@
    "coco_feature_json": "assets/coco_annotations.json"}
 """
 import ast
+import importlib.util
 import json
 import os
 import re
@@ -245,6 +246,18 @@ def _resolve_imported_config(project_dir, module, visited=(), allow_submodule=Tr
     raise ConfigResolutionError(f"{module}: missing_config_module")
 
 
+def _is_external_module(project_dir, module):
+    """Locate installed top-level modules without importing their package code."""
+    top = module.split(".")[0]
+    local = os.path.join(project_dir, top)
+    if os.path.isdir(local) or os.path.isfile(local + ".py"):
+        return False
+    try:
+        return importlib.util.find_spec(top) is not None
+    except (ImportError, ValueError, AttributeError):
+        return False
+
+
 def _resolve_config_path_from_main(project_dir):
     """Resolve explicit entrypoint declarations; never hide a broken declaration."""
     for main_name in ("main.py", "run.py", "run_task.py"):
@@ -261,11 +274,15 @@ def _resolve_config_path_from_main(project_dir):
                 # Entrypoints run as scripts and have no relative package context.
                 if node.level or not node.module:
                     raise ConfigResolutionError(f"{main_path}: unresolved_relative_config_import")
+                if _is_external_module(project_dir, node.module):
+                    continue
                 source = _resolve_imported_config(project_dir, node.module)
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     name = alias.name
                     if not name.endswith(".config") and name != "config":
+                        continue
+                    if _is_external_module(project_dir, name):
                         continue
                     source = _resolve_imported_config(project_dir, name, allow_submodule=False)
                     if selected and source != selected:
@@ -401,39 +418,33 @@ def _extract_sub_dict(config_dict, name, allowed_keys, regex_constants=None):
     """从 config dict 里取出 `name` 子字典中 [allowed_keys] 覆盖的那些键。"""
     if not config_dict:
         return {"title_resolved": False} if name == "windows" else {}
-    items = zip(config_dict.keys, config_dict.values)
+    section = _static_dict_item(config_dict, name)
+    if not isinstance(section, ast.Dict):
+        return {"title_resolved": section is _STATIC_MISSING} if name == "windows" else {}
+    result = {}
+    for sub_key, sub_value in zip(section.keys, section.values):
+        if isinstance(sub_key, ast.Constant) and sub_key.value in allowed_keys:
+            result[sub_key.value] = _extract_value(sub_value)
     if name == "windows":
-        section = _static_dict_item(config_dict, name)
-        if not isinstance(section, ast.Dict):
-            return {"title_resolved": section is _STATIC_MISSING}
-        items = [(ast.Constant(value=name), section)]
-    for key, value in items:
-        if isinstance(key, ast.Constant) and key.value == name and isinstance(value, ast.Dict):
-            result = {}
-            for sub_key, sub_value in zip(value.keys, value.values):
-                if isinstance(sub_key, ast.Constant) and sub_key.value in allowed_keys:
-                    result[sub_key.value] = _extract_value(sub_value)
-            if name == "windows":
-                # Missing/disabled and unresolved are different: dropping an unknown
-                # title would turn a game+exe filter into an unsafe exe-only match.
-                title_node = _static_dict_item(value, "title")
-                result["title_resolved"] = title_node is _STATIC_MISSING or (
-                    isinstance(title_node, ast.Constant)
-                    and (title_node.value is None or isinstance(title_node.value, str))
-                )
-                if _is_regex_compile_call(title_node):
-                    result["title"] = _regex_compile_arguments(title_node)[0].value
-                    result["title_is_regex"] = True
-                    flags = _regex_compile_flags(title_node, regex_constants)
-                    result["title_resolved"] = flags is not None
-                    if flags is not None:
-                        result["title_regex_flags"] = flags
-                elif isinstance(title_node, ast.Constant) and isinstance(title_node.value, str):
-                    result["title_is_regex"] = False
-                elif title_node is not _STATIC_MISSING:
-                    result["title"] = None
-            return result
-    return {}
+        # Missing/disabled and unresolved are different: dropping an unknown
+        # title would turn a game+exe filter into an unsafe exe-only match.
+        title_node = _static_dict_item(section, "title")
+        result["title_resolved"] = title_node is _STATIC_MISSING or (
+            isinstance(title_node, ast.Constant)
+            and (title_node.value is None or isinstance(title_node.value, str))
+        )
+        if _is_regex_compile_call(title_node):
+            result["title"] = _regex_compile_arguments(title_node)[0].value
+            result["title_is_regex"] = True
+            flags = _regex_compile_flags(title_node, regex_constants)
+            result["title_resolved"] = flags is not None
+            if flags is not None:
+                result["title_regex_flags"] = flags
+        elif isinstance(title_node, ast.Constant) and isinstance(title_node.value, str):
+            result["title_is_regex"] = False
+        elif title_node is not _STATIC_MISSING:
+            result["title"] = None
+    return result
 
 
 def _extract_config_dict_keys(config_path):

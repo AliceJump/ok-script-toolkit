@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Configuration AST regressions compared with real Python imports and CLI output."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -13,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import probe_task_schemas as schemas  # noqa: E402
 import probe_window_config as probe  # noqa: E402
+from project_runtime import detect_config_folder  # noqa: E402
 
 
 class ConfigAstBindingsTest(unittest.TestCase):
@@ -22,17 +24,17 @@ class ConfigAstBindingsTest(unittest.TestCase):
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
 
-    def cli(self, project, script="probe_window_config.py"):
+    def cli(self, project, script="probe_window_config.py", env=None):
         result = subprocess.run([sys.executable, str(ROOT / script), str(project)],
-                                capture_output=True, text=True, encoding="utf-8", timeout=10)
+                                capture_output=True, text=True, encoding="utf-8", timeout=10, env=env)
         lines = result.stdout.strip().splitlines()
         self.assertTrue(lines, result.stderr)
         return result.returncode, json.loads(lines[-1])
 
-    def actual(self, project, statement, expression):
+    def actual(self, project, statement, expression, env=None):
         result = subprocess.run([sys.executable, "-c", "import json, sys\n" + statement
                                  + "\nprint(json.dumps(" + expression + "))"],
-                                cwd=project, capture_output=True, text=True, encoding="utf-8", timeout=10)
+                                cwd=project, capture_output=True, text=True, encoding="utf-8", timeout=10, env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout.strip().splitlines()[-1])
 
@@ -199,6 +201,196 @@ class ConfigAstBindingsTest(unittest.TestCase):
                 catalog = schemas.load_po_catalog(str(project), "en_US")
                 with patch.object(schemas, "_QT_TRANSLATOR", None):
                     self.assertEqual(schemas.translated(catalog, "Open"), expected)
+
+    def test_external_config_imports_do_not_select_a_project_config(self):
+        for statement in ("import logging.config", "from logging import config"):
+            for explicit in (False, True):
+                with self.subTest(statement=statement, explicit=explicit), make_tmp_tempdir("config-external-import") as tmp:
+                    project = Path(tmp)
+                    module = "app.settings" if explicit else "config"
+                    self.write(project, {
+                        "main.py": statement + "\n" + (f"from {module} import config\n" if explicit else ""),
+                        module.replace(".", "/") + ".py": "config = {'windows': {'title': 'Project game'}}\n",
+                    })
+                    actual = self.actual(project, f"import main\nimport {module} as selected", "selected.config")
+                    code, result = self.cli(project)
+                    self.assertEqual(code, 0, result)
+                    self.assertEqual(result["title"], actual["windows"]["title"])
+                    code, result = self.cli(project, "parse_config_tasks.py")
+                    self.assertEqual(code, 0, result)
+                    self.assertEqual(result["config_module"], module)
+
+        with make_tmp_tempdir("config-external-only") as tmp:
+            project = Path(tmp)
+            self.write(project, {"main.py": "import logging.config\nfrom logging import config\n"})
+            code, result = self.cli(project)
+            self.assertEqual(code, 1, result)
+            self.assertNotIn("error_code", result, "No local declaration must retain the manual-input path")
+
+    def test_external_top_level_lookup_does_not_execute_packages(self):
+        for statement in ("import installed_tool.config", "from installed_tool import config"):
+            with self.subTest(statement=statement), make_tmp_tempdir("config-installed-package") as tmp:
+                root = Path(tmp)
+                project, installed = root / "project", root / "installed"
+                marker = root / "package-executed"
+                self.write(installed, {
+                    "installed_tool/__init__.py": f"from pathlib import Path\nPath({str(marker)!r}).write_text('imported')\n",
+                    "installed_tool/config.py": "setting = True\n",
+                })
+                self.write(project, {"main.py": statement + "\n", "config.py": "config = {'windows': {'title': 'Local'}}\n"})
+                env = {**os.environ, "PYTHONPATH": str(installed)}
+                self.actual(project, "import main", "True", env=env)
+                self.assertTrue(marker.exists())
+                marker.unlink()
+                code, result = self.cli(project, env=env)
+                self.assertEqual(code, 0, result)
+                self.assertEqual(result["title"], "Local")
+                self.assertFalse(marker.exists(), "Static discovery must not import an installed parent package")
+
+    def test_local_or_missing_config_imports_still_fail_closed(self):
+        for statement in ("import logging.config", "from logging import config"):
+            with self.subTest(statement=statement), make_tmp_tempdir("config-local-shadow") as tmp:
+                project = Path(tmp)
+                self.write(project, {"main.py": statement + "\n", "logging/__init__.py": "",
+                                     "config.py": "config = {}\n"})
+                self.assert_resolution_error(project)
+                self.write(project, {"logging/config.py": "config = {'windows': {'title': 'Local logging'}}\n"})
+                actual = self.actual(project, "import main\nimport logging.config", "logging.config.config")
+                code, result = self.cli(project)
+                self.assertEqual(code, 0, result)
+                self.assertEqual(result["title"], actual["windows"]["title"])
+        with make_tmp_tempdir("config-missing-uninstalled") as tmp:
+            project = Path(tmp)
+            self.write(project, {"main.py": "from uninstalled_review302_settings import config\n", "config.py": "config = {}\n"})
+            self.assert_resolution_error(project)
+
+    def test_template_sections_use_the_last_binding(self):
+        with make_tmp_tempdir("config-last-template-section") as tmp:
+            project = Path(tmp)
+            self.write(project, {"config.py": "config = {\n"
+                "'template_matching': {'coco_feature_json': 'old.json', 'template_folder': 'old'},\n"
+                "'template_tab': {'label_enum_relative_path': 'OldLabels'},\n"
+                "'template_matching': {'coco_feature_json': 'current.json', 'template_folder': 'current'},\n"
+                "'template_tab': {'label_enum_relative_path': 'CurrentLabels'}}\n"})
+            actual = self.actual(project, "import config", "config.config")
+            code, result = self.cli(project)
+            self.assertEqual(code, 0, result)
+            self.assertEqual(result["coco_feature_json"], actual["template_matching"]["coco_feature_json"])
+            self.assertEqual(result["label_enum_relative_path"], actual["template_tab"]["label_enum_relative_path"])
+            self.assertEqual(probe._extract_template_matching_keys(str(project / "config.py")), actual["template_matching"])
+            self.assertEqual(probe._extract_template_tab_keys(str(project / "config.py")), actual["template_tab"])
+
+    def test_shadowed_or_unknown_template_sections_do_not_leak_old_paths(self):
+        for tail in ("'template_matching': None, 'template_tab': None", "**extra", "key: None"):
+            with self.subTest(tail=tail), make_tmp_tempdir("config-unknown-template-section") as tmp:
+                project = Path(tmp)
+                self.write(project, {"config.py": "extra = {'template_matching': None, 'template_tab': None}\n"
+                    "key = 'template_matching'\nconfig = {"
+                    "'template_matching': {'coco_feature_json': 'stale.json'},"
+                    "'template_tab': {'label_enum_relative_path': 'StaleLabels'}," + tail + "}\n"})
+                code, result = self.cli(project)
+                self.assertEqual(code, 0, result)
+                self.assertIsNone(result["coco_feature_json"])
+                self.assertIsNone(result["label_enum_relative_path"])
+
+    def test_config_folder_comes_only_from_the_final_module_dict(self):
+        cases = (
+            "def example():\n    return {'config_folder': 'demo'}\nconfig = {'config_folder': 'current'}\n",
+            "unused = {'config_folder': 'unrelated'}\nconfig = {'nested': {'config_folder': 'nested'}, 'config_folder': 'current'}\n",
+            "config = {'config_folder': 'old'}\nconfig = {'config_folder': 'shadowed', 'config_folder': 'current'}\n",
+            "config = {'config_folder': 'old'}\nBASE = 'current'\nconfig: dict = {'config_folder': BASE}\nBASE = 'later'\n",
+            "config = {'config_folder': 'old'}\nif False:\n    config = {'config_folder': 'unreachable'}\nif True:\n    config = {'config_folder': 'current'}\n",
+            "import os\nBASE = 'current'\nconfig = {'config_folder': os.path.join(BASE, 'data')}\n",
+        )
+        for source in cases:
+            with self.subTest(source=source), make_tmp_tempdir("config-final-folder") as tmp:
+                project = Path(tmp)
+                self.write(project, {"config.py": source})
+                expected = self.actual(project, "import config", "config.config['config_folder']")
+                self.assertEqual(detect_config_folder(project, config_path=project / "config.py"), expected)
+                self.assertEqual(detect_config_folder(project, "config"), expected)
+
+    def test_config_folder_unknown_or_absent_does_not_reuse_old_declarations(self):
+        cases = (
+            "config = {'config_folder': 'old'}\nconfig = {}\n",
+            "config = {'config_folder': 'old'}\nconfig = dict()\n",
+            "config = {'config_folder': 'old'}\nconfig = {'config_folder': 'stale', **runtime}\n",
+            "BASE = 'stale'\nif enabled:\n    BASE = 'dynamic'\nconfig = {'config_folder': BASE}\n",
+            "BASE = 'stale'\nfrom runtime import *\nconfig = {'config_folder': BASE}\n",
+        )
+        for source in cases:
+            with self.subTest(source=source), make_tmp_tempdir("config-unknown-folder") as tmp:
+                project = Path(tmp)
+                self.write(project, {"src/config.py": source, "config.py": "config = {'config_folder': 'unselected'}\n"})
+                self.assertEqual(detect_config_folder(project, config_path=project / "src/config.py"), "configs")
+                self.assertEqual(detect_config_folder(project), "configs")
+
+    def test_selected_config_source_errors_keep_the_structured_code(self):
+        for content in (b"# coding: utf-8\n# \xff\nconfig = {}\n", b"# coding: bad-codec\nconfig = {}\n", b"config = {\n"):
+            with self.subTest(content=content), make_tmp_tempdir("config-folder-source-error") as tmp:
+                project = Path(tmp)
+                self.write(project, {"config.py": content})
+                with self.assertRaises(probe.ConfigResolutionError) as caught:
+                    detect_config_folder(project, config_path=project / "config.py")
+                self.assertEqual(caught.exception.error_code, "CONFIG_RESOLUTION_FAILED")
+                self.assertIn(str(project / "config.py"), str(caught.exception))
+                code, result = self.cli(project, "connect_game.py")
+                self.assertEqual(code, 1, result)
+                self.assertEqual(result.get("error_code"), "CONFIG_RESOLUTION_FAILED")
+                self.assertFalse((project / "configs").exists())
+        with make_tmp_tempdir("config-folder-read-error") as tmp:
+            for source in (Path(tmp) / "removed.py", Path(tmp)):
+                with self.subTest(source=source), self.assertRaises(probe.ConfigResolutionError):
+                    detect_config_folder(tmp, config_path=source)
+
+    def test_schema_success_reports_the_module_actually_imported(self):
+        # Stub only the external framework. Entrypoint resolution, real project
+        # imports, schema extraction and the CLI JSON envelope execute unchanged.
+        bootstrap = '''import importlib, os, runpy, sys, tempfile, types
+from pathlib import Path
+script, project, switch = sys.argv[1:]
+modules = {name: types.ModuleType(name) for name in ('ok', 'ok.util', 'ok.util.file', 'ok.util.config', 'task_visibility')}
+modules['ok'].__path__ = []
+modules['ok.util'].__path__ = []
+modules['ok.util.file'].get_relative_path = lambda *parts: os.path.join(os.getcwd(), *parts)
+modules['ok.util.config'].Config = type('Config', (), {})
+modules['task_visibility'].install_all_registered_tasks = lambda locale: None
+class OK:
+    def __init__(self, config):
+        tasks = [getattr(importlib.import_module(module), name)() for module, name in config['onetime_tasks']]
+        self.task_executor = types.SimpleNamespace(onetime_tasks=tasks, trigger_tasks=[],
+            global_config=types.SimpleNamespace(get_all_visible_configs=lambda: []))
+        self.task_manager = types.SimpleNamespace(init_task_errors=[])
+modules['ok'].OK = OK
+sys.modules.update(modules)
+sys.modules['PySide6'] = None
+if switch == 'yes':
+    original = tempfile.TemporaryDirectory
+    class SwitchAtSandboxCreation(original):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            Path(project, 'main.py').write_text('from app.new_settings import config\\n', encoding='utf-8')
+    tempfile.TemporaryDirectory = SwitchAtSandboxCreation
+sys.argv = [script, project]
+runpy.run_path(script, run_name='__main__')
+'''
+        for switch in (False, True):
+            with self.subTest(switch=switch), make_tmp_tempdir("schema-actual-module") as tmp:
+                project = Path(tmp)
+                self.write(project, {"main.py": "from app.old_settings import config\n", "app/__init__.py": "",
+                    "app/old_settings.py": "config = {'onetime_tasks': [('app.old_task', 'Task')]}\n",
+                    "app/new_settings.py": "config = {'onetime_tasks': [('app.new_task', 'Task')]}\n",
+                    "app/old_task.py": "class Task:\n    default_config = {'delay': 1}\n",
+                    "app/new_task.py": "class Task:\n    default_config = {'delay': 2}\n"})
+                completed = subprocess.run([sys.executable, "-c", bootstrap, str(ROOT / "probe_task_schemas.py"),
+                                            str(project), "yes" if switch else "no"],
+                                           capture_output=True, text=True, encoding="utf-8", timeout=15)
+                self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+                result = json.loads(completed.stdout.strip().splitlines()[-1])
+                expected = "new" if switch else "old"
+                self.assertEqual(result.get("config_module"), f"app.{expected}_settings")
+                self.assertEqual(set(result["schemas"]), {f"app.{expected}_task::Task"})
+                self.assertEqual(result["schemas"][f"app.{expected}_task::Task"]["fields"][0]["default"], 2 if switch else 1)
 
 
 if __name__ == "__main__":

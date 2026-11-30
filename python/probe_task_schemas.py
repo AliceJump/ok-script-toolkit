@@ -771,7 +771,7 @@ def main():
     ok_config.get_relative_path = sandboxed_get_relative_path
     Config.config_folder = temp_config_folder
 
-    config, _ = _import_project_config(project_dir)
+    config, config_module_name = _import_project_config(project_dir)
 
     from ok import OK
     from task_visibility import install_all_registered_tasks
@@ -883,6 +883,7 @@ def main():
 
         result = json.dumps({
             "ok": True,
+            "config_module": config_module_name,
             "total": len(tasks) + len(getattr(getattr(ok, "task_manager", None), "init_task_errors", ()) or ()),
             "broken": broken,
             "schemas": schemas,

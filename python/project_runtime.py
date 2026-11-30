@@ -10,7 +10,14 @@ import ast
 import importlib
 import os
 import sys
-import tokenize
+
+from probe_window_config import (
+    _find_config_dict,
+    _module_statements,
+    _parse_source,
+    _static_dict_item,
+    _written_names,
+)
 
 
 ACCOUNT_STORE_FALLBACK_MODULES = (
@@ -58,29 +65,29 @@ def detect_config_folder(project_dir, config_module=None, *, config_path=None):
                 candidate = os.path.join(module_path, "__init__.py")
             candidates.append(candidate)
     for candidate in candidates:
-        try:
-            with tokenize.open(candidate) as stream:
-                tree = ast.parse(stream.read(), filename=candidate)
-        except (OSError, SyntaxError):
-            if config_path is not None:
-                raise
+        if config_path is None and not os.path.isfile(candidate):
             continue
+        tree = _parse_source(candidate)
+        config_dict = _find_config_dict(tree)
         constants = {}
-        for node in tree.body:
-            if isinstance(node, ast.Assign):
-                value = _config_path_value(node.value, constants)
-                for target in node.targets:
+        for node in _module_statements(tree.body):
+            assignment = isinstance(node, (ast.Assign, ast.AnnAssign))
+            if assignment and node.value is config_dict:
+                folder = _config_path_value(_static_dict_item(config_dict, "config_folder"), constants)
+                return folder if folder is not None else "configs"
+            value = _config_path_value(node.value, constants) if assignment else None
+            writes = _written_names(node)
+            if "*" in writes:
+                constants.clear()
+            else:
+                for name in writes:
+                    constants.pop(name, None)
+            if value is not None:
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
                     if isinstance(target, ast.Name):
                         constants[target.id] = value
-            # Capture bindings at the declaration, before later reassignments.
-            for declaration in ast.walk(node):
-                if not isinstance(declaration, ast.Dict):
-                    continue
-                for key, value in zip(declaration.keys, declaration.values):
-                    if isinstance(key, ast.Constant) and key.value == "config_folder":
-                        folder = _config_path_value(value, constants)
-                        if folder is not None:
-                            return folder
+        return "configs"
     return "configs"
 
 
