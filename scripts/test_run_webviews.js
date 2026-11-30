@@ -109,5 +109,12 @@ try {
   assert.strictEqual(resources.document.querySelector('#grid .card').dataset.id, 'point:screen.panel');
   resources.document.getElementById('manageBtn').click();
   assert.strictEqual(resources.messages.at(-1).type, 'openManagement');
+  resources.send({ type: 'library', mode: 'published', generation: 8, reveal: 'button', items: [
+    { id: 'similar', name: 'button_secondary', kind: 'template', expression: 'fL.button_secondary' },
+    { id: 'exact', name: 'button', kind: 'template', expression: 'fL.button' },
+  ] });
+  assert.strictEqual(resources.document.getElementById('search').value, 'button');
+  assert.strictEqual(resources.document.getElementById('modeTabs').hidden, false, 'hover reveal switches away from the prior position kind');
+  assert.strictEqual(resources.document.querySelector('#grid .card.is-selected').dataset.id, 'exact', 'reveal selects the exact name, not the first substring');
 } finally { resources.dom.window.close(); }
 console.log('Run webviews: typed Params, group schema, reset, Resources keyboard actions, source identities and stale thumbnail batches passed');

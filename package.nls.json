@@ -84,12 +84,13 @@
   "view.resources": "Resources",
   "viewsWelcome.run": "Open an ok-script project folder (with src/config.py), or [choose a project path](command:okScriptToolkit.pickProject).",
   "command.captureToInbox": "Capture to Inbox",
-  "command.annotateImage": "Annotate Image…",
+  "command.annotateImage": "Open with Annotation Editor",
   "command.publishResources": "Publish Resources…",
   "command.insertResourceReference": "Insert Resource Reference",
   "command.revealResource": "Reveal Resource",
   "command.run.openParams": "Open Parameters",
   "command.run.runTaskInline": "Run Task",
   "command.run.toggleTrigger": "Toggle Trigger",
-  "command.pickProject": "Choose ok-script Project Folder…"
+  "command.pickProject": "Choose ok-script Project Folder…",
+  "command.findTemplateReferences": "Find Template References…"
 }
