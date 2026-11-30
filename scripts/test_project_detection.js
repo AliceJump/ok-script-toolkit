@@ -67,6 +67,8 @@ try {
   let configured = '';
   const watchers = [];
   const contexts = [];
+  let captureCount = 0;
+  let captureHotkey;
   const disposable = () => ({ dispose() {} });
   const vscode = {
     workspace: {
@@ -95,10 +97,12 @@ try {
     if (request === 'vscode') return vscode;
     if (parent?.filename.endsWith(`${path.sep}entrypoint.js`)) {
       if (request === './extension') return { activate() {}, deactivate() {} };
-      if (request === './globalScreenshotHotkey') return { GlobalScreenshotHotkey: class { dispose() {} } };
-      if (request === './backgroundScreenshot') return { captureTemplateScreenshotInBackground: async () => false };
+      if (request === './globalScreenshotHotkey') return { GlobalScreenshotHotkey: class {
+        constructor(_path, _python, capture) { captureHotkey = capture; }
+        dispose() {}
+      } };
+      if (request === './backgroundScreenshot') return { captureInboxScreenshotInBackground: async () => { captureCount++; return false; } };
       if (request === './screenshotCapture') return { getProjectConfig: () => ({ pythonPath: 'python' }) };
-      if (request === './templateAssetPanel') return { repaintAllAssetGalleries() {} };
     }
     return originalLoad.apply(this, arguments);
   };
@@ -108,6 +112,8 @@ try {
     configured = live;
     vscode.workspace.workspaceFolders = [];
     require('../out/entrypoint').activate({ extensionPath: temp, extension: { id: 'test.toolkit' }, subscriptions: [] });
+    captureHotkey();
+    assert.strictEqual(captureCount, 1, 'the global shortcut reaches the same inbox capture entrypoint');
     const external = watchers.find(watcher => watcher.pattern.base === live);
     assert(external && external.pattern.pattern === '**/*.py', 'configured external projects have a Python watcher');
     assert.deepStrictEqual(contexts.at(-1), ['setContext', 'okScriptToolkit.projectReady', true]);
