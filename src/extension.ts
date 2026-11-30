@@ -591,12 +591,12 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('okScriptToolkit')) {
         const nextRoot = resolveProjectDir() || folder?.uri.fsPath || '';
-        if (nextRoot !== targetRoot) {
+        const rootChanged = nextRoot !== targetRoot;
+        if (rootChanged) {
           targetRoot = nextRoot;
           data.setRoot(targetRoot);
           features.setRoot(targetRoot);
           effects.setRoot(targetRoot);
-          templateAssetData.setRoot(targetRoot);
           void okConsole.commandRefresh();
           const requestedRoot = targetRoot;
           void refreshCocoFeaturePath(requestedRoot, true).then(() => {
@@ -604,9 +604,14 @@ export function activate(context: vscode.ExtensionContext): void {
             recreateWatcher();
             refreshFeatures([]);
           });
-          repaintAllAssetGalleries();
         }
         const nextTemplatesDir = templatesDirectory(targetRoot);
+        if (rootChanged || nextTemplatesDir !== templatesDir) {
+          // The shared asset store owns concrete source paths, so directory edits
+          // need the same rebinding as a project switch before any view refresh.
+          templateAssetData.setRoot(targetRoot);
+          repaintAllAssetGalleries();
+        }
         setTemplatesDirName(nextTemplatesDir);
         recreateWatcher();
         data.refresh(true);

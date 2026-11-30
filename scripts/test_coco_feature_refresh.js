@@ -24,14 +24,17 @@ function load(name, dependencies, globals = {}) {
   return exports;
 }
 
-function harness() {
-  let selectedRoot = rootA;
+function harness(options = {}) {
+  let selectedRoot = options.root ?? rootA;
+  let selectedTemplatesDirectory = 'ok_templates';
   let onConfiguration;
   let nextTimer = 0;
   const timers = new Map();
   const requests = [];
   const watchers = [];
-  const refreshes = { features: 0, effects: 0, galleries: 0 };
+  const refreshes = { features: 0, effects: 0, galleries: 0, assets: 0 };
+  const resourceStores = [];
+  const assetRefreshContexts = [];
   let featureEntries = [];
   let deletedImage;
   const clearedImages = [];
@@ -45,7 +48,7 @@ function harness() {
   };
   const projectConfig = {
     resolveProjectDir: () => selectedRoot,
-    templatesDirectory: () => 'ok_templates',
+    templatesDirectory: () => selectedTemplatesDirectory,
     templatesCocoAnnotationsSetting: () => undefined,
     effectsFileSetting: () => 'src/data/effects.py',
     i18nLangDirectorySetting: () => 'assets/lang',
@@ -76,7 +79,7 @@ function harness() {
     StatusBarAlignment: { Left: 1 },
     RelativePattern: class { constructor(base, pattern) { this.base = base; this.pattern = pattern; } },
     workspace: {
-      workspaceFolders: [{ uri: { fsPath: rootA } }],
+      workspaceFolders: [{ uri: { fsPath: selectedRoot } }],
       onDidChangeConfiguration: callback => { onConfiguration = callback; return disposable(); },
       onDidChangeWorkspaceFolders: disposable,
       createFileSystemWatcher: pattern => {
@@ -104,6 +107,10 @@ function harness() {
     },
     commands: { registerCommand: disposable, executeCommand: async () => undefined },
   };
+  const assetData = options.realAssets ? load('templateAssetData', {
+    vscode, './projectConfig': projectConfig, './localization': { tr: value => value },
+    './pngCrop': {}, './splitTemplateExport': {}, './templateFileRevision': {}, './templateFileTransaction': {},
+  }).TemplateAssetData : Stub;
   const dependencies = {
     vscode, './cocoFeaturePath': featurePaths, './projectConfig': projectConfig,
     './screenshotCapture': capture, './localization': { tr: value => value },
@@ -122,11 +129,17 @@ function harness() {
     './consolePanel': { ConsoleViewProvider: Stub }, './characterPanel': { CharacterManagerPanel: Stub, detectCharacterData: () => false, currentCharacterDataPaths: () => undefined },
     './characterData': { loadCharacterManagerData: noop },
     './pythonEditor': { insertIntoPythonEditor: noop },
-    './run/runTree': { RunTreeDataProvider: Stub }, './run/paramsView': { ParamsViewProvider: Stub }, './run/resourcesView': { ResourcesViewProvider: Stub },
+    './run/runTree': { RunTreeDataProvider: Stub }, './run/paramsView': { ParamsViewProvider: Stub },
+    './run/resourcesView': { ResourcesViewProvider: class extends Stub {
+      constructor(_extensionUri, assets) { super(); resourceStores.push(assets); }
+    } },
     './backgroundScreenshot': { bindInboxScreenshotStore: noop },
     './annotationPanel': { AnnotationPanel: Stub },
-    './toolboxConnect': { GameConnectService: Stub }, './templateAssetData': { TemplateAssetData: Stub },
-    './templateAssetPanel': { TemplateAssetViewProvider: Stub, TemplateAssetPanel: Stub, repaintAllAssetGalleries: noop },
+    './toolboxConnect': { GameConnectService: Stub }, './templateAssetData': { TemplateAssetData: assetData },
+    './templateAssetPanel': { TemplateAssetViewProvider: Stub, TemplateAssetPanel: Stub, repaintAllAssetGalleries: () => {
+      refreshes.assets++;
+      assetRefreshContexts.push(resourceStores.map(assets => [assets.root, assets.templatesDir]));
+    } },
     './tempScreenshotStore': { TempScreenshotStore: Stub }, './tempScreenshotPanel': { TempScreenshotPanel: Stub },
     './conventionSources': { showConventionSources: noop },
     './cocoAnnotationData': { notifyAnnotationDataChanged: noop },
@@ -147,12 +160,16 @@ function harness() {
   };
   extension.activate(context);
   return {
-    featurePaths, requests, watchers, refreshes, clearedImages, removedThumbs,
+    featurePaths, requests, watchers, refreshes, clearedImages, removedThumbs, resourceStores, assetRefreshContexts,
     deleteOnRefresh(imagePath) {
       featureEntries = [{ imagePath, bbox: [0, 0, 5, 5] }];
       deletedImage = imagePath;
     },
     switchTo(root) { selectedRoot = root; onConfiguration({ affectsConfiguration: () => true }); },
+    changeTemplatesDirectory(directory) {
+      selectedTemplatesDirectory = directory;
+      onConfiguration({ affectsConfiguration: () => true });
+    },
     runImmediateTimers(includeDelayed = false) {
       for (const [id, timer] of timers) {
         if (timer.delay !== 0 && !includeDelayed) continue;
@@ -394,7 +411,53 @@ const run = (async () => {
   } finally {
     rootSource.dispose();
   }
-  console.log('COCO/Split probes: root-specific requests, stale-result protection, and project/config watcher refresh passed');
+  const directoryProject = fs.mkdtempSync(path.join(os.tmpdir(), 'ok-assets-directory-'));
+  const otherProject = path.join(directoryProject, 'other-project');
+  const image = fs.readFileSync(path.join(out, '../icon.png'));
+  for (const [root, directory, filename] of [
+    [directoryProject, 'ok_templates', 'old.png'],
+    [directoryProject, 'new_templates', 'new.png'],
+    [otherProject, 'new_templates', 'other.png'],
+  ]) {
+    fs.mkdirSync(path.join(root, directory), { recursive: true });
+    fs.writeFileSync(path.join(root, directory, filename), image);
+  }
+  const source = path.join(directoryProject, 'inbox.png');
+  fs.writeFileSync(source, image);
+  const directoryChanged = harness({ root: directoryProject, realAssets: true });
+  try {
+    const assets = directoryChanged.resourceStores[0];
+    assets.load();
+    assert.deepStrictEqual(Array.from(assets.listImages(), file => path.basename(file)), ['old.png']);
+    directoryChanged.changeTemplatesDirectory('new_templates');
+    assert.strictEqual(directoryChanged.resourceStores[0], assets, 'Resources and the publisher keep their shared store');
+    assert.strictEqual(assets.root, directoryProject, 'changing only the source directory keeps the project root');
+    assert.strictEqual(assets.templatesDir, path.join(directoryProject, 'new_templates'));
+    assert.strictEqual(assets.annotationFile, path.join(directoryProject, 'new_templates/coco_annotations.json'));
+    assert.deepStrictEqual(directoryChanged.assetRefreshContexts.at(-1), [[directoryProject, assets.templatesDir]],
+      'open asset galleries refresh only after rebinding their source paths');
+    assert(directoryChanged.watchers.at(-1).pattern.pattern.includes('new_templates/coco_annotations.json'));
+    assets.load();
+    assert.deepStrictEqual(Array.from(assets.listImages(), file => path.basename(file)), ['new.png']);
+    const imported = assets.importImageFile(source, true);
+    assert(imported && fs.existsSync(imported), 'the real inbox import still creates an image');
+    assert.strictEqual(path.dirname(imported), path.join(directoryProject, 'new_templates'),
+      'inbox annotation must write to the newly selected source directory');
+    assert.deepStrictEqual(fs.readdirSync(path.join(directoryProject, 'ok_templates')), ['old.png'],
+      'the previous source remains untouched');
+    const before = directoryChanged.refreshes.assets;
+    directoryChanged.changeTemplatesDirectory('new_templates');
+    assert.strictEqual(directoryChanged.refreshes.assets, before, 'unrelated configuration refreshes do not reset the asset store');
+    directoryChanged.switchTo(otherProject);
+    assert.strictEqual(assets.root, otherProject);
+    assert.strictEqual(assets.templatesDir, path.join(otherProject, 'new_templates'));
+    assets.load();
+    assert.deepStrictEqual(Array.from(assets.listImages(), file => path.basename(file)), ['other.png']);
+  } finally {
+    directoryChanged.dispose();
+    fs.rmSync(directoryProject, { recursive: true, force: true });
+  }
+  console.log('COCO/Split probes: root-specific requests, stale-result protection, project/config watchers and real asset directory rebinding passed');
 })();
 let completionTimer;
 const deadline = new Promise((_, reject) => {
