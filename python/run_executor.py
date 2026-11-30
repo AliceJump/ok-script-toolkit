@@ -114,6 +114,8 @@ MARKER_STOPPED = "OK_TOOLKIT_EXECUTOR_STOPPED"
 STATE_HEARTBEAT = 0.5
 
 _print_lock = threading.Lock()
+# 覆盖命令与框架保存可能来自不同线程；保存临时替换键的窗口必须与覆盖应用/取消互斥。
+_override_config_lock = threading.RLock()
 _overrides = {}
 _last_state = None
 
@@ -629,26 +631,30 @@ def install_trigger_persistence_patch() -> None:
     TriggerTask._toolkit_memory_only_enabled = True
 
 
-def _restore_unoverridden_key(task, config, key: str, baselines) -> None:
+def _restore_unoverridden_key(task, config, key: str, baselines) -> bool:
     """把刚取消覆盖的键还原为磁盘当前值；磁盘尚未落键时回退首次覆盖前基线或默认值。"""
     had_baseline = isinstance(baselines, dict) and key in baselines
-    baseline_value = baselines.pop(key, _MISSING) if isinstance(baselines, dict) else _MISSING
+    baseline_value = baselines.get(key, _MISSING) if isinstance(baselines, dict) else _MISSING
     if key not in config:
-        return
+        return False
     disk_value = _disk_config_value(config, key)
     if disk_value is not _MISSING:
-        dict.__setitem__(config, key, disk_value)
-        return
-    if had_baseline:
-        dict.__setitem__(config, key, copy.deepcopy(baseline_value))
-        return
-    default_map = getattr(config, "default", None)
-    if isinstance(default_map, dict) and key in default_map:
-        dict.__setitem__(config, key, copy.deepcopy(default_map[key]))
-        return
-    task_defaults = getattr(task, "default_config", None)
-    if isinstance(task_defaults, dict) and key in task_defaults:
-        dict.__setitem__(config, key, copy.deepcopy(task_defaults[key]))
+        restored = disk_value
+    elif had_baseline:
+        restored = copy.deepcopy(baseline_value)
+    else:
+        default_map = getattr(config, "default", None)
+        task_defaults = getattr(task, "default_config", None)
+        if isinstance(default_map, dict) and key in default_map:
+            restored = copy.deepcopy(default_map[key])
+        elif isinstance(task_defaults, dict) and key in task_defaults:
+            restored = copy.deepcopy(task_defaults[key])
+        else:
+            return False
+    dict.__setitem__(config, key, restored)
+    if isinstance(baselines, dict):
+        baselines.pop(key, None)
+    return True
 
 
 def apply_overrides_to(task) -> None:
@@ -663,6 +669,11 @@ def apply_overrides_to(task) -> None:
     `.vscode/ok-script-toolkit/configs/`，项目 configs/ 不受影响，且沙箱每次启动从
     项目配置重建、不承担跨会话职责 —— 因此本函数只改内存 + 打日志，不做盘面治理。
     """
+    with _override_config_lock:
+        _apply_overrides_to_locked(task)
+
+
+def _apply_overrides_to_locked(task) -> None:
     config = task.config
     overrides = _overrides.get(task_key(task))
     overrides = overrides if isinstance(overrides, dict) else {}
@@ -673,8 +684,8 @@ def apply_overrides_to(task) -> None:
     # 本次不再覆盖的键：还原成磁盘原值或首次覆盖前基线（无需重启执行器即恢复）
     if overridden:
         for key in [k for k in overridden if k not in overrides]:
-            overridden.discard(key)
-            _restore_unoverridden_key(task, config, key, baselines)
+            if _restore_unoverridden_key(task, config, key, baselines):
+                overridden.discard(key)
 
     if not overrides:
         return
@@ -761,8 +772,12 @@ def install_override_save_patch() -> bool:
 
     @functools.wraps(original_save_file)
     def save_file(self):
+        with _override_config_lock:
+            return save_file_locked(self)
+
+    def save_file_locked(self):
         overridden = getattr(self, OVERRIDDEN_KEYS_ATTR, None)
-        # 重入保护：还原过程中不会再走 Config.__setitem__，但任务可能并发保存
+        # 同线程重入保护；其他线程已被共享锁串行化，不能凭 SAVING_ATTR 绕过保护。
         if not overridden or getattr(self, SAVING_ATTR, False):
             return original_save_file(self)
 
