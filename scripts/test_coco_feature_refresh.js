@@ -65,9 +65,14 @@ function harness() {
     dispose() {}
     executorState() { return { status: 'idle', paused: false, current: '', queued: 0, triggers: 0 }; }
     onDidChangeExecutorState() { return disposable(); }
+    onDidChangeTree() { return disposable(); }
+    activateHeadless() { return Promise.resolve(); }
+    commandRefresh() { return Promise.resolve(); }
+    attachTreeView() {}
     setCharacterDataAvailable() {}
   }
   const vscode = {
+    Disposable: class { constructor(callback) { this.dispose = callback; } },
     StatusBarAlignment: { Left: 1 },
     RelativePattern: class { constructor(base, pattern) { this.base = base; this.pattern = pattern; } },
     workspace: {
@@ -89,11 +94,13 @@ function harness() {
     window: {
       createOutputChannel: () => ({ appendLine: noop, dispose: noop }),
       registerWebviewViewProvider: disposable,
+      createTreeView: disposable,
       createStatusBarItem: () => ({ show: noop, hide: noop, dispose: noop }),
     },
     languages: {
       registerInlayHintsProvider: disposable, registerHoverProvider: disposable,
       registerCompletionItemProvider: disposable,
+      createDiagnosticCollection: () => ({ clear: noop, dispose: noop }),
     },
     commands: { registerCommand: disposable, executeCommand: async () => undefined },
   };
@@ -112,11 +119,15 @@ function harness() {
     './providers': { LangCompletionProvider: Stub, LangHoverProvider: Stub, LangInlayHintsProvider: Stub },
     './effectProvider': { EffectCompletionProvider: Stub, EffectHoverProvider: Stub, EffectInlayHintsProvider: Stub },
     './templatePanel': { TemplateGalleryPanel: Stub, TemplateGalleryViewProvider: Stub, repaintAllGalleries: () => { refreshes.galleries++; } },
-    './consolePanel': { ConsoleViewProvider: Stub }, './characterPanel': { CharacterManagerPanel: Stub, detectCharacterData: () => false },
+    './consolePanel': { ConsoleViewProvider: Stub }, './characterPanel': { CharacterManagerPanel: Stub, detectCharacterData: () => false, currentCharacterDataPaths: () => undefined },
+    './characterData': { loadCharacterManagerData: noop },
+    './pythonEditor': { insertIntoPythonEditor: noop },
+    './run/runTree': { RunTreeDataProvider: Stub }, './run/paramsView': { ParamsViewProvider: Stub }, './run/resourcesView': { ResourcesViewProvider: Stub },
+    './backgroundScreenshot': { bindInboxScreenshotStore: noop },
     './annotationPanel': { AnnotationPanel: Stub },
     './toolboxConnect': { GameConnectService: Stub }, './templateAssetData': { TemplateAssetData: Stub },
     './templateAssetPanel': { TemplateAssetViewProvider: Stub, TemplateAssetPanel: Stub, repaintAllAssetGalleries: noop },
-    './tempScreenshotStore': { TempScreenshotStore: Stub }, './tempScreenshotPanel': { TempScreenshotViewProvider: Stub },
+    './tempScreenshotStore': { TempScreenshotStore: Stub }, './tempScreenshotPanel': { TempScreenshotPanel: Stub },
     './conventionSources': { showConventionSources: noop },
     './cocoAnnotationData': { notifyAnnotationDataChanged: noop },
     './assetPack': { initAssetPackPool: noop, disposeAssetPackPool: noop },

@@ -111,10 +111,14 @@ function configuredPaths(projectDir: string): CharacterDataPaths {
 
 /** 角色数据是否存在（主表或技能目录任一存在）：决定是否露出角色技能管理入口 */
 export function detectCharacterData(): boolean {
+  const paths = currentCharacterDataPaths();
+  return !!paths && (fs.existsSync(paths.masterFile) || fs.existsSync(paths.skillsDir));
+}
+
+/** Diagnostics and the editor resolve the same project and IDE path overrides. */
+export function currentCharacterDataPaths(): CharacterDataPaths | undefined {
   const projectDir = resolveProjectDir();
-  if (!projectDir || !fs.existsSync(projectDir)) return false;
-  const paths = configuredPaths(projectDir);
-  return fs.existsSync(paths.masterFile) || fs.existsSync(paths.skillsDir);
+  return projectDir && fs.existsSync(projectDir) ? configuredPaths(projectDir) : undefined;
 }
 
 function normalizedAvatarKey(value: string | undefined): string {

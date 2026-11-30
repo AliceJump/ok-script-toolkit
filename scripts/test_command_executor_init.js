@@ -35,10 +35,14 @@ const vscode = {
   },
   commands: { executeCommand: async () => {} },
 };
-const exports_ = {};
-vm.runInNewContext(fs.readFileSync(path.join(root, 'out', 'consolePanel.js'), 'utf8'), {
+function loadModule(relative) {
+  const exports_ = {};
+  vm.runInNewContext(fs.readFileSync(path.join(root, 'out', relative + '.js'), 'utf8'), {
   exports: exports_, process, Buffer, setTimeout, clearTimeout,
   require(name) {
+    if (name === './run/python') return loadModule('run/python');
+    if (name === './run/status') return loadModule('run/status');
+    if (name.startsWith('../')) name = './' + name.slice(3);
     if (name === 'vscode') return vscode;
     if (name === 'child_process') return {
       execFile(python, args, options, callback) {
@@ -73,6 +77,9 @@ vm.runInNewContext(fs.readFileSync(path.join(root, 'out', 'consolePanel.js'), 'u
     return require(name);
   },
 });
+  return exports_;
+}
+const exports_ = loadModule('consolePanel');
 
 function createHost() { return new exports_.ConsoleViewProvider({ fsPath: root }, {}); }
 function reset() { spawned.length = 0; notifications.length = 0; projectDir = first; pick = items => items[0]; }

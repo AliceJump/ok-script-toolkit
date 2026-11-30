@@ -338,5 +338,18 @@
   "Reusing the Console game connection: {title} (PID {pid})": "Reusing the Console game connection: {title} (PID {pid})",
   "ok-script: paused": "ok-script: paused",
   "Retry": "Retry",
-  "ok-script: ready": "ok-script: ready"
+  "ok-script: ready": "ok-script: ready",
+  "Running / queued tasks": "Running / queued tasks",
+  "Inbox screenshots": "Inbox screenshots",
+  "Screenshot failed": "Screenshot failed",
+  "Failed to add screenshot to drafts: {error}": "Failed to add screenshot to drafts: {error}",
+  "Open Parameters": "Open Parameters",
+  "paramsSandboxHint": "Saved to the sandbox only · pushed to the executor when running",
+  "Resource expression (e.g. fL.btn_claim)": "Resource expression (e.g. fL.btn_claim)",
+  "Locate “{name}” in Resources": "Locate “{name}” in Resources",
+  "Use as ok-script project": "Use as ok-script project",
+  "Screenshot inbox is not ready.": "Screenshot inbox is not ready.",
+  "Screenshot saved to inbox: {name}": "Screenshot saved to inbox: {name}",
+  "Unable to read image": "Unable to read image",
+  "Temporary Screenshots": "Temporary Screenshots"
 }

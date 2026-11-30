@@ -345,6 +345,28 @@ export class TempScreenshotViewProvider implements vscode.WebviewViewProvider {
   }
 }
 
+/** The full scratchpad remains available from the consolidated Resources inbox. */
+export class TempScreenshotPanel {
+  private static current: { panel: vscode.WebviewPanel; controller: TempScreenshotController } | undefined;
+
+  static show(store: TempScreenshotStore, assetData: TemplateAssetData, tempThumbDir: string, extensionUri: vscode.Uri): void {
+    if (this.current) {
+      this.current.panel.reveal();
+      void this.current.controller.refresh();
+      return;
+    }
+    const panel = vscode.window.createWebviewPanel('okScriptToolkitTempScreenshots', tr('Temporary Screenshots'),
+      vscode.ViewColumn.Active, { enableScripts: true, retainContextWhenHidden: true,
+        localResourceRoots: [extensionUri, vscode.Uri.file(store.directory), vscode.Uri.file(tempThumbDir)] });
+    const controller = new TempScreenshotController(panel.webview, extensionUri, store, assetData, tempThumbDir, () => panel.visible);
+    this.current = { panel, controller };
+    controller.attachHtml();
+    void prewarmScreenshotCapture();
+    panel.onDidChangeViewState(() => { if (panel.visible) void controller.refresh(); });
+    panel.onDidDispose(() => { controller.dispose(); if (this.current?.panel === panel) this.current = undefined; });
+  }
+}
+
 function tempScreenshotHtml(webview: vscode.Webview, extensionUri: vscode.Uri): string {
   const file = path.join(extensionUri.fsPath, 'media', 'tempScreenshots', 'index.html');
   const nonce = getNonce();

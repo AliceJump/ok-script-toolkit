@@ -18,7 +18,7 @@ import { cocoFeatureRelPaths, splitFeatureRelPaths } from './cocoFeaturePath';
 
 export type ResourcePreviewMode = 'template' | 'rect' | 'point';
 
-interface ResourceMeta {
+export interface ResourceMeta {
   name: string;
   width: number;
   height: number;
@@ -41,9 +41,17 @@ export function primaryFeatureAlias(): string {
 }
 
 const liveControllers = new Set<GalleryController>();
+const resourceListeners = new Set<() => void>();
+
+/** Both the editor gallery and the sidebar use the same resource refresh signal. */
+export function onResourcePreviewChanged(listener: () => void): vscode.Disposable {
+  resourceListeners.add(listener);
+  return new vscode.Disposable(() => resourceListeners.delete(listener));
+}
 
 export function repaintAllGalleries(): void {
   for (const c of [...liveControllers]) void c.update();
+  for (const listener of [...resourceListeners]) listener();
 }
 
 function clampContextBox(
@@ -58,6 +66,115 @@ function clampContextBox(
   const top = Math.max(0, Math.min(height - contextH, Math.round(y - contextH / 2)));
   return [left, top, Math.min(contextW, width), Math.min(contextH, height)];
 }
+
+export function templateMetas(features: FeatureData): ResourceMeta[] {
+    features.refresh(true);
+    return [...features.all()]
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((ft) => ({
+        name: ft.name,
+        width: ft.width,
+        height: ft.height,
+        bbox: [...ft.bbox],
+        imagePath: ft.imagePath,
+        kind: 'template' as const,
+        expression: `${primaryFeatureAlias()}.${ft.name}`,
+        sourceIdentity: templateSourceIdentity(ft),
+      }));
+  }
+
+export function rectMetas(features: FeatureData): ResourceMeta[] {
+    const root = features.root;
+    const directory = templatesDirectory(root);
+    const authoring = readAuthoringFile(root, directory);
+    const sizeByFile = new Map(authoring.images.map(image => [image.file.toLowerCase(), image]));
+    return authoring.boxes
+      .map((box): ResourceMeta | undefined => {
+        const image = sizeByFile.get(box.image.toLowerCase());
+        if (!image) return undefined;
+        return {
+          name: box.path,
+          width: box.bbox[2],
+          height: box.bbox[3],
+          bbox: box.bbox,
+          imagePath: path.join(root, directory, box.image),
+          kind: 'rect',
+          expression: `self.pos.${box.path}.to_box()`,
+        };
+      })
+      .filter((item): item is ResourceMeta => item !== undefined)
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+export function pointMetas(features: FeatureData): ResourceMeta[] {
+    const root = features.root;
+    const directory = templatesDirectory(root);
+    const result = readPoints(root, directory);
+    if (result.errors.length) return [];
+    const sizeByFile = new Map(result.file.images.map(image => [image.file.toLowerCase(), image]));
+    return result.file.points
+      .map((point): ResourceMeta | undefined => {
+        const image = sizeByFile.get(point.image.toLowerCase());
+        if (!image) return undefined;
+        return {
+          name: point.path,
+          width: image.width,
+          height: image.height,
+          bbox: clampContextBox(point.x, point.y, image.width, image.height),
+          imagePath: path.join(root, directory, point.image),
+          kind: 'point',
+          expression: `self.pos.${point.path}`,
+        };
+      })
+      .filter((item): item is ResourceMeta => item !== undefined)
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+export async function openResourceOriginal(
+  meta: Pick<ResourceMeta, 'kind' | 'name'> & Partial<Pick<ResourceMeta, 'imagePath' | 'sourceIdentity'>>,
+  features: FeatureData, thumbDir: string, extensionUri: vscode.Uri,
+  onChanged: () => void = repaintAllGalleries,
+): Promise<void> {
+    if (meta.kind === 'template') features.refresh(true);
+    const runtime = meta.kind === 'template' ? features.entry(meta.name) : undefined;
+    if (meta.kind === 'template' && (!runtime || meta.imagePath !== runtime.imagePath
+      || meta.sourceIdentity !== templateSourceIdentity(runtime))) {
+      void vscode.window.showWarningMessage(tr('This resource changed since the gallery was loaded. Refresh the gallery and try again: {name}', { name: meta.name }));
+      return;
+    }
+    const split = runtime?.referenceGeometry;
+    const source = split
+      ? findRuntimeTemplateSource(features.root, meta.name, runtime!.imagePath, split)
+      : undefined;
+    const sourceRoot = source?.sourceRoot ?? features.root;
+    // Split already selected an exact original by name and geometry. A second
+    // name-only lookup would discard that choice when source images share a label.
+    const resource = split
+      ? source && { name: meta.name, kind: 'template' as const, imagePath: source.imagePath, bbox: source.bbox }
+      : findAuthoringResource(features.root, meta.kind, meta.name);
+    if (!resource || !fs.existsSync(resource.imagePath)) {
+      void vscode.window.showWarningMessage(tr('The resource was not found in current annotations: {name}', { name: meta.name }));
+      return;
+    }
+    const data = new TemplateAssetData(sourceRoot);
+    data.load();
+    const images = data.listImages();
+    const imagePath = images.find(item => sameAnnotationFile(item, resource.imagePath));
+    if (split && source && (!imagePath || !sameAnnotationFile(data.annotationFile, source.sourceCocoPath)
+      || data.getAnnotationsForImage(imagePath, true).filter(ann => ann.id === source.annotationId && ann.categoryName === meta.name).length !== 1)) {
+      // The editor reads/writes basename image entries. Relative external references
+      // cannot be added to its image list without risking a different COCO image row.
+      await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(resource.imagePath));
+      void vscode.window.showWarningMessage(tr('Opened the original in the image viewer because this image reference is not supported by the annotation editor. Annotation source: {path}', { path: source.sourceCocoPath }));
+      return;
+    }
+    if (!imagePath) {
+      void vscode.window.showWarningMessage(tr('The resource was not found in current annotations: {name}', { name: meta.name }));
+      return;
+    }
+    AnnotationPanel.show(extensionUri, data, thumbDir, imagePath, images,
+      onChanged, resource.kind, resource.name, split ? source?.annotationId : undefined);
+  }
 
 class GalleryController {
   private generation = 0;
@@ -82,66 +199,15 @@ class GalleryController {
   }
 
   private templateMetas(): ResourceMeta[] {
-    this.features.refresh(true);
-    return [...this.features.all()]
-      .sort((a, b) => a.name.localeCompare(b.name))
-      .map((ft) => ({
-        name: ft.name,
-        width: ft.width,
-        height: ft.height,
-        bbox: [...ft.bbox],
-        imagePath: ft.imagePath,
-        kind: 'template' as const,
-        expression: `${primaryFeatureAlias()}.${ft.name}`,
-        sourceIdentity: templateSourceIdentity(ft),
-      }));
+    return templateMetas(this.features);
   }
 
   private rectMetas(): ResourceMeta[] {
-    const root = this.features.root;
-    const directory = templatesDirectory(root);
-    const authoring = readAuthoringFile(root, directory);
-    const sizeByFile = new Map(authoring.images.map(image => [image.file.toLowerCase(), image]));
-    return authoring.boxes
-      .map((box): ResourceMeta | undefined => {
-        const image = sizeByFile.get(box.image.toLowerCase());
-        if (!image) return undefined;
-        return {
-          name: box.path,
-          width: box.bbox[2],
-          height: box.bbox[3],
-          bbox: box.bbox,
-          imagePath: path.join(root, directory, box.image),
-          kind: 'rect',
-          expression: `self.pos.${box.path}.to_box()`,
-        };
-      })
-      .filter((item): item is ResourceMeta => item !== undefined)
-      .sort((a, b) => a.name.localeCompare(b.name));
+    return rectMetas(this.features);
   }
 
   private pointMetas(): ResourceMeta[] {
-    const root = this.features.root;
-    const directory = templatesDirectory(root);
-    const result = readPoints(root, directory);
-    if (result.errors.length) return [];
-    const sizeByFile = new Map(result.file.images.map(image => [image.file.toLowerCase(), image]));
-    return result.file.points
-      .map((point): ResourceMeta | undefined => {
-        const image = sizeByFile.get(point.image.toLowerCase());
-        if (!image) return undefined;
-        return {
-          name: point.path,
-          width: image.width,
-          height: image.height,
-          bbox: clampContextBox(point.x, point.y, image.width, image.height),
-          imagePath: path.join(root, directory, point.image),
-          kind: 'point',
-          expression: `self.pos.${point.path}`,
-        };
-      })
-      .filter((item): item is ResourceMeta => item !== undefined)
-      .sort((a, b) => a.name.localeCompare(b.name));
+    return pointMetas(this.features);
   }
 
   private metas(mode: ResourcePreviewMode = this.mode): ResourceMeta[] {
@@ -232,45 +298,7 @@ class GalleryController {
   }
 
   private async openOriginal(meta: Pick<ResourceMeta, 'kind' | 'name'> & Partial<Pick<ResourceMeta, 'imagePath' | 'sourceIdentity'>>): Promise<void> {
-    if (meta.kind === 'template') this.features.refresh(true);
-    const runtime = meta.kind === 'template' ? this.features.entry(meta.name) : undefined;
-    if (meta.kind === 'template' && (!runtime || meta.imagePath !== runtime.imagePath
-      || meta.sourceIdentity !== templateSourceIdentity(runtime))) {
-      void vscode.window.showWarningMessage(tr('This resource changed since the gallery was loaded. Refresh the gallery and try again: {name}', { name: meta.name }));
-      return;
-    }
-    const split = runtime?.referenceGeometry;
-    const source = split
-      ? findRuntimeTemplateSource(this.features.root, meta.name, runtime!.imagePath, split)
-      : undefined;
-    const sourceRoot = source?.sourceRoot ?? this.features.root;
-    // Split already selected an exact original by name and geometry. A second
-    // name-only lookup would discard that choice when source images share a label.
-    const resource = split
-      ? source && { name: meta.name, kind: 'template' as const, imagePath: source.imagePath, bbox: source.bbox }
-      : findAuthoringResource(this.features.root, meta.kind, meta.name);
-    if (!resource || !fs.existsSync(resource.imagePath)) {
-      void vscode.window.showWarningMessage(tr('The resource was not found in current annotations: {name}', { name: meta.name }));
-      return;
-    }
-    const data = new TemplateAssetData(sourceRoot);
-    data.load();
-    const images = data.listImages();
-    const imagePath = images.find(item => sameAnnotationFile(item, resource.imagePath));
-    if (split && source && (!imagePath || !sameAnnotationFile(data.annotationFile, source.sourceCocoPath)
-      || data.getAnnotationsForImage(imagePath, true).filter(ann => ann.id === source.annotationId && ann.categoryName === meta.name).length !== 1)) {
-      // The editor reads/writes basename image entries. Relative external references
-      // cannot be added to its image list without risking a different COCO image row.
-      await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(resource.imagePath));
-      void vscode.window.showWarningMessage(tr('Opened the original in the image viewer because this image reference is not supported by the annotation editor. Annotation source: {path}', { path: source.sourceCocoPath }));
-      return;
-    }
-    if (!imagePath) {
-      void vscode.window.showWarningMessage(tr('The resource was not found in current annotations: {name}', { name: meta.name }));
-      return;
-    }
-    AnnotationPanel.show(this.extensionUri, data, this.thumbDir, imagePath, images,
-      () => repaintAllGalleries(), resource.kind, resource.name, split ? source?.annotationId : undefined);
+    await openResourceOriginal(meta, this.features, this.thumbDir, this.extensionUri);
   }
 
   dispose(): void {

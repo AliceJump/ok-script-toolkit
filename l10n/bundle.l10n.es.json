@@ -338,5 +338,18 @@
   "Reusing the Console game connection: {title} (PID {pid})": "Reutilizando la conexión del juego de la consola: {title} (PID {pid})",
   "ok-script: paused": "ok-script: en pausa",
   "Retry": "Reintentar",
-  "ok-script: ready": "ok-script: listo"
+  "ok-script: ready": "ok-script: listo",
+  "Running / queued tasks": "En ejecución / en cola",
+  "Inbox screenshots": "Capturas de la bandeja",
+  "Screenshot failed": "Error al capturar",
+  "Failed to add screenshot to drafts: {error}": "No se pudo añadir a borradores: {error}",
+  "Open Parameters": "Abrir parámetros",
+  "paramsSandboxHint": "Solo en el sandbox · se envía al ejecutor si está activo",
+  "Resource expression (e.g. fL.btn_claim)": "Expresión de recurso (p. ej. fL.btn_claim)",
+  "Locate “{name}” in Resources": "Localizar “{name}” en Recursos",
+  "Use as ok-script project": "Usar como proyecto ok-script",
+  "Screenshot inbox is not ready.": "La bandeja de capturas aún no está lista.",
+  "Screenshot saved to inbox: {name}": "Captura guardada en la bandeja: {name}",
+  "Unable to read image": "No se puede leer la imagen",
+  "Temporary Screenshots": "Capturas temporales"
 }

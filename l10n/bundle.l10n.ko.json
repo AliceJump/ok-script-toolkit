@@ -338,5 +338,18 @@
   "Reusing the Console game connection: {title} (PID {pid})": "콘솔의 게임 연결 재사용: {title}(PID {pid})",
   "ok-script: paused": "ok-script: 일시 중지됨",
   "Retry": "다시 시도",
-  "ok-script: ready": "ok-script: 준비됨"
+  "ok-script: ready": "ok-script: 준비됨",
+  "Running / queued tasks": "실행 중 / 대기 작업",
+  "Inbox screenshots": "받은편지함 스크린샷",
+  "Screenshot failed": "스크린샷 실패",
+  "Failed to add screenshot to drafts: {error}": "초안에 스크린샷 추가 실패: {error}",
+  "Open Parameters": "매개 변수 열기",
+  "paramsSandboxHint": "샌드박스에만 저장 · 실행 중이면 실행기로 전송",
+  "Resource expression (e.g. fL.btn_claim)": "리소스 식(예: fL.btn_claim)",
+  "Locate “{name}” in Resources": "리소스에서 “{name}” 찾기",
+  "Use as ok-script project": "ok-script 프로젝트로 사용",
+  "Screenshot inbox is not ready.": "스크린샷 받은편지함이 준비되지 않았습니다.",
+  "Screenshot saved to inbox: {name}": "스크린샷이 받은편지함에 저장됨: {name}",
+  "Unable to read image": "이미지를 읽을 수 없습니다",
+  "Temporary Screenshots": "임시 스크린샷"
 }

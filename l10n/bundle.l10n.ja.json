@@ -338,5 +338,18 @@
   "Reusing the Console game connection: {title} (PID {pid})": "コンソールのゲーム接続を再利用: {title}（PID {pid}）",
   "ok-script: paused": "ok-script: 一時停止中",
   "Retry": "再試行",
-  "ok-script: ready": "ok-script: 準備完了"
+  "ok-script: ready": "ok-script: 準備完了",
+  "Running / queued tasks": "実行中 / 待機タスク",
+  "Inbox screenshots": "受信箱のスクリーンショット",
+  "Screenshot failed": "キャプチャに失敗しました",
+  "Failed to add screenshot to drafts: {error}": "下書きへの追加に失敗：{error}",
+  "Open Parameters": "パラメータを開く",
+  "paramsSandboxHint": "サンドボックスにのみ保存 · 実行中はエグゼキュータへ送出",
+  "Resource expression (e.g. fL.btn_claim)": "リソース式（例: fL.btn_claim）",
+  "Locate “{name}” in Resources": "「リソース」で “{name}” を表示",
+  "Use as ok-script project": "ok-script プロジェクトとして使う",
+  "Screenshot inbox is not ready.": "スクリーンショット受信箱の準備ができていません。",
+  "Screenshot saved to inbox: {name}": "スクリーンショットを受信箱に保存しました: {name}",
+  "Unable to read image": "画像を読み込めません",
+  "Temporary Screenshots": "一時スクリーンショット"
 }
