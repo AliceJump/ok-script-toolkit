@@ -722,7 +722,7 @@
     "test:split-template-runtime": "npm run compile && node scripts/test_split_template_runtime.js",
     "test:split-template-flow": "npm run compile && node scripts/test_split_template_flow.js",
     "test:image-decode": "npm run compile && node scripts/test_image_decode.js",
-    "test:command-contract": "node scripts/test_command_contract.js"
+    "test:command-contract": "node scripts/test_command_contract.js && node scripts/test_command_executor_init.js"
   },
   "devDependencies": {
     "@types/jpeg-js": "^0.3.0",

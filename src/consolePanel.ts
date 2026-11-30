@@ -425,6 +425,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
   private view: vscode.WebviewView | null = null;
   private currentProjectDir = '';
   private refreshGeneration = 0;
+  private taskRefresh: Promise<boolean> | undefined;
   /** 每任务独立配置（内存缓存 + 持久化到 .vscode/ok-script-toolkit-tasks.json） */
   private taskConfigs: Record<string, TaskConfig> = {};
   private knownTasks: TaskInfo[] = [];
@@ -1082,33 +1083,46 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
     return resolveProjectContext();
   }
 
-  private async refreshTasks(view: vscode.WebviewView): Promise<void> {
+  private async refreshTasks(view?: vscode.WebviewView): Promise<boolean> {
+    const pending = this.refreshTasksNow(view);
+    this.taskRefresh = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.taskRefresh === pending) this.taskRefresh = undefined;
+    }
+  }
+
+  private async refreshTasksNow(view?: vscode.WebviewView): Promise<boolean> {
     const generation = ++this.refreshGeneration;
     this.knownTasks = [];
     const { projectDir, pythonPath, fromConfig } = this.getConfig();
     const locale = selectedProjectLocale();
     if (!projectDir) {
-      void view.webview.postMessage({ type: 'tasks', tasks: [], schemas: {} });
-      void view.webview.postMessage({
+      void view?.webview.postMessage({ type: 'tasks', tasks: [], schemas: {} });
+      void view?.webview.postMessage({
         type: 'status',
         level: 'warn',
         text: tr('No ok-script project was found. Configure okScriptToolkit.okScriptProjectPath or open a folder containing src/config.py.'),
         actions: this.statusActions(['openProjectSetting']),
       });
-      return;
+      if (!view) this.reportError(tr('The ok-script project path is not configured.'), ['openProjectSetting']);
+      return false;
     }
     if (!fs.existsSync(projectDir)) {
-      void view.webview.postMessage({ type: 'tasks', tasks: [], schemas: {} });
-      void view.webview.postMessage({
+      void view?.webview.postMessage({ type: 'tasks', tasks: [], schemas: {} });
+      void view?.webview.postMessage({
         type: 'status',
         level: 'warn',
         text: tr('Project directory does not exist: {path}', { path: projectDir }),
         actions: this.statusActions(['openProjectSetting']),
       });
-      return;
+      if (!view) this.reportError(tr('Project directory does not exist: {path}', { path: projectDir }), ['openProjectSetting']);
+      return false;
     }
     // 先读缓存（可能有上次采集的 schema，先让 UI 能用）
     this.currentProjectDir = projectDir;
+    this.configModule = 'src.config';
     const cached = this.loadSchemaCache(projectDir, locale);
     this.schemas = cached.schemas;
     this.globalGroups = cached.globalGroups;
@@ -1117,30 +1131,31 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
     // 缓存 schema 也要物化快照：保证启动执行器时注入的是全量接管值
     this.materializeAllSnapshots();
     const result = await parseConfigTasks(this.extensionUri, projectDir, pythonPath);
-    if (generation !== this.refreshGeneration) return;
+    if (generation !== this.refreshGeneration) return false;
     if (!result.ok) {
       // 与 JetBrains 的快速首屏一致：AST 失败时保留同项目、同语言的缓存。
       // 全量探针仍会尝试刷新，避免把旧缓存误当作最终扫描结果。
       this.knownTasks = reconcileTaskList([], this.schemas);
-      void view.webview.postMessage({
+      void view?.webview.postMessage({
         type: 'tasks', tasks: this.knownTasks, schemas: this.schemas,
         globalGroups: this.globalGroups, globalSnapshots: this.globalSnapshots,
         multiAccount: this.multiAccount,
       });
       this.pushGlobalGroups();
-      void view.webview.postMessage({
+      void view?.webview.postMessage({
         type: 'status',
         level: this.knownTasks.length ? 'warn' : 'error',
         text: tr('Failed to load task list: {error}', { error: result.error || tr('Unknown error') }),
         actions: this.statusActions(['refresh', 'openPythonSetting', 'showLogs']),
       });
+      if (!view) this.reportError(tr('Failed to load task list: {error}', { error: result.error || tr('Unknown error') }), ['refresh', 'openPythonSetting', 'showLogs']);
       void this.probeSchemasInBackground(view, projectDir, pythonPath, locale, generation);
-      return;
+      return false;
     }
     if (result.configModule) this.configModule = result.configModule;
     const tasks = reconcileCachedTaskList(result.tasks || [], this.schemas);
     this.knownTasks = tasks;
-    await view.webview.postMessage({
+    await view?.webview.postMessage({
       type: 'tasks',
       tasks,
       schemas: this.schemas,
@@ -1151,7 +1166,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
     this.pushGlobalGroups();
     this.pushExecutorState(view);
     this.pushGameState();
-    void view.webview.postMessage({
+    void view?.webview.postMessage({
       type: 'status',
       level: 'ok',
       text: fromConfig
@@ -1161,11 +1176,12 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
 
     // 后台全量 import 采集 schema（失败不影响任务列表，仅提示）
     void this.probeSchemasInBackground(view, projectDir, pythonPath, locale, generation);
+    return true;
   }
 
   /** 后台采集任务参数 schema：全量 import 项目任务，成功则缓存并回推给 UI */
   private async probeSchemasInBackground(
-    view: vscode.WebviewView,
+    view: vscode.WebviewView | undefined,
     projectDir: string,
     pythonPath: string,
     locale: string,
@@ -1182,7 +1198,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
     );
     if (generation !== this.refreshGeneration || projectDir !== this.currentProjectDir) return;
     if (!probe.ok || !probe.schemas) {
-      void view.webview.postMessage({
+      void view?.webview.postMessage({
         type: 'status',
         level: 'warn',
         text: tr('Failed to collect task parameter schema (launch is still available): {error}', {
@@ -1202,7 +1218,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
     // 配置接管：物化快照（首建继承项目值 / 新键补出厂值 / 孤儿键保留），落盘并回推
     const materialized = this.materializeAllSnapshots();
     // 只回推 schema 更新，让 UI 把已展开的任务卡片渲染出参数表单
-    void view.webview.postMessage({
+    void view?.webview.postMessage({
       type: 'schemas',
       tasks: this.knownTasks,
       schemas: this.schemas,
@@ -1212,14 +1228,14 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
     });
     this.pushGlobalGroups();
     if (materialized > 0) {
-      void view.webview.postMessage({
+      void view?.webview.postMessage({
         type: 'status',
         level: 'ok',
         text: tr('Configuration takeover: {count} snapshot key(s) materialized', { count: materialized }),
       });
     }
     if (!this.executor) {
-      void view.webview.postMessage({
+      void view?.webview.postMessage({
         type: 'status',
         level: 'ok',
         text: brokenCount
@@ -1603,7 +1619,16 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
   }
 
   async commandStartExecutor(): Promise<void> {
+    if (!this.executor && !(await this.prepareCommandState())) return;
     await this.startExecutor(this.view ?? undefined);
+  }
+
+  /** Commands can run before a webview exists. Load the same project state first. */
+  private async prepareCommandState(): Promise<boolean> {
+    let ready = await (this.taskRefresh ?? this.refreshTasks(this.view ?? undefined));
+    // A view becoming ready or a project refresh may supersede the first load.
+    while (this.taskRefresh) ready = await this.taskRefresh;
+    return ready && this.currentProjectDir === this.getConfig().projectDir;
   }
 
   commandPause(): void {
@@ -1647,6 +1672,8 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
 
   /** 「运行任务…」：从已加载的一次性任务里选一个入队（与卡片「启动」等价，必要时会启动执行器） */
   async commandRunTask(): Promise<void> {
+    if (!(await this.prepareCommandState())) return;
+    const projectDir = this.currentProjectDir;
     const tasks = this.knownTasks.filter((task) => task.kind !== 'trigger');
     if (!tasks.length) {
       await vscode.commands.executeCommand(`${ConsoleViewProvider.viewType}.focus`);
@@ -1662,7 +1689,10 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
         matchOnDescription: true,
       },
     );
-    if (picked) await this.enqueueOnetime(this.view ?? undefined, picked.task);
+    if (picked && projectDir === this.getConfig().projectDir && projectDir === this.currentProjectDir
+      && this.isKnownTask(picked.task)) {
+      await this.enqueueOnetime(this.view ?? undefined, picked.task);
+    }
   }
 
   private requireOwnExecutor(): boolean {
