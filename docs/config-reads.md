@@ -194,12 +194,14 @@
 | `title`                | 窗口标题（字面量或正则文本）                      | 同上                                                                                                                                                               |
 | `title_is_regex`       | 标识 `title` 是否来自 `re.compile(...)`   | `screenshotCapture.ts`、`capture_game_window.py`、`connect_game.py`（还原 `re.Pattern` 以对齐 `find_hwnd` 语义）                                                           |
 | `title_regex_flags` | 静态正则 flags（整数、`re` 标志、按位或或简单模块常量） | 两端截图宿主、`capture_game_window.py`、`connect_game.py` 保留大小写等匹配语义 |
-| `title_resolved` | 标题及其 flags 是否已静态解析；未声明或显式 `None` 的标题视为已解析 | 两端保留 `false`，Python 在查找窗口前拒绝。旧请求缺少此字段时，仅在提供 `project_dir` 的情况下重新探测；没有项目目录时，按调用方提供的旧式目标参数处理，不推断项目配置 |
+| `title_resolved` | 已声明的标题及 flags 是否静态解析成功；省略或显式 `None` 标题视为已解析 | 两端保留 `false`，Python 在查找窗口前拒绝；提供 `project_dir` 时，每次截图请求都会重新核实当前项目目标，包括解释器重启后的重试 |
 | `hwnd_class` | 主窗口类名，可单独作为主窗口目标 | 两端截图宿主、`capture_game_window.py`、`connect_game.py` |
 | `top_hwnd_class` | 嵌入窗口的辅助顶层类名，须同时提供主窗口的 exe、title 或 `hwnd_class` | 两端转发给 Python；上游在选定主窗口后使用它查找辅助窗口，不能单独作为自动目标 |
 | `args`（`windows.args`） | **游戏启动参数**（如 `-start=xxx_launcher`） | **只有 `connect_game.py`** —— 框架 `start_device()` 拼启动命令时只认全局配置 "Launch with DX11"，**没有读 `windows.args` 的入口**；项目以往靠 `main.py` 里的猴子补丁补这一步，而插件不走 `main.py`，所以必须自己读自己传 |
 | `capture_method`       | 项目声明的截图方式                           | ⚠️ 见 §9                                                                                                                                                          |
 | `coco_feature_json`    | **运行时模板库路径**                        | 作为 §3 那条链的**中间层**                                                                                                                                                |
+
+**截图请求来源：**两端对自动探测目标发送 `target_source: "project"`，对用户明确输入的非空标题正则发送 `target_source: "manual"`。自动请求使用当前探针结果，不复用旧窗口字段；手动请求保留用户输入，但不能绕过已声明配置或标题无法解析的错误。提供 `project_dir` 时，缺少来源标记的旧请求只有在项目仍声明有效主窗口目标时才按自动目标处理，否则调用方必须补充手动来源标记。不提供 `project_dir` 的旧调用仍可直接使用调用方给定的目标。配置中明确声明的空正则 `re.compile("")` 仍是有效项目正则，交互输入框中的空白输入则会被拒绝。
 
 **解析能力的边界**（`_extract_value`）：
 

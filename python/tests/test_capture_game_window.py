@@ -477,7 +477,7 @@ class CaptureTest(unittest.TestCase):
         self.assertIsNone(capture.load_screenshot_processor(str(project)))
         request = {'id': 1, 'output_path': self.output, 'project_dir': str(project),
                    'window_config': {'title': 'Game', 'title_is_regex': False, 'title_regex_flags': 0,
-                                     'title_resolved': True}}
+                                     'title_resolved': True, 'target_source': 'manual'}}
         protocol = io.StringIO()
         with patch.object(sys, 'stdin', [json.dumps(request) + '\n']), \
              patch.object(capture, '_PROTOCOL_STDOUT', protocol), \
@@ -693,16 +693,16 @@ class CaptureTest(unittest.TestCase):
 
     def test_server_reads_each_request_and_restarts_after_source_change(self):
         config = Path(make_tmp_dir('capture-source')) / 'config.py'
-        config.write_text('version = 1\nconfig = {}', encoding='utf-8')
+        config.write_text('version = 1\nconfig = {"windows": {"title": "Game"}}', encoding='utf-8')
         protocol = io.StringIO()
         def requests():
             yield json.dumps({'id': 1, 'output_path': self.output, 'project_dir': str(config.parent)}) + '\n'
-            config.write_text('version = 222\nconfig = {}', encoding='utf-8')
+            config.write_text('version = 222\nconfig = {"windows": {"title": "Game"}}', encoding='utf-8')
             yield json.dumps({'id': 2, 'output_path': self.output, 'project_dir': str(config.parent)}) + '\n'
         with patch.object(sys, 'stdin', requests()), \
              patch.object(capture, '_PROTOCOL_STDOUT', protocol), \
              patch.object(capture, 'load_screenshot_processor', return_value=None), \
-             patch.object(capture, '_project_sources', side_effect=lambda _: {str(config): capture._source_signature(config)}), \
+             patch.object(capture, '_project_sources', side_effect=lambda *_: {str(config): capture._source_signature(config)}), \
              patch.object(capture, 'capture') as take:
             capture.serve()
         replies = [json.loads(line) for line in protocol.getvalue().splitlines()]
@@ -712,7 +712,8 @@ class CaptureTest(unittest.TestCase):
 
     def test_server_reloads_processor_for_each_shot(self):
         requests = [json.dumps({'id': n, 'output_path': self.output, 'project_dir': 'project',
-                               'window_config': {'title_resolved': True}}) + '\n'
+                               'window_config': {'title_resolved': True, 'title': '^Game$',
+                                                 'title_is_regex': True, 'target_source': 'manual'}}) + '\n'
                     for n in (1, 2)]
         protocol = io.StringIO()
         with patch.object(sys, 'stdin', requests), \
@@ -804,7 +805,8 @@ class CaptureTest(unittest.TestCase):
     def test_server_warmup_reuses_project_imports_and_failure_does_not_block_capture(self):
         requests = [json.dumps({'id': n, 'op': 'warmup', 'project_dir': 'project'}) + '\n' for n in (1, 2, 3)]
         requests.append(json.dumps({'id': 4, 'output_path': self.output, 'project_dir': 'project',
-                                    'window_config': {'title_resolved': True}}) + '\n')
+                                    'window_config': {'title_resolved': True, 'title': '^Game$',
+                                                      'title_is_regex': True, 'target_source': 'manual'}}) + '\n')
         protocol = io.StringIO()
         with patch.object(sys, 'stdin', requests), \
              patch.object(capture, '_PROTOCOL_STDOUT', protocol), \
@@ -838,6 +840,179 @@ class CaptureTest(unittest.TestCase):
         replies = [json.loads(line) for line in protocol.getvalue().splitlines()]
         self.assertTrue(replies[0]['ok'])
         self.assertTrue(replies[1]['restart'])
+
+
+    def _serve_requests(self, requests):
+        protocol = io.StringIO()
+        with patch.object(sys, 'stdin', requests), patch.object(capture, '_PROTOCOL_STDOUT', protocol):
+            capture.serve()
+        return [json.loads(line) for line in protocol.getvalue().splitlines()]
+
+    def test_restart_revalidates_a_complete_stale_automatic_target(self):
+        from probe_window_config import probe_project_config
+        project = Path(make_tmp_dir('capture-retry-target'))
+        source = project / 'config.py'
+        source.write_text('import re\nconfig = {"windows": {"exe": ["game.exe"], "title": re.compile("^game$", re.I), "top_hwnd_class": "Overlay"}}\n', encoding='utf-8')
+        stale = dict(probe_project_config(str(project)), target_source='project')
+        request = {'id': 1, 'project_dir': str(project), 'output_path': self.output, 'window_config': stale}
+        def requests():
+            yield json.dumps(request) + '\n'
+            source.write_text('import re\ndef runtime_flags(): return re.I\nconfig = {"windows": {"exe": ["game.exe"], "title": re.compile("^game$", runtime_flags()), "top_hwnd_class": "Overlay"}}\n', encoding='utf-8')
+            yield json.dumps(dict(request, id=2)) + '\n'
+        with patch.object(sys, 'path', list(sys.path)), patch.dict(sys.modules), \
+             patch.object(capture, '_capture_wgc', return_value=Frame()):
+            replies = self._serve_requests(requests())
+            self.assertTrue(replies[0]['ok'])
+            self.assertTrue(replies[1]['restart'])
+            window.find_hwnd.reset_mock()
+            cv2.imwrite.reset_mock()
+            retry = self._serve_requests([json.dumps(dict(request, id=3)) + '\n'])[0]
+        self.assertFalse(retry['ok'])
+        self.assertEqual(retry['error'], 'WINDOW_TITLE_UNRESOLVED')
+        window.find_hwnd.assert_not_called()
+        cv2.imwrite.assert_not_called()
+
+    def test_automatic_retry_uses_current_targets_and_explicit_manual_input_is_preserved(self):
+        project = Path(make_tmp_dir('capture-current-target'))
+        (project / 'config.py').write_text('config = {"windows": {"exe": ["fresh.exe"], "title": "Fresh", "hwnd_class": "FreshClass"}}\n', encoding='utf-8')
+        stale = {'exe': ['old.exe'], 'title': 'Old', 'title_is_regex': False,
+                 'title_regex_flags': 0, 'title_resolved': True, 'top_hwnd_class': 'OldOverlay'}
+        current = capture._complete_window_config(dict(stale, target_source='project'), str(project))
+        self.assertEqual((current['exe'], current['title'], current['hwnd_class'], current['top_hwnd_class']),
+                         (['fresh.exe'], 'Fresh', 'FreshClass', None))
+        manual = {'title': '^Chosen$', 'title_is_regex': True, 'title_resolved': True,
+                  'title_regex_flags': 0, 'target_source': 'manual'}
+        completed = capture._complete_window_config(manual, str(project))
+        self.assertEqual(completed['title'], '^Chosen$')
+        self.assertNotIn('exe', completed)
+        (project / 'config.py').write_text('config = {"windows": {"title": runtime_title()}}\n', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'WINDOW_TITLE_UNRESOLVED'):
+            capture._complete_window_config(manual, str(project))
+
+    def test_parent_source_changes_cannot_be_recorded_as_already_loaded(self):
+        for phase in ('import', 'processor'):
+            with self.subTest(phase=phase):
+                project = Path(make_tmp_dir('capture-parent-snapshot'))
+                package = project / 'capture_snapshot_parent'
+                package.mkdir()
+                parent = package / '__init__.py'
+                replacement = "MASK = 'new source version'\n"
+                parent.write_text("MASK = 'old'\n" + (
+                    'from pathlib import Path\nPath(__file__).write_text(' + repr(replacement) + ', encoding="utf-8")\n'
+                    if phase == 'import' else ''), encoding='utf-8')
+                (project / 'main.py').write_text('from capture_snapshot_parent.settings import config\n', encoding='utf-8')
+                (package / 'settings.py').write_text(
+                    'from . import MASK\nfrom pathlib import Path\n'
+                    'def process(frame):\n    frame.mask = MASK\n' + (
+                        '    Path(' + repr(str(parent)) + ').write_text(' + repr(replacement) + ', encoding="utf-8")\n'
+                        if phase == 'processor' else '') +
+                    '    return frame\nconfig = {"windows": {"title": "Game"}, "screenshot_processor": process}\n', encoding='utf-8')
+                Path(self.output).write_bytes(b'previous screenshot')
+                request = {'id': 1, 'project_dir': str(project), 'output_path': self.output,
+                           'window_config': {'title': 'Game', 'title_resolved': True, 'target_source': 'project'}}
+                before = list(sys.meta_path)
+                with patch.object(sys, 'path', list(sys.path)), patch.dict(sys.modules), \
+                     patch.object(capture, '_capture_wgc', return_value=Frame()):
+                    reply = self._serve_requests([json.dumps(request) + '\n'])[0]
+                self.assertFalse(reply['ok'])
+                self.assertTrue(reply['restart'])
+                self.assertEqual(Path(self.output).read_bytes(), b'previous screenshot')
+                self.assertEqual(list(sys.meta_path), before)
+                cv2.imwrite.assert_not_called()
+
+    def test_source_disappearing_during_encoding_never_publishes_or_deletes_output(self):
+        for prior in (None, b'previous screenshot'):
+            with self.subTest(prior=prior):
+                project = Path(make_tmp_dir('capture-atomic-source'))
+                source = project / 'selected.py'
+                (project / 'main.py').write_text('from selected import config\n', encoding='utf-8')
+                source.write_text('config = {"windows": {"title": "Game"}}\n', encoding='utf-8')
+                output = project / 'shot.png'
+                if prior is not None:
+                    output.write_bytes(prior)
+                request = {'id': 1, 'project_dir': str(project), 'output_path': str(output),
+                           'window_config': {'title': 'Game', 'title_resolved': True, 'target_source': 'project'}}
+                def encode(filename, _frame):
+                    Path(filename).write_bytes(b'new screenshot')
+                    source.rename(project / 'renamed.py')
+                    return True
+                with patch.object(sys, 'path', list(sys.path)), patch.dict(sys.modules), \
+                     patch.object(capture, '_capture_wgc', return_value=Frame()), \
+                     patch.object(cv2, 'imwrite', side_effect=encode):
+                    reply = self._serve_requests([json.dumps(request) + '\n'])[0]
+                    retry = self._serve_requests([json.dumps(dict(request, id=2)) + '\n'])[0]
+                self.assertFalse(reply['ok'])
+                self.assertTrue(reply['restart'])
+                self.assertEqual(retry['error_code'], 'CONFIG_RESOLUTION_FAILED')
+                self.assertEqual(output.read_bytes() if output.exists() else None, prior)
+                self.assertEqual(list(project.glob('.ok-capture-*')), [])
+
+    def test_project_import_reads_current_bytes_despite_same_second_bytecode_cache(self):
+        import os
+        import py_compile
+        project = Path(make_tmp_dir('capture-source-pyc'))
+        package = project / 'capture_snapshot_parent'
+        package.mkdir()
+        parent = package / '__init__.py'
+        parent.write_text("MASK = 'old'\n", encoding='utf-8')
+        stamp = 1700000000000000000
+        os.utime(parent, ns=(stamp, stamp))
+        py_compile.compile(str(parent), doraise=True)
+        parent.write_text("MASK = 'new'\n", encoding='utf-8')
+        os.utime(parent, ns=(stamp + 10000, stamp + 10000))
+        (project / 'main.py').write_text('from capture_snapshot_parent.settings import config\n', encoding='utf-8')
+        (package / 'settings.py').write_text('from . import MASK\ndef process(frame):\n    frame.mask = MASK\n    return frame\nconfig = {"screenshot_processor": process}\n', encoding='utf-8')
+        with patch.object(sys, 'path', list(sys.path)), patch.dict(sys.modules):
+            processor = capture.load_screenshot_processor(str(project))
+            self.assertEqual(processor(Frame()).mask, 'new')
+
+    def test_empty_declared_regex_is_distinct_from_an_absent_title(self):
+        self.assertIsNone(capture._build_title_matcher(None, True))
+        self.assertIsNone(capture._build_title_matcher('', False))
+        matcher = capture._build_title_matcher('', True, title_regex_flags=int(re.I))
+        self.assertIsInstance(matcher, re.Pattern)
+        self.assertIsNotNone(matcher.search('Game'))
+
+    def test_unmarked_old_targets_cannot_become_manual_after_project_target_is_removed(self):
+        project = Path(make_tmp_dir('capture-removed-target'))
+        old_targets = [
+            {'exe': ['old-game.exe'], 'title': 'Old Game', 'title_resolved': True},
+            {'title': '^Old Game$', 'title_is_regex': True, 'title_resolved': True},
+        ]
+        for has_config in (True, False):
+            source = project / 'config.py'
+            if has_config:
+                source.write_text('config = {}\n', encoding='utf-8')
+            elif source.exists():
+                source.unlink()
+            for target in old_targets:
+                with self.subTest(has_config=has_config, target=target):
+                    with self.assertRaisesRegex(ValueError, 'WINDOW_TITLE_UNRESOLVED'):
+                        capture._complete_window_config(target, str(project))
+                    self.assertEqual(capture._complete_window_config(target, None), target)
+
+    def test_lazy_processor_import_is_recorded_before_the_next_request(self):
+        project = Path(make_tmp_dir('capture-lazy-helper'))
+        package = project / 'capture_lazy_parent'
+        package.mkdir()
+        (package / '__init__.py').write_text('', encoding='utf-8')
+        helper = package / 'helper.py'
+        helper.write_text("VALUE = 'old'\n", encoding='utf-8')
+        (project / 'main.py').write_text('from capture_lazy_parent.settings import config\n', encoding='utf-8')
+        (package / 'settings.py').write_text('def process(frame):\n    from . import helper\n    frame.version = helper.VALUE\n    return frame\nconfig = {"windows": {"title": "Game"}, "screenshot_processor": process}\n', encoding='utf-8')
+        request = {'id': 1, 'project_dir': str(project), 'output_path': self.output,
+                   'window_config': {'title_resolved': True, 'target_source': 'project'}}
+        def requests():
+            yield json.dumps(request) + '\n'
+            helper.write_text("VALUE = 'new version'\n", encoding='utf-8')
+            yield json.dumps(dict(request, id=2)) + '\n'
+        with patch.object(sys, 'path', list(sys.path)), patch.dict(sys.modules), \
+             patch.object(capture, '_capture_wgc', return_value=Frame()):
+            replies = self._serve_requests(requests())
+        self.assertTrue(replies[0]['ok'])
+        self.assertEqual(cv2.imwrite.call_args.args[1].version, 'old')
+        self.assertTrue(replies[1]['restart'])
+        cv2.imwrite.assert_called_once()
 
 
 if __name__ == '__main__':

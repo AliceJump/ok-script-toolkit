@@ -29,6 +29,9 @@ import os
 import re
 import json
 import importlib.util
+import importlib.machinery
+from contextlib import contextmanager, nullcontext
+import tempfile
 import threading
 import time
 import ctypes
@@ -101,32 +104,29 @@ def _require_resolved_config(config):
 
 
 def _complete_window_config(config, project_dir):
-    """Recover missing protocol fields without dropping an unresolved project title."""
+    """Revalidate automatic targets on every request, including interpreter retries."""
     config = dict(config)
     _require_resolved_title(config.get('title_resolved'))
-    title = config.get('title')
-    if project_dir and (config.get('title_resolved') is None or config.get('top_hwnd_class') is None
-                        or (title and (config.get('title_is_regex') is None
-                                      or config.get('title_regex_flags') is None))):
+    if project_dir:
         from probe_window_config import probe_project_config
         probed = probe_project_config(project_dir)
         _require_resolved_config(probed)
+        _require_resolved_title(probed.get('title_resolved'))
+        config['config_path'] = probed.get('config_path')
         if probed.get('ok'):
-            # Old hosts may have removed the title or the new marker. Its absence
-            # must never grant permission to match by executable alone.
-            if config.get('title_resolved') is None and not title and probed.get('title') is not None:
-                title = config['title'] = probed['title']
-                config['title_is_regex'] = probed.get('title_is_regex')
-                config['title_regex_flags'] = probed.get('title_regex_flags')
-            if config.get('title_resolved') is None or probed.get('title_resolved') is False:
-                config['title_resolved'] = probed.get('title_resolved')
-            if title and probed.get('title') == title:
-                for key in ('title_is_regex', 'title_regex_flags'):
-                    if config.get(key) is None:
-                        config[key] = probed.get(key)
-            if config.get('top_hwnd_class') is None and probed.get('top_hwnd_class'):
-                config['top_hwnd_class'] = probed['top_hwnd_class']
-        elif config.get('title_resolved') is None:
+            # Without a source marker an older title-only automatic request is
+            # indistinguishable from manual input. Never guess after its project
+            # target has been removed; both current hosts mark manual requests.
+            has_project_target = bool(probed.get('exe') or probed.get('hwnd_class')) or (
+                isinstance(probed.get('title'), str)
+                and (bool(probed['title']) or probed.get('title_is_regex') is True))
+            if config.get('target_source') != 'manual':
+                if not has_project_target:
+                    raise ValueError('WINDOW_TITLE_UNRESOLVED')
+                for key in ('exe', 'hwnd_class', 'top_hwnd_class', 'title', 'title_is_regex',
+                            'title_regex_flags', 'title_resolved'):
+                    config[key] = probed.get(key)
+        elif config.get('target_source') != 'manual':
             raise ValueError('WINDOW_TITLE_UNRESOLVED')
     _require_resolved_title(config.get('title_resolved'))
     return config
@@ -136,7 +136,7 @@ def _build_title_matcher(title, title_is_regex=None, *, has_exe_or_class=False, 
                          title_resolved=None):
     """对齐 ok.util.window.find_hwnd 的 title 参数契约（str 精确相等，Pattern 正则搜索）。"""
     _require_resolved_title(title_resolved)
-    if not title:
+    if title is None or (title == '' and title_is_regex is not True):
         return None
     if isinstance(title, re.Pattern):
         return title
@@ -210,7 +210,76 @@ def _get_scaling_ratios(hwnd):
     return monitor_scaling, window_scaling
 
 
-def load_screenshot_processor(project_dir):
+_CONFIG_PATH_UNSET = object()
+
+
+class _ProjectSourcesChanged(RuntimeError):
+    """The worker must restart before publishing a frame from changed source."""
+
+
+def _assert_sources_unchanged(sources):
+    if any(_source_signature(filename) != signature for filename, signature in sources.items()):
+        raise _ProjectSourcesChanged('Screenshot project sources changed; screenshot was not saved')
+
+
+def _project_source_path(filename, project_dir):
+    if not filename:
+        return None
+    root = os.path.normcase(os.path.abspath(project_dir))
+    filename = os.path.normcase(os.path.abspath(filename))
+    environments = tuple(os.path.join(root, name) + os.sep for name in ('.venv', 'venv'))
+    try:
+        if not filename.startswith(environments) and os.path.commonpath((root, filename)) == root:
+            return filename
+    except ValueError:
+        pass
+    return None
+
+
+class _RecordedSourceLoader(importlib.machinery.SourceFileLoader):
+    def __init__(self, fullname, filename, sources):
+        super().__init__(fullname, filename)
+        self.sources = sources
+
+    def get_code(self, fullname):
+        # Compile the bytes actually read. Reusing a timestamp-based .pyc could
+        # execute older same-sized source after an edit within the same second.
+        filename = os.path.normcase(os.path.abspath(self.path))
+        signature = _source_signature(filename)
+        if filename in self.sources and self.sources[filename] != signature:
+            raise _ProjectSourcesChanged('Screenshot project sources changed during import')
+        source = self.get_data(self.path)
+        if _source_signature(filename) != signature:
+            raise _ProjectSourcesChanged('Screenshot project sources changed during import')
+        self.sources[filename] = signature
+        return self.source_to_code(source, self.path)
+
+
+@contextmanager
+def _record_project_imports(project_dir, sources):
+    class Finder:
+        @staticmethod
+        def find_spec(fullname, path=None, target=None):
+            spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
+            if (spec is not None and isinstance(spec.loader, importlib.machinery.SourceFileLoader)
+                    and _project_source_path(spec.origin, project_dir)):
+                spec.loader = _RecordedSourceLoader(fullname, spec.origin, sources)
+                return spec
+            return None
+
+    finder = Finder()
+    # Respect custom importers which already precede Python's filesystem finder.
+    index = next((i for i, item in enumerate(sys.meta_path)
+                  if item is importlib.machinery.PathFinder), len(sys.meta_path))
+    sys.meta_path.insert(index, finder)
+    try:
+        yield
+    finally:
+        if finder in sys.meta_path:
+            sys.meta_path.remove(finder)
+
+
+def load_screenshot_processor(project_dir, config_path=_CONFIG_PATH_UNSET, source_signatures=None):
     """从项目的 config.py 动态加载 blur_area 与 screenshot_processor。
 
     复用 probe_window_config 的路径解析逻辑定位 config.py，
@@ -222,7 +291,8 @@ def load_screenshot_processor(project_dir):
     module_name = 'project_config'
     try:
         from probe_window_config import _config_path_to_module, _resolve_config_path
-        config_path = _resolve_config_path(project_dir)
+        if config_path is _CONFIG_PATH_UNSET:
+            config_path = _resolve_config_path(project_dir)
         module_name = _config_path_to_module(project_dir, config_path) or module_name
     except ImportError:
         # fallback: 直接尝试常见路径
@@ -242,6 +312,12 @@ def load_screenshot_processor(project_dir):
         from probe_window_config import ConfigResolutionError
         raise ConfigResolutionError(f'Selected screenshot configuration no longer exists: {config_path}')
 
+    sources = source_signatures if source_signatures is not None else {}
+    with _record_project_imports(project_dir, sources):
+        return _load_selected_processor(project_dir, config_path, module_name, sources)
+
+
+def _load_selected_processor(project_dir, config_path, module_name, sources):
     try:
         if project_dir not in sys.path:
             sys.path.insert(0, project_dir)
@@ -269,7 +345,8 @@ def load_screenshot_processor(project_dir):
                 raise ImportError(f'Selected configuration module resolves to another file: {module_name}')
             mod = initialized
         else:
-            spec = importlib.util.spec_from_file_location(module_name, config_path)
+            loader = _RecordedSourceLoader(module_name, config_path, sources)
+            spec = importlib.util.spec_from_file_location(module_name, config_path, loader=loader)
             mod = importlib.util.module_from_spec(spec)
             sys.modules[module_name] = mod
             try:
@@ -303,7 +380,7 @@ def load_screenshot_processor(project_dir):
             print("Loaded blur_area" + (f" + {processor_name}" if processor else ""))
             return _combined_processor
     except Exception as e:
-        if getattr(e, 'error_code', None) == 'CONFIG_RESOLUTION_FAILED':
+        if isinstance(e, _ProjectSourcesChanged) or getattr(e, 'error_code', None) == 'CONFIG_RESOLUTION_FAILED':
             raise
         raise RuntimeError(f"Failed to load screenshot processing configuration: {e}") from e
     return None
@@ -554,6 +631,7 @@ def capture(
     title_is_regex=None,
     title_regex_flags=None,
     title_resolved=None,
+    validate_sources=None,
 ):
     """Find game window and capture a single frame.
 
@@ -636,8 +714,24 @@ def capture(
 
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     started = time.perf_counter()
-    if not cv2.imwrite(output_path, frame):
-        raise RuntimeError("Screenshot file could not be written")
+    if validate_sources is None:
+        if not cv2.imwrite(output_path, frame):
+            raise RuntimeError("Screenshot file could not be written")
+    else:
+        # A failed or retried request must not replace an existing screenshot.
+        validate_sources()
+        suffix = os.path.splitext(output_path)[1] or '.png'
+        descriptor, temporary = tempfile.mkstemp(prefix='.ok-capture-', suffix=suffix,
+                                                 dir=os.path.dirname(os.path.abspath(output_path)))
+        os.close(descriptor)
+        try:
+            if not cv2.imwrite(temporary, frame):
+                raise RuntimeError("Screenshot file could not be written")
+            validate_sources()
+            os.replace(temporary, output_path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
     _log_timing('save', started)
     return output_path
 
@@ -663,9 +757,10 @@ def main():
     hwnd_class = args.hwnd_class
     top_hwnd_class = args.top_hwnd_class
     title = args.title_regex
-    title_is_regex = True if args.title_regex else None
-    title_regex_flags = 0 if args.title_regex else None
-    title_resolved = True if args.title_regex else None
+    title_is_regex = True if args.title_regex is not None else None
+    title_regex_flags = 0 if args.title_regex is not None else None
+    title_resolved = True if args.title_regex is not None else None
+    cfg = {}
 
     if args.config_file:
         try:
@@ -676,7 +771,7 @@ def main():
             top_hwnd_class = top_hwnd_class or cfg.get("top_hwnd_class")
             if title_resolved is None:
                 title_resolved = cfg.get("title_resolved")
-            if not title and cfg.get("title"):
+            if title is None and isinstance(cfg.get("title"), str):
                 title = cfg.get("title")
                 title_is_regex = cfg.get("title_is_regex")
                 title_regex_flags = cfg.get("title_regex_flags")
@@ -690,7 +785,7 @@ def main():
             top_hwnd_class = top_hwnd_class or cfg.get("top_hwnd_class")
             if title_resolved is None:
                 title_resolved = cfg.get("title_resolved")
-            if not title and cfg.get("title"):
+            if title is None and isinstance(cfg.get("title"), str):
                 title = cfg.get("title")
                 title_is_regex = cfg.get("title_is_regex")
                 title_regex_flags = cfg.get("title_regex_flags")
@@ -700,28 +795,14 @@ def main():
     print(f"Searching: exe={exe_names}, title={title!r}, class={hwnd_class}, top_class={top_hwnd_class}, method={args.method}")
 
     try:
-        config = _complete_window_config({
+        config, processor, sources = _prepare_capture({
+            'exe': exe_names, 'hwnd_class': hwnd_class,
             'title': title, 'title_is_regex': title_is_regex, 'title_regex_flags': title_regex_flags,
             'title_resolved': title_resolved, 'top_hwnd_class': top_hwnd_class,
+            'target_source': ('manual' if args.title_regex is not None or args.exe_names or args.hwnd_class
+                              else cfg.get('target_source')),
         }, args.project_dir)
-        # Check static target constraints before importing project processors.
-        processor = None
-        if args.project_dir:
-            started = time.perf_counter()
-            processor = load_screenshot_processor(args.project_dir)
-            _log_timing('load_project_config', started)
-        capture(
-            args.output_path,
-            exe_names,
-            hwnd_class,
-            processor=processor,
-            method=args.method,
-            title=config.get('title'),
-            top_hwnd_class=config.get('top_hwnd_class'),
-            title_is_regex=config.get('title_is_regex'),
-            title_regex_flags=config.get('title_regex_flags'),
-            title_resolved=config.get('title_resolved'),
-        )
+        _capture_prepared(args.output_path, config, processor, args.method, args.project_dir, sources)
     except Exception as exc:
         print(f"Capture failed: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -731,26 +812,25 @@ def main():
     print(f"Saved: {args.output_path}")
 
 
-def _project_sources(project_dir):
-    """记录本次实际导入的本地源码；变更后由宿主重新启动解释器，避免旧模块缓存。"""
-    from probe_window_config import _resolve_config_path
+def _project_sources(project_dir, config_path=_CONFIG_PATH_UNSET):
+    """Snapshot source before use; callers retain these signatures after saving."""
+    if config_path is _CONFIG_PATH_UNSET:
+        from probe_window_config import _resolve_config_path
+        config_path = _resolve_config_path(project_dir)
+    paths = {config_path}
     root = os.path.normcase(os.path.abspath(project_dir))
-    environments = tuple(os.path.join(root, name) + os.sep for name in ('.venv', 'venv'))
-    paths = {_resolve_config_path(project_dir)}
+    paths.update(os.path.join(root, name) for name in ('main.py', 'run.py', 'run_task.py'))
+    if config_path:
+        parent = os.path.dirname(os.path.abspath(config_path))
+        while _project_source_path(parent, root) and os.path.normcase(parent) != root:
+            paths.add(os.path.join(parent, '__init__.py'))
+            parent = os.path.dirname(parent)
     for loaded in list(sys.modules.values()):
-        filename = getattr(loaded, '__file__', None)
-        if not filename:
-            continue
-        filename = os.path.normcase(os.path.abspath(filename))
-        # 虚拟环境是解释器依赖，不属于项目源码；避免逐张 stat 数千个第三方库文件。
-        if filename.startswith(environments):
-            continue
-        try:
-            if os.path.commonpath((root, filename)) == root:
-                paths.add(filename)
-        except ValueError:
-            pass
-    return {filename: _source_signature(filename) for filename in paths if filename}
+        filename = _project_source_path(getattr(loaded, '__file__', None), project_dir)
+        if filename:
+            paths.add(filename)
+    return {os.path.normcase(os.path.abspath(filename)): _source_signature(filename)
+            for filename in paths if filename}
 
 
 def _source_signature(filename):
@@ -761,14 +841,46 @@ def _source_signature(filename):
         return None
 
 
-def warm_capture_session(project_dir, method='auto', load_project=True):
+def _prepare_capture(config, project_dir, sources=None):
+    """Resolve, import and record all fallible configuration work before saving."""
+    sources = sources if sources is not None else {}
+    if project_dir:
+        for filename, signature in _project_sources(project_dir).items():
+            sources.setdefault(filename, signature)
+    config = _complete_window_config(config, project_dir)
+    _assert_sources_unchanged(sources)
+    processor = None
+    if project_dir:
+        processor = load_screenshot_processor(project_dir, config.get('config_path'), sources)
+        for filename, signature in _project_sources(project_dir, config.get('config_path')).items():
+            sources.setdefault(filename, signature)
+        _assert_sources_unchanged(sources)
+    return config, processor, sources
+
+
+def _capture_prepared(output_path, config, processor, method, project_dir, sources):
+    # Processors can import privacy helpers lazily on their first frame. Record
+    # those reads too, before validating and publishing the temporary image.
+    with _record_project_imports(project_dir, sources) if project_dir else nullcontext():
+        return capture(
+            output_path, config.get('exe'), config.get('hwnd_class'),
+            processor=processor, method=method, title=config.get('title'),
+            top_hwnd_class=config.get('top_hwnd_class'),
+            title_is_regex=config.get('title_is_regex'),
+            title_regex_flags=config.get('title_regex_flags'),
+            title_resolved=config.get('title_resolved'),
+            validate_sources=(lambda: _assert_sources_unchanged(sources)) if project_dir else None,
+        )
+
+
+def warm_capture_session(project_dir, method='auto', load_project=True, source_signatures=None):
     """提前导入项目及初始化后台 WGC，丢弃首帧；不写文件、不激活窗口。"""
     from probe_window_config import probe_project_config
     config = probe_project_config(project_dir)
     _require_resolved_config(config)
     _require_resolved_title(config.get('title_resolved'))
     if load_project:
-        load_screenshot_processor(project_dir)
+        load_screenshot_processor(project_dir, config.get('config_path'), source_signatures)
     if method not in ('auto', 'wgc'):
         return False
     # 即使游戏尚未打开，也先完成 WGC 依赖导入。
@@ -781,7 +893,8 @@ def warm_capture_session(project_dir, method='auto', load_project=True):
         print(f"WGC warmup unavailable: {exc}", file=sys.stderr)
         return False
     # 没有明确目标时，不在后台猜测窗口或弹输入框。
-    if not config.get('ok') or not (config.get('exe') or config.get('hwnd_class') or config.get('title')):
+    if not config.get('ok') or not (config.get('exe') or config.get('hwnd_class') or config.get('title')
+                                     or (config.get('title') == '' and config.get('title_is_regex') is True)):
         return False
     title_matcher = _build_title_matcher(
         config.get('title'),
@@ -826,37 +939,34 @@ def serve():
                 from probe_window_config import probe_project_config
                 response['config'] = probe_project_config(project_dir)
             elif request.get('op') == 'warmup':
+                for filename, signature in _project_sources(project_dir).items():
+                    sources.setdefault(filename, signature)
                 response['frame_ready'] = warm_capture_session(
-                    project_dir, request.get('method', 'auto'), load_project=not project_warmed)
+                    project_dir, request.get('method', 'auto'), load_project=not project_warmed,
+                    source_signatures=sources)
+                _assert_sources_unchanged(sources)
                 project_warmed = True
-                sources = _project_sources(project_dir)
             else:
-                config = _complete_window_config(request.get('window_config') or {}, project_dir)
-                processor = load_screenshot_processor(project_dir) if project_dir else None
+                config, processor, sources = _prepare_capture(
+                    request.get('window_config') or {}, project_dir, sources)
                 _log_timing('load_project_config', started)
-                capture(
-                    request['output_path'],
-                    config.get('exe'),
-                    config.get('hwnd_class'),
-                    processor=processor,
-                    method=request.get('method', 'auto'),
-                    title=config.get('title'),
-                    top_hwnd_class=config.get('top_hwnd_class'),
-                    title_is_regex=config.get('title_is_regex'),
-                    title_regex_flags=config.get('title_regex_flags'),
-                    title_resolved=config.get('title_resolved'),
-                )
+                _capture_prepared(request['output_path'], config, processor,
+                                  request.get('method', 'auto'), project_dir, sources)
                 if project_dir:
-                    sources = _project_sources(project_dir)
                     project_warmed = True
             response['ok'] = True
         except Exception as exc:
             response['error'] = str(exc)
             if getattr(exc, 'error_code', None):
                 response['error_code'] = exc.error_code
+            if isinstance(exc, _ProjectSourcesChanged):
+                response['restart'] = True
         finally:
             _log_timing('request', started)
         print(json.dumps(response), file=_PROTOCOL_STDOUT, flush=True)
+        if response.get('restart'):
+            _close_wgc_session()
+            return
     _close_wgc_session()
 
 

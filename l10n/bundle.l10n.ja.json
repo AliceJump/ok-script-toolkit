@@ -156,7 +156,6 @@
   "Delete '{name}'? This cannot be undone.": "「{name}」を削除しますか？元に戻せません。",
   "Deleted: {name}": "削除しました: {name}",
   "Effective value and where it comes from. Use the button to drop your override.": "有効値とその由来。ボタンで自分の上書きを解除できます。",
-  "Enter game window title pattern (regex), or leave empty for all windows": "ゲームウィンドウのタイトル正規表現を入力（空欄ですべてのウィンドウ）",
   "Failed to add to template assets: {error}": "テンプレートアセットへの追加に失敗: {error}",
   "Failed to delete: {name}": "削除に失敗: {name}",
   "Deleted the record for {name}, but the temporary file is still at {path}.": "{name} の記録は削除しましたが、一時ファイルが {path} に残っています。",
@@ -188,7 +187,6 @@
   "noWorkspaceFolder": "ワークスペースが開かれていません",
   "saveToAssetsCustomScripts": "カスタムスクリプト",
   "saveToAssetsStandaloneApp": "スタンドアロンアプリ",
-  "screenshotWindowPlaceholder": "例: EndField|Unity",
   "uncategorized": "未分類",
   "LabelEnum.py file path (relative to workspace root, leave empty to skip)": "LabelEnum.py のファイルパス（ワークスペースルートからの相対パス、空欄ならスキップ）",
   "Enum file path must be relative and stay within the workspace root.": "列挙型ファイルのパスは相対パスで、ワークスペースルート内に収める必要があります。",
@@ -310,5 +308,10 @@
   "The position output {position} conflicts with the template output {template}. Choose different output paths.": "位置データの出力先 {position} がテンプレートの出力先 {template} と競合しています。別の出力先を選択してください。",
   "Main Split template folder could not be determined statically from config.py. Use a literal path or a supported static path expression.": "config.py からメインプロジェクトの Split テンプレートフォルダーを静的に特定できません。パスのリテラルまたは対応する静的パス式を使用してください。",
   "The configured window title or regex flags could not be determined statically. Use a literal title and static regex flags in config.py before connecting or taking screenshots.": "設定されたウィンドウタイトルまたは正規表現フラグを静的に判定できません。config.py にリテラルのタイトルと静的な正規表現フラグを指定してから、接続またはスクリーンショットを実行してください。",
-  "The declared project configuration could not be resolved: {error}": "プロジェクトが宣言した設定を解決できません: {error}"
+  "The declared project configuration could not be resolved: {error}": "プロジェクトが宣言した設定を解決できません: {error}",
+  "Enter the game window title pattern (regex)": "ゲームウィンドウのタイトルパターン（正規表現）を入力してください",
+  "Enter a non-empty window title pattern.": "空白ではないウィンドウタイトルのパターンを入力してください。",
+  "For example: EndField|Unity": "例：EndField|Unity",
+  "Restart the executor to use the updated configuration module.": "更新された設定モジュールを使用するには、実行エンジンを再起動してください。",
+  "Refresh the task list before starting the executor.": "実行エンジンを起動する前にタスクリストを更新してください。"
 }

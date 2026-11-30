@@ -156,7 +156,6 @@
   "Delete '{name}'? This cannot be undone.": "确定删除“{name}”吗？此操作不可撤销。",
   "Deleted: {name}": "已删除: {name}",
   "Effective value and where it comes from. Use the button to drop your override.": "生效值及其来源。点按钮可清除你的覆盖。",
-  "Enter game window title pattern (regex), or leave empty for all windows": "输入游戏窗口标题正则，留空表示匹配所有窗口",
   "Failed to add to template assets: {error}": "添加到模板素材失败: {error}",
   "Failed to delete: {name}": "删除失败: {name}",
   "Deleted the record for {name}, but the temporary file is still at {path}.": "已删除 {name} 的记录，但临时文件还在 {path}。",
@@ -188,7 +187,6 @@
   "noWorkspaceFolder": "未打开工作区",
   "saveToAssetsCustomScripts": "自定义脚本",
   "saveToAssetsStandaloneApp": "独立应用",
-  "screenshotWindowPlaceholder": "例如 EndField|Unity",
   "uncategorized": "未分类",
   "LabelEnum.py file path (relative to workspace root, leave empty to skip)": "LabelEnum.py 文件路径（相对工作区根目录，留空则跳过）",
   "Enum file path must be relative and stay within the workspace root.": "枚举文件路径必须是相对路径，并且必须位于工作区根目录内。",
@@ -310,5 +308,10 @@
   "The position output {position} conflicts with the template output {template}. Choose different output paths.": "位置资源输出 {position} 与模板输出 {template} 冲突。请选择不同的输出路径。",
   "Main Split template folder could not be determined statically from config.py. Use a literal path or a supported static path expression.": "无法从 config.py 静态确定主项目 Split 模板目录。请使用路径字面量或支持的静态路径表达式。",
   "The configured window title or regex flags could not be determined statically. Use a literal title and static regex flags in config.py before connecting or taking screenshots.": "无法静态确定配置中的窗口标题或正则标志。请在 config.py 中使用字面量标题和静态正则标志后，再连接或截图。",
-  "The declared project configuration could not be resolved: {error}": "无法解析项目声明的配置：{error}"
+  "The declared project configuration could not be resolved: {error}": "无法解析项目声明的配置：{error}",
+  "Enter the game window title pattern (regex)": "输入游戏窗口标题的正则表达式",
+  "Enter a non-empty window title pattern.": "请输入非空的窗口标题正则表达式。",
+  "For example: EndField|Unity": "例如：EndField|Unity",
+  "Restart the executor to use the updated configuration module.": "配置模块已更新，请重启执行器后再启用或运行任务。",
+  "Refresh the task list before starting the executor.": "请先刷新任务列表，再启动执行器。"
 }

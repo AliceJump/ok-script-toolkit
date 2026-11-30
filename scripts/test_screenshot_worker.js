@@ -12,7 +12,7 @@ async function testUnresolvedTitleContract() {
   const titleMessage = 'The configured window title or regex flags could not be determined statically. Use a literal title and static regex flags in config.py before connecting or taking screenshots.';
   const configMessage = 'The declared project configuration could not be resolved: {error}';
   const state = { probe: {}, captures: [], prompts: 0, failure: undefined, failureCode: undefined,
-    probeExit: null, locale: 'en' };
+    probeExit: null, locale: 'en', input: '^manual$', inputOptions: undefined };
   const worker = class {
     async probe() { return state.probe; }
     async capture(file, config) {
@@ -43,7 +43,7 @@ async function testUnresolvedTitleContract() {
       workspace: { getConfiguration: () => ({ get: () => undefined }) },
       window: {
         showInformationMessage() {},
-        async showInputBox() { state.prompts++; return '^manual$'; },
+        async showInputBox(options) { state.prompts++; state.inputOptions = options; return state.input; },
       },
     },
     './localization': { tr },
@@ -84,6 +84,7 @@ async function testUnresolvedTitleContract() {
     assert.strictEqual((await capture.captureGameWindow(output)).ok, true);
     assert.strictEqual(state.captures[0].title_resolved, true);
     assert.strictEqual(state.captures[0].title_regex_flags, 2);
+    assert.strictEqual(state.captures[0].target_source, 'project');
     state.failure = 'WINDOW_TITLE_UNRESOLVED';
     assert.strictEqual((await capture.captureGameWindow(output)).error, titleMessage,
       'worker rejection after a fresh project probe must also be localized');
@@ -101,6 +102,23 @@ async function testUnresolvedTitleContract() {
     await capture.captureGameWindow(output);
     assert.strictEqual(state.prompts, 1);
     assert.strictEqual(state.captures.at(-1).title_resolved, true, 'a user-entered regex explicitly supplies the target');
+    assert.strictEqual(state.captures.at(-1).target_source, 'manual');
+    assert.strictEqual(state.inputOptions.validateInput('  '), 'Enter a non-empty window title pattern.');
+    assert.strictEqual(state.inputOptions.validateInput('.*'), undefined, 'a nonempty explicit wildcard remains valid');
+    assert.strictEqual(state.inputOptions.prompt, 'Enter the game window title pattern (regex)');
+    const capturesBeforeEmptyInput = state.captures.length;
+    for (const input of ['', '  ', '\t']) {
+      state.input = input;
+      assert.strictEqual((await capture.captureGameWindow(output)).error, 'Enter a non-empty window title pattern.');
+    }
+    assert.strictEqual(state.captures.length, capturesBeforeEmptyInput, 'blank manual targets never reach Python');
+    const promptsBeforeEmptyRegex = state.prompts;
+    state.probe = { ok: true, title: '', title_is_regex: true, title_regex_flags: 2, title_resolved: true };
+    assert.strictEqual((await capture.captureGameWindow(output)).ok, true);
+    assert.strictEqual(state.prompts, promptsBeforeEmptyRegex, 'an explicitly configured empty regex is not a blank manual input');
+    assert.strictEqual(state.captures.at(-1).title, '');
+    assert.strictEqual(state.captures.at(-1).title_is_regex, true);
+    assert.strictEqual(state.captures.at(-1).target_source, 'project');
   } finally { capture.disposeCaptureWorker(); }
 
   // Use the production runPython function with a real failing subprocess, while

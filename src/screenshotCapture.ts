@@ -202,8 +202,11 @@ export async function captureGameWindow(outputPath: string, methodOverride?: str
   let exeNames: string[] | undefined;
   let hwndClass: string | undefined;
   let topHwndClass: string | undefined;
+  let targetSource: 'project' | 'manual' = 'project';
 
-  if (windowConfig && (windowConfig.exe || windowConfig.title || windowConfig.hwnd_class)) {
+  const hasTitle = typeof windowConfig?.title === 'string'
+    && (windowConfig.title.length > 0 || windowConfig.title_is_regex === true);
+  if (windowConfig && (windowConfig.exe?.length || hasTitle || windowConfig.hwnd_class)) {
     exeNames = windowConfig.exe;
     titleRegex = windowConfig.title;
     titleIsRegex = windowConfig.title_is_regex === true;
@@ -219,24 +222,30 @@ export async function captureGameWindow(outputPath: string, methodOverride?: str
     void vscode.window.showInformationMessage(tr('Auto-detected window config: {config}', { config: desc }));
   } else {
     titleRegex = await vscode.window.showInputBox({
-      prompt: tr('Enter game window title pattern (regex), or leave empty for all windows'),
-      placeHolder: tr('screenshotWindowPlaceholder'),
+      prompt: tr('Enter the game window title pattern (regex)'),
+      placeHolder: tr('For example: EndField|Unity'),
+      validateInput: value => value.trim() ? undefined : tr('Enter a non-empty window title pattern.'),
     });
     if (titleRegex === undefined) return { ok: false, reason: 'cancelled' };
-    titleIsRegex = Boolean(titleRegex);
+    if (!titleRegex.trim()) {
+      return { ok: false, reason: 'failed', error: tr('Enter a non-empty window title pattern.') };
+    }
+    targetSource = 'manual';
+    titleIsRegex = true;
     titleRegexFlags = 0;
     titleResolved = true;
   }
 
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
 
-  const windowConfigJson = (exeNames || hwndClass || topHwndClass || titleRegex)
+  const windowConfigJson = (exeNames?.length || hwndClass || topHwndClass || typeof titleRegex === 'string')
     ? JSON.stringify({
       exe: exeNames,
       title: titleRegex,
-      title_is_regex: titleRegex ? titleIsRegex : undefined,
-      title_regex_flags: titleRegex ? titleRegexFlags : undefined,
+      title_is_regex: typeof titleRegex === 'string' ? titleIsRegex : undefined,
+      title_regex_flags: typeof titleRegex === 'string' ? titleRegexFlags : undefined,
       title_resolved: titleResolved,
+      target_source: targetSource,
       hwnd_class: hwndClass,
       top_hwnd_class: topHwndClass,
     })
@@ -261,7 +270,7 @@ function runCaptureScript(
   const started = Date.now();
   const windowConfig = configJson
     ? JSON.parse(configJson)
-    : { title: titlePattern, title_is_regex: Boolean(titlePattern), title_regex_flags: 0, title_resolved: true };
+    : { title: titlePattern, title_is_regex: Boolean(titlePattern), title_regex_flags: 0, title_resolved: true, target_source: 'manual' };
   return worker.capture(outputPath, windowConfig, method).then((): CaptureOutcome => {
     captureLogger(`[capture] request_ms=${Date.now() - started}`);
     if (!fs.existsSync(outputPath)) {

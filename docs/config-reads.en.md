@@ -162,12 +162,14 @@ Window and template matching share a probe because each Python process costs rou
 | `title` | Window title (literal or regex pattern text) | Same |
 | `title_is_regex` | Whether `title` came from `re.compile(...)` | `screenshotCapture.ts`, `capture_game_window.py`, `connect_game.py` (restores `re.Pattern` for `find_hwnd`) |
 | `title_regex_flags` | Static regex flags (integer, `re` flags, bitwise OR, or simple module constants) | Both screenshot hosts, `capture_game_window.py`, and `connect_game.py` retain matching options such as case-insensitivity |
-| `title_resolved` | Whether the declared title and its flags were resolved statically; omitted or explicit `None` titles are resolved | Both hosts retain `false`, which Python rejects before window lookup. Old requests missing this field are re-probed only when `project_dir` is supplied. Without it, legacy target arguments remain caller-supplied and are accepted without project inference |
+| `title_resolved` | Whether the declared title and its flags were resolved statically; omitted or explicit `None` titles are resolved | Both hosts retain `false`, which Python rejects before window lookup. With `project_dir`, every capture request revalidates the current project target, including retries after restarting the worker |
 | `hwnd_class` | Primary window class; can identify a class-only target | Both screenshot hosts, `capture_game_window.py`, and `connect_game.py` |
 | `top_hwnd_class` | Auxiliary top-level class for embedded windows; requires a primary exe, title, or `hwnd_class` target | Forwarded by both hosts to Python; upstream uses it for auxiliary windows after selecting the main window, so it cannot identify an automatic target by itself |
 | `args` (`windows.args`) | Game startup arguments such as `-start=xxx_launcher` | `connect_game.py` only; framework `start_device()` uses Launch with DX11, not `windows.args`. Projects formerly patched this in `main.py`, which the plugin does not execute, so it reads/passes arguments itself |
 | `capture_method` | Project-declared capture backend | See §9 |
 | `coco_feature_json` | Runtime template path | Intermediate layer in §3 |
+
+**Capture request source:** both hosts send `target_source: "project"` for detected targets and `target_source: "manual"` for an explicitly entered, nonempty title pattern. Automatic requests use the current probe result instead of replaying stale window fields. Manual requests retain user input but cannot bypass an unresolved declared configuration or title. With `project_dir`, an older request without this marker is accepted only when the project still has an automatic primary target; otherwise the caller must supply the manual marker. Without `project_dir`, legacy caller-supplied targets remain supported. An explicitly configured empty `re.compile("")` is still a project regex; blank interactive input is rejected.
 
 **Static parsing boundaries (`_extract_value`):**
 

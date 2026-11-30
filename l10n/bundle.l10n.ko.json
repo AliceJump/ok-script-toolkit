@@ -156,7 +156,6 @@
   "Delete '{name}'? This cannot be undone.": "'{name}'을(를) 삭제할까요? 되돌릴 수 없습니다.",
   "Deleted: {name}": "삭제됨: {name}",
   "Effective value and where it comes from. Use the button to drop your override.": "적용 값과 그 출처입니다. 버튼으로 내 재정의를 해제할 수 있습니다.",
-  "Enter game window title pattern (regex), or leave empty for all windows": "게임 창 제목 정규식을 입력하세요(비우면 모든 창)",
   "Failed to add to template assets: {error}": "템플릿 에셋 추가 실패: {error}",
   "Failed to delete: {name}": "삭제 실패: {name}",
   "Deleted the record for {name}, but the temporary file is still at {path}.": "{name} 기록은 삭제했지만 임시 파일이 {path}에 남아 있습니다.",
@@ -188,7 +187,6 @@
   "noWorkspaceFolder": "워크스페이스가 열려 있지 않습니다",
   "saveToAssetsCustomScripts": "사용자 스크립트",
   "saveToAssetsStandaloneApp": "독립 실행 앱",
-  "screenshotWindowPlaceholder": "예: EndField|Unity",
   "uncategorized": "미분류",
   "LabelEnum.py file path (relative to workspace root, leave empty to skip)": "LabelEnum.py 파일 경로(워크스페이스 루트 기준, 비워 두면 건너뜀)",
   "Enum file path must be relative and stay within the workspace root.": "열거형 파일 경로는 상대 경로여야 하며 워크스페이스 루트 내부에 있어야 합니다.",
@@ -310,5 +308,10 @@
   "The position output {position} conflicts with the template output {template}. Choose different output paths.": "위치 리소스 출력 {position}이(가) 템플릿 출력 {template}과(와) 충돌합니다. 서로 다른 출력 경로를 선택하세요.",
   "Main Split template folder could not be determined statically from config.py. Use a literal path or a supported static path expression.": "config.py에서 기본 프로젝트의 Split 템플릿 폴더를 정적으로 확인할 수 없습니다. 경로 리터럴이나 지원되는 정적 경로 식을 사용하세요.",
   "The configured window title or regex flags could not be determined statically. Use a literal title and static regex flags in config.py before connecting or taking screenshots.": "설정된 창 제목 또는 정규식 플래그를 정적으로 확인할 수 없습니다. config.py에서 리터럴 제목과 정적 정규식 플래그를 지정한 뒤 연결하거나 스크린샷을 찍으세요.",
-  "The declared project configuration could not be resolved: {error}": "프로젝트에 선언된 구성을 확인할 수 없습니다: {error}"
+  "The declared project configuration could not be resolved: {error}": "프로젝트에 선언된 구성을 확인할 수 없습니다: {error}",
+  "Enter the game window title pattern (regex)": "게임 창 제목 패턴(정규식)을 입력하세요",
+  "Enter a non-empty window title pattern.": "비어 있지 않은 창 제목 패턴을 입력하세요.",
+  "For example: EndField|Unity": "예: EndField|Unity",
+  "Restart the executor to use the updated configuration module.": "업데이트된 구성 모듈을 사용하려면 실행기를 다시 시작하세요.",
+  "Refresh the task list before starting the executor.": "실행기를 시작하기 전에 작업 목록을 새로 고치세요."
 }

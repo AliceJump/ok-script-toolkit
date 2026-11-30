@@ -156,7 +156,6 @@
   "Delete '{name}'? This cannot be undone.": "¿Eliminar «{name}»? No se puede deshacer.",
   "Deleted: {name}": "Eliminado: {name}",
   "Effective value and where it comes from. Use the button to drop your override.": "Valor efectivo y su origen. Usa el botón para quitar tu anulación.",
-  "Enter game window title pattern (regex), or leave empty for all windows": "Introduce el patrón de título de la ventana (regex), o déjalo vacío para todas las ventanas",
   "Failed to add to template assets: {error}": "No se pudo añadir a recursos de plantillas: {error}",
   "Failed to delete: {name}": "No se pudo eliminar: {name}",
   "Deleted the record for {name}, but the temporary file is still at {path}.": "Se eliminó el registro de {name}, pero el archivo temporal sigue en {path}.",
@@ -188,7 +187,6 @@
   "noWorkspaceFolder": "No hay carpeta de espacio de trabajo abierta",
   "saveToAssetsCustomScripts": "scripts personalizados",
   "saveToAssetsStandaloneApp": "aplicación independiente",
-  "screenshotWindowPlaceholder": "p. ej. EndField|Unity",
   "uncategorized": "Sin categoría",
   "LabelEnum.py file path (relative to workspace root, leave empty to skip)": "Ruta del archivo LabelEnum.py (relativa a la raíz del espacio de trabajo; déjala vacía para omitir)",
   "Enum file path must be relative and stay within the workspace root.": "La ruta del archivo enum debe ser relativa y permanecer dentro de la raíz del espacio de trabajo.",
@@ -310,5 +308,10 @@
   "The position output {position} conflicts with the template output {template}. Choose different output paths.": "La salida de posiciones {position} entra en conflicto con la salida de plantillas {template}. Elige rutas de salida distintas.",
   "Main Split template folder could not be determined statically from config.py. Use a literal path or a supported static path expression.": "No se pudo determinar estáticamente la carpeta de plantillas Split del proyecto principal a partir de config.py. Usa una ruta literal o una expresión de ruta estática compatible.",
   "The configured window title or regex flags could not be determined statically. Use a literal title and static regex flags in config.py before connecting or taking screenshots.": "No se pudo determinar estáticamente el título de la ventana o las opciones de la expresión regular. Usa un título literal y opciones estáticas en config.py antes de conectar o capturar la pantalla.",
-  "The declared project configuration could not be resolved: {error}": "No se pudo resolver la configuración declarada del proyecto: {error}"
+  "The declared project configuration could not be resolved: {error}": "No se pudo resolver la configuración declarada del proyecto: {error}",
+  "Enter the game window title pattern (regex)": "Introduce el patrón del título de la ventana del juego (expresión regular)",
+  "Enter a non-empty window title pattern.": "Introduce un patrón de título de ventana que no esté vacío.",
+  "For example: EndField|Unity": "Por ejemplo: EndField|Unity",
+  "Restart the executor to use the updated configuration module.": "Reinicia el ejecutor para utilizar el módulo de configuración actualizado.",
+  "Refresh the task list before starting the executor.": "Actualiza la lista de tareas antes de iniciar el ejecutor."
 }
