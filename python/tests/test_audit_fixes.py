@@ -1,0 +1,238 @@
+# -*- coding: utf-8 -*-
+"""Python 侧审阅修复回归测试：覆盖参数保存与还原、元组任务解析、坏任务隔离、PO 解析与浮层截图目录隔离。"""
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from _test_tmp import make_tmp_tempdir
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+
+def _load_module(alias: str, filename: str):
+    spec = importlib.util.spec_from_file_location(alias, ROOT / filename)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[alias] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class AuditFixesTest(unittest.TestCase):
+    def test_override_save_patch_keeps_missing_disk_keys_protected_and_reverts_cleanly(self):
+        executor = _load_module("audit_run_executor", "run_executor.py")
+        with make_tmp_tempdir("ok-override-save") as tmp:
+            cfg_file = Path(tmp) / "DemoTask.json"
+
+            file_mod = types.ModuleType("ok.util.file")
+
+            def read_json_file(path):
+                p = Path(path)
+                if not p.is_file():
+                    return None
+                return json.loads(p.read_text(encoding="utf-8"))
+
+            file_mod.read_json_file = read_json_file
+
+            class FakeConfig(dict):
+                def __init__(self, config_file, defaults):
+                    super().__init__(defaults)
+                    self.config_file = str(config_file)
+                    self.default = dict(defaults)
+
+                def save_file(self):
+                    Path(self.config_file).write_text(
+                        json.dumps(dict(self), ensure_ascii=False), encoding="utf-8"
+                    )
+
+            cfg_mod = types.ModuleType("ok.util.config")
+            cfg_mod.Config = FakeConfig
+
+            class DemoTask:
+                pass
+
+            DemoTask.__module__ = "src.tasks.demo"
+            DemoTask.__name__ = "DemoTask"
+
+            with patch.dict(
+                sys.modules,
+                {
+                    "ok": types.ModuleType("ok"),
+                    "ok.util": types.ModuleType("ok.util"),
+                    "ok.util.file": file_mod,
+                    "ok.util.config": cfg_mod,
+                },
+            ):
+                executor.install_override_save_patch()
+                task = DemoTask()
+                task.default_config = {"count": 5, "last_run": 0}
+                task.config = FakeConfig(cfg_file, task.default_config)
+
+                # Apply override while DemoTask.json does not exist on disk yet.
+                executor._overrides = {"src.tasks.demo::DemoTask": {"count": 99}}
+                executor.apply_overrides_to(task)
+                self.assertEqual(task.config["count"], 99)
+
+                # First runtime save: count must NOT be written to disk, and must stay tracked.
+                dict.__setitem__(task.config, "last_run", 1)
+                task.config.save_file()
+                first_saved = json.loads(cfg_file.read_text(encoding="utf-8"))
+                self.assertNotIn("count", first_saved)
+                self.assertEqual(first_saved["last_run"], 1)
+                self.assertEqual(task.config["count"], 99)
+
+                # Second runtime save: count must STILL not leak into DemoTask.json.
+                dict.__setitem__(task.config, "last_run", 2)
+                task.config.save_file()
+                second_saved = json.loads(cfg_file.read_text(encoding="utf-8"))
+                self.assertNotIn("count", second_saved)
+                self.assertEqual(second_saved["last_run"], 2)
+                self.assertEqual(task.config["count"], 99)
+
+                # Clearing override restores initial baseline value (5) in memory immediately.
+                executor._overrides = {}
+                executor.apply_overrides_to(task)
+                self.assertEqual(task.config["count"], 5)
+                self.assertEqual(task.config["last_run"], 2)
+
+    def test_parse_config_tasks_supports_tuples_and_custom_main_config_module(self):
+        with make_tmp_tempdir("ok-parse-tasks") as tmp:
+            project = Path(tmp)
+            (project / "app").mkdir(parents=True)
+            (project / "main.py").write_text(
+                "from app.my_config import config\n", encoding="utf-8"
+            )
+            (project / "app" / "my_config.py").write_text(
+                "config = {\n"
+                "    'onetime_tasks': [\n"
+                "        ('src.tasks.alpha', 'AlphaTask'),\n"
+                "        ['src.tasks.beta', 'BetaTask'],\n"
+                "    ],\n"
+                "    'trigger_tasks': (\n"
+                "        ('src.tasks.auto', 'AutoPickTask'),\n"
+                "    ),\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "parse_config_tasks.py"), str(project)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            )
+            payload = json.loads(proc.stdout.strip().splitlines()[-1])
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["config_module"], "app.my_config")
+            self.assertEqual(
+                payload["onetime"],
+                [
+                    {"module": "src.tasks.alpha", "class": "AlphaTask", "kind": "onetime"},
+                    {"module": "src.tasks.beta", "class": "BetaTask", "kind": "onetime"},
+                ],
+            )
+            self.assertEqual(
+                payload["trigger"],
+                [{"module": "src.tasks.auto", "class": "AutoPickTask", "kind": "trigger"}],
+            )
+
+    def test_task_visibility_isolates_broken_tasks_without_aborting_healthy_ones(self):
+        vis = _load_module("audit_task_vis", "task_visibility.py")
+
+        class FakeTaskManager:
+            def __init__(self):
+                self.task_executor = object()
+                self.app = object()
+                self.scene = object()
+
+            def init_tasks(self, task_classes):
+                return []
+
+        class HealthyTask:
+            def after_init(self, executor=None, scene=None):
+                self.ready = True
+
+        def fake_init_class(module_name, class_name, **_kwargs):
+            if class_name == "BrokenTask":
+                raise RuntimeError("missing optional runtime dependency")
+            return HealthyTask()
+
+        tm_mod = types.ModuleType("ok.core.task_manager")
+        tm_mod.TaskManager = FakeTaskManager
+        clazz_mod = types.ModuleType("ok.util.clazz")
+        clazz_mod.init_class_by_name = fake_init_class
+
+        with patch.dict(
+            sys.modules,
+            {
+                "ok": types.ModuleType("ok"),
+                "ok.core": types.ModuleType("ok.core"),
+                "ok.core.task_manager": tm_mod,
+                "ok.util": types.ModuleType("ok.util"),
+                "ok.util.clazz": clazz_mod,
+            },
+        ):
+            vis.install_all_registered_tasks("zh_CN")
+            mgr = FakeTaskManager()
+            loaded = mgr.init_tasks([
+                ("src.tasks.bad", "BrokenTask"),
+                ("src.tasks.good", "HealthyTask"),
+            ])
+            self.assertEqual(len(loaded), 1)
+            self.assertTrue(getattr(loaded[0], "ready", False))
+            self.assertEqual(len(mgr.init_task_errors), 1)
+            self.assertEqual(mgr.init_task_errors[0][0], "src.tasks.bad::BrokenTask")
+            self.assertIn("missing optional runtime dependency", mgr.init_task_errors[0][1])
+
+    def test_load_po_catalog_skips_fuzzy_and_handles_plural_and_msgctxt(self):
+        probe = _load_module("audit_probe_schemas", "probe_task_schemas.py")
+        with make_tmp_tempdir("ok-po-catalog") as tmp:
+            po_dir = Path(tmp) / "i18n" / "en_US" / "LC_MESSAGES"
+            po_dir.mkdir(parents=True)
+            (po_dir / "ok.po").write_text(
+                '#, fuzzy\n'
+                'msgid "Draft Label"\n'
+                'msgstr "Wrong Draft"\n\n'
+                'msgctxt "menu"\n'
+                '"_sub"\n'
+                'msgid "Start"\n'
+                'msgstr "Launch"\n\n'
+                'msgid "Retry"\n'
+                'msgid_plural "Retries"\n'
+                '"_extra"\n'
+                'msgstr[0] "One Retry"\n'
+                'msgstr[1] "Many Retries"\n',
+                encoding="utf-8",
+            )
+            catalog = probe.load_po_catalog(tmp, "en_US")
+            # Fuzzy entry falls back to original msgid instead of unverified msgstr
+            self.assertEqual(catalog.get("Draft Label"), "Draft Label")
+            # msgctxt multiline does not pollute msgid
+            self.assertEqual(catalog.get("Start"), "Launch")
+            # msgid_plural multiline does not pollute singular msgid, and msgstr[0] is read
+            self.assertEqual(catalog.get("Retry"), "One Retry")
+
+    def test_connect_game_compiles_regex_title_only_when_flagged(self):
+        connect = _load_module("audit_connect_game", "connect_game.py")
+        compiled = connect._compile_title({"title": "^Endfield.*", "title_is_regex": True})
+        self.assertIsInstance(compiled, re.Pattern)
+        self.assertEqual(compiled.pattern, "^Endfield.*")
+
+        literal = connect._compile_title({"title": "Endfield (64-bit)", "title_is_regex": False})
+        self.assertIsInstance(literal, str)
+        self.assertEqual(literal, "Endfield (64-bit)")
+
+    def test_overlay_host_redirects_screenshots_folder_to_sandbox(self):
+        overlay_text = (ROOT / "overlay_host.py").read_text(encoding="utf-8")
+        self.assertIn('cfg["screenshots_folder"] = temp_screenshots_folder', overlay_text)
+
+
+if __name__ == "__main__":
+    unittest.main()

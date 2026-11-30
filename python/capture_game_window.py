@@ -26,6 +26,7 @@ or stale frames. It steals focus, so auto never falls back to it.
 
 import sys
 import os
+import re
 import json
 import importlib.util
 import threading
@@ -88,6 +89,48 @@ _wgc_session = None
 _log_timing('imports', _SCRIPT_STARTED)
 
 
+def _build_title_matcher(title, title_is_regex=None, *, has_exe_or_class=False):
+    """对齐 ok.util.window.find_hwnd 的 title 参数契约（str 精确相等，Pattern 正则搜索）。"""
+    if not title:
+        return None
+    if isinstance(title, re.Pattern):
+        return title
+    if title_is_regex is True or (title_is_regex is None and not has_exe_or_class):
+        return re.compile(str(title))
+    return str(title)
+
+
+def _apply_blur_areas(frame, blur_area):
+    """对齐 ok-script TemplateTab.save_template_screenshot 的归一化隐私遮罩（如遮挡右下角 UID）。"""
+    if frame is None or not blur_area or len(getattr(frame, 'shape', ())) < 2:
+        return frame
+    height, width = int(frame.shape[0]), int(frame.shape[1])
+    if height <= 0 or width <= 0:
+        return frame
+    out = frame.copy() if hasattr(frame, 'copy') else frame
+    areas = (
+        [blur_area]
+        if (isinstance(blur_area, (list, tuple)) and len(blur_area) == 4
+            and all(isinstance(v, (int, float)) for v in blur_area))
+        else blur_area
+    )
+    if not isinstance(areas, (list, tuple)):
+        return out
+    for rect in areas:
+        if not isinstance(rect, (list, tuple)) or len(rect) < 4:
+            continue
+        try:
+            x1 = max(0, min(width, int(round(float(rect[0]) * width))))
+            y1 = max(0, min(height, int(round(float(rect[1]) * height))))
+            x2 = max(0, min(width, int(round(float(rect[2]) * width))))
+            y2 = max(0, min(height, int(round(float(rect[3]) * height))))
+        except (TypeError, ValueError):
+            continue
+        if x2 > x1 and y2 > y1:
+            out[y1:y2, x1:x2] = 0
+    return out
+
+
 def _get_scaling_ratios(hwnd):
     """Return (monitor_scaling, window_scaling), same units ok-script uses.
 
@@ -119,10 +162,11 @@ def _get_scaling_ratios(hwnd):
 
 
 def load_screenshot_processor(project_dir):
-    """从项目的 config.py 动态加载 screenshot_processor 函数。
+    """从项目的 config.py 动态加载 blur_area 与 screenshot_processor。
 
     复用 probe_window_config 的路径解析逻辑定位 config.py，
-    先解析 main.py 的 import，再 fallback 到 src/config.py 或 config.py。
+    先解析 main.py 的 import，再 fallback 到 src/config.py 或 config.py；
+    处理顺序对齐 ok.ui.qt.tasks.TemplateTab.save_template_screenshot。
 
     返回 callable 或 None。
     """
@@ -150,10 +194,25 @@ def load_screenshot_processor(project_dir):
         spec = importlib.util.spec_from_file_location('project_config', config_path)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        processor = getattr(mod, 'config', {}).get('screenshot_processor')
-        if callable(processor):
+        cfg_dict = getattr(mod, 'config', {})
+        if not isinstance(cfg_dict, dict):
+            return None
+        processor = cfg_dict.get('screenshot_processor')
+        if not callable(processor):
+            processor = None
+        blur_area = cfg_dict.get('blur_area')
+        if processor is not None and not blur_area:
             print(f"Loaded screenshot_processor: {processor.__name__}")
             return processor
+        if blur_area:
+            def _combined_processor(frame):
+                out = _apply_blur_areas(frame, blur_area)
+                if processor is not None:
+                    out = processor(out.copy() if hasattr(out, 'copy') else out)
+                return out
+
+            print("Loaded blur_area" + (f" + {processor.__name__}" if processor else ""))
+            return _combined_processor
     except Exception as e:
         print(f"Failed to load screenshot_processor: {e}", file=sys.stderr)
     return None
@@ -393,7 +452,16 @@ def _capture_foreground(hwnd, width, height):
         clean_up_desktop_bitblt(_desktop_ctx)
 
 
-def capture(output_path, exe_names=None, hwnd_class=None, processor=None, method='auto'):
+def capture(
+    output_path,
+    exe_names=None,
+    hwnd_class=None,
+    processor=None,
+    method='auto',
+    title=None,
+    top_hwnd_class=None,
+    title_is_regex=None,
+):
     """Find game window and capture a single frame.
 
     Uses ok-script's find_hwnd for window discovery, then WGC (preferred,
@@ -402,13 +470,21 @@ def capture(output_path, exe_names=None, hwnd_class=None, processor=None, method
     Returns the output path on success, raises on failure.
     """
     started = time.perf_counter()
-    result = find_hwnd(None, exe_names or [], 0, 0, class_name=hwnd_class)
+    title_matcher = _build_title_matcher(
+        title,
+        title_is_regex,
+        has_exe_or_class=bool(exe_names or hwnd_class),
+    )
+    find_kwargs = {'class_name': hwnd_class}
+    if top_hwnd_class is not None:
+        find_kwargs['top_hwnd_class'] = top_hwnd_class
+    result = find_hwnd(title_matcher, exe_names or None, 0, 0, **find_kwargs)
     _log_timing('find_window', started)
-    title, hwnd = result[0], result[1]
+    found_title, hwnd = result[0], result[1]
     if not hwnd:
         raise RuntimeError("No matching window found")
 
-    print(f"Found: {title!r} (hwnd={hwnd})")
+    print(f"Found: {found_title!r} (hwnd={hwnd})")
 
     # Client area size (excludes title bar / borders)
     cl, ct, cr, cb = win32gui.GetClientRect(hwnd)
@@ -451,7 +527,7 @@ def capture(output_path, exe_names=None, hwnd_class=None, processor=None, method
     if len(frame.shape) == 3 and frame.shape[2] == 4:
         frame = frame[:, :, :3]
 
-    # 应用项目配置的 screenshot_processor（如遮挡 UID）
+    # 应用项目配置的 blur_area / screenshot_processor（如遮挡 UID）
     if processor:
         started = time.perf_counter()
         try:
@@ -476,6 +552,7 @@ def main():
     parser.add_argument("output_path", help="Output image path")
     parser.add_argument("--exe-names", nargs="+", default=None, help="Executable names to match")
     parser.add_argument("--hwnd-class", default=None, help="Window class name")
+    parser.add_argument("--top-hwnd-class", default=None, help="Top-level window class name")
     parser.add_argument("--config-json", default=None, help="JSON config string (legacy)")
     parser.add_argument("--config-file", default=None, help="Path to JSON config file")
     parser.add_argument("--project-dir", default=None, help="Project root dir (loads screenshot_processor from src/config.py)")
@@ -487,6 +564,9 @@ def main():
 
     exe_names = args.exe_names
     hwnd_class = args.hwnd_class
+    top_hwnd_class = args.top_hwnd_class
+    title = args.title_regex
+    title_is_regex = True if args.title_regex else None
 
     if args.config_file:
         try:
@@ -494,6 +574,10 @@ def main():
                 cfg = json.load(f)
             exe_names = exe_names or cfg.get("exe")
             hwnd_class = hwnd_class or cfg.get("hwnd_class")
+            top_hwnd_class = top_hwnd_class or cfg.get("top_hwnd_class")
+            if not title and cfg.get("title"):
+                title = cfg.get("title")
+                title_is_regex = cfg.get("title_is_regex")
         except Exception as exc:
             print(f"Invalid config file: {exc}", file=sys.stderr)
     elif args.config_json:
@@ -501,20 +585,33 @@ def main():
             cfg = json.loads(args.config_json)
             exe_names = exe_names or cfg.get("exe")
             hwnd_class = hwnd_class or cfg.get("hwnd_class")
+            top_hwnd_class = top_hwnd_class or cfg.get("top_hwnd_class")
+            if not title and cfg.get("title"):
+                title = cfg.get("title")
+                title_is_regex = cfg.get("title_is_regex")
         except json.JSONDecodeError as exc:
             print(f"Invalid config JSON: {exc}", file=sys.stderr)
 
-    # 从项目 config 加载 screenshot_processor
+    # 从项目 config 加载 blur_area / screenshot_processor
     processor = None
     if args.project_dir:
         started = time.perf_counter()
         processor = load_screenshot_processor(args.project_dir)
         _log_timing('load_project_config', started)
 
-    print(f"Searching: exe={exe_names}, class={hwnd_class}, method={args.method}")
+    print(f"Searching: exe={exe_names}, title={title!r}, class={hwnd_class}, top_class={top_hwnd_class}, method={args.method}")
 
     try:
-        capture(args.output_path, exe_names, hwnd_class, processor=processor, method=args.method)
+        capture(
+            args.output_path,
+            exe_names,
+            hwnd_class,
+            processor=processor,
+            method=args.method,
+            title=title,
+            top_hwnd_class=top_hwnd_class,
+            title_is_regex=title_is_regex,
+        )
     except Exception as exc:
         print(f"Capture failed: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -572,9 +669,17 @@ def warm_capture_session(project_dir, method='auto', load_project=True):
     from probe_window_config import probe_project_config
     config = probe_project_config(project_dir)
     # 没有明确目标时，不在后台猜测窗口或弹输入框。
-    if not config.get('ok') or not (config.get('exe') or config.get('hwnd_class')):
+    if not config.get('ok') or not (config.get('exe') or config.get('hwnd_class') or config.get('title')):
         return False
-    result = find_hwnd(None, config.get('exe') or [], 0, 0, class_name=config.get('hwnd_class'))
+    title_matcher = _build_title_matcher(
+        config.get('title'),
+        config.get('title_is_regex'),
+        has_exe_or_class=bool(config.get('exe') or config.get('hwnd_class')),
+    )
+    find_kwargs = {'class_name': config.get('hwnd_class')}
+    if config.get('top_hwnd_class') is not None:
+        find_kwargs['top_hwnd_class'] = config.get('top_hwnd_class')
+    result = find_hwnd(title_matcher, config.get('exe') or None, 0, 0, **find_kwargs)
     hwnd = result[1]
     if not hwnd or win32gui.IsIconic(hwnd):
         return False
@@ -614,8 +719,33 @@ def serve():
                 processor = load_screenshot_processor(project_dir) if project_dir else None
                 _log_timing('load_project_config', started)
                 config = request.get('window_config') or {}
-                capture(request['output_path'], config.get('exe'), config.get('hwnd_class'),
-                        processor=processor, method=request.get('method', 'auto'))
+                title = config.get('title')
+                title_is_regex = config.get('title_is_regex')
+                top_hwnd_class = config.get('top_hwnd_class')
+                # 兼容未携带 title_is_regex / top_hwnd_class 的旧宿主请求（如子仓 ScreenshotCapture）
+                if project_dir and (
+                    (title and title_is_regex is None) or top_hwnd_class is None
+                ):
+                    try:
+                        from probe_window_config import probe_project_config
+                        probed = probe_project_config(project_dir)
+                        if probed.get('ok'):
+                            if title and title_is_regex is None and probed.get('title') == title:
+                                title_is_regex = probed.get('title_is_regex')
+                            if top_hwnd_class is None and probed.get('top_hwnd_class'):
+                                top_hwnd_class = probed.get('top_hwnd_class')
+                    except Exception:
+                        pass
+                capture(
+                    request['output_path'],
+                    config.get('exe'),
+                    config.get('hwnd_class'),
+                    processor=processor,
+                    method=request.get('method', 'auto'),
+                    title=title,
+                    top_hwnd_class=top_hwnd_class,
+                    title_is_regex=title_is_regex,
+                )
                 if project_dir:
                     sources = _project_sources(project_dir)
                     project_warmed = True

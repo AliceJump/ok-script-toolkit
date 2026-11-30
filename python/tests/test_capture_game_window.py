@@ -1,9 +1,9 @@
-"""截图等待预算、自动回退与写入失败的回归测试，无需安装 ok 或连接游戏。"""
+"""截图等待预算、自动回退、窗口过滤与隐私遮罩的回归测试，无需安装 ok 或连接游戏。"""
 import importlib.util
 import io
 import json
+import re
 import sys
-import threading
 import time
 import types
 import unittest
@@ -73,6 +73,20 @@ class Frame:
         return self
 
 
+class MutableFrame:
+    def __init__(self, height=10, width=20):
+        self.shape = (height, width, 3)
+        self.zeroed_slices = []
+
+    def copy(self):
+        clone = MutableFrame(self.shape[0], self.shape[1])
+        clone.zeroed_slices = list(self.zeroed_slices)
+        return clone
+
+    def __setitem__(self, key, value):
+        self.zeroed_slices.append((key, value))
+
+
 class CaptureTest(unittest.TestCase):
     def setUp(self):
         capture._close_wgc_session()
@@ -81,6 +95,8 @@ class CaptureTest(unittest.TestCase):
         self.modules = patch.dict(sys.modules, dependencies)
         self.modules.start()
         self.addCleanup(self.modules.stop)
+        window.find_hwnd.reset_mock(return_value=('game', 123))
+        window.find_hwnd.return_value = ('game', 123)
         FakeWgc.instances = []
         FakeWgc.frame = None
         FakeWgc.connected_value = True
@@ -163,6 +179,43 @@ class CaptureTest(unittest.TestCase):
         foreground.assert_not_called()
         processor.assert_called_once_with(frame)
         cv2.imwrite.assert_called_once_with(self.output, processed)
+
+    def test_capture_forwards_title_regex_and_top_hwnd_class_to_find_hwnd(self):
+        FakeWgc.frame = Frame()
+        capture.capture(
+            self.output,
+            exe_names=None,
+            hwnd_class='UnityWndClass',
+            top_hwnd_class='LauncherShell',
+            title='^Endfield.*',
+            title_is_regex=True,
+        )
+        args, kwargs = window.find_hwnd.call_args
+        self.assertIsInstance(args[0], re.Pattern)
+        self.assertEqual(args[0].pattern, '^Endfield.*')
+        self.assertIsNone(args[1])
+        self.assertEqual(kwargs.get('class_name'), 'UnityWndClass')
+        self.assertEqual(kwargs.get('top_hwnd_class'), 'LauncherShell')
+
+        window.find_hwnd.reset_mock()
+        capture.capture(
+            self.output,
+            exe_names=['game.exe'],
+            title='Exact Game Title',
+            title_is_regex=False,
+        )
+        args2, _ = window.find_hwnd.call_args
+        self.assertEqual(args2[0], 'Exact Game Title')
+        self.assertEqual(args2[1], ['game.exe'])
+
+    def test_blur_area_masks_normalized_regions_like_template_tab(self):
+        frame = MutableFrame(height=100, width=200)
+        masked = capture._apply_blur_areas(frame, [[0.8, 0.9, 1.0, 1.0], [0.0, 0.0, 0.25, 0.1]])
+        self.assertEqual(len(masked.zeroed_slices), 2)
+        first_slice, first_val = masked.zeroed_slices[0]
+        self.assertEqual((first_slice[0].start, first_slice[0].stop), (90, 100))
+        self.assertEqual((first_slice[1].start, first_slice[1].stop), (160, 200))
+        self.assertEqual(first_val, 0)
 
     def test_explicit_wgc_keeps_a_larger_budget_and_never_falls_back(self):
         with patch.object(capture, '_capture_wgc', return_value=None) as first, \

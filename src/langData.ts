@@ -130,26 +130,35 @@ function unquoteAll(s: string): string {
   });
 }
 
-/** 解析 gettext PO 文本，返回非空 msgid 的条目（跳过头部元数据） */
+/** 解析 gettext PO 文本，返回非空且非 fuzzy 的条目（跳过头部元数据与失效项） */
 export function parsePo(text: string): PoEntry[] {
   const entries: PoEntry[] = [];
   let cur: PoEntry | null = null;
-  let section: 'msgid' | 'msgstr' | null = null;
+  let section: 'msgid' | 'msgstr' | 'msgctxt' | 'msgid_plural' | 'msgstr_plural' | null = null;
   let sawMsgid = false;
   let sawMsgstr = false;
+  let fuzzy = false;
 
   const flush = () => {
-    if (cur && sawMsgid && sawMsgstr && cur.msgid !== '') entries.push(cur);
+    if (!fuzzy && cur && sawMsgid && sawMsgstr && cur.msgid !== '') entries.push(cur);
     cur = null;
     section = null;
     sawMsgid = false;
     sawMsgstr = false;
+    fuzzy = false;
   };
 
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim();
-    if (line === '' || line.startsWith('#')) {
+    if (line === '') {
+      flush();
+      continue;
+    }
+    if (line.startsWith('#')) {
       if (cur && sawMsgid && sawMsgstr) flush();
+      if (line.startsWith('#,') && line.slice(2).split(',').some((flag) => flag.trim() === 'fuzzy')) {
+        fuzzy = true;
+      }
       continue;
     }
     let m = /^msgid\s+(.*)$/.exec(line);
@@ -161,7 +170,11 @@ export function parsePo(text: string): PoEntry[] {
       cur.msgid = unquoteAll(m[1]);
       continue;
     }
-    m = /^msgstr\s+(.*)$/.exec(line);
+    if (/^msgid_plural\s/.test(line)) {
+      section = 'msgid_plural';
+      continue;
+    }
+    m = /^msgstr(?:\[0\])?\s+(.*)$/.exec(line);
     if (m) {
       if (!cur) cur = { msgid: '', msgstr: '' };
       section = 'msgstr';
@@ -169,27 +182,27 @@ export function parsePo(text: string): PoEntry[] {
       cur.msgstr = unquoteAll(m[1]);
       continue;
     }
-    if (/^msgctxt\s/.test(line)) {
-      // 忽略 msgctxt，仅作为新条目边界
-      if (cur && sawMsgid && sawMsgstr) flush();
-      if (!cur) cur = { msgid: '', msgstr: '' };
-      section = 'msgid';
+    if (/^msgstr\[\d+\]\s/.test(line)) {
+      section = 'msgstr_plural';
       continue;
     }
-    // 多行字符串续行："..."（属于上一行 msgid/msgstr）
+    if (/^msgctxt\s/.test(line)) {
+      // 忽略 msgctxt 值，仅作为新条目边界并隔离其多行续行
+      if (cur && sawMsgid && sawMsgstr) flush();
+      if (!cur) cur = { msgid: '', msgstr: '' };
+      section = 'msgctxt';
+      continue;
+    }
+    // 多行字符串续行："..."（仅属于当前活动的 msgid 或 msgstr[0]/msgstr 段）
     if (line.startsWith('"')) {
       if (!cur) cur = { msgid: '', msgstr: '' };
       const v = unquoteAll(line);
       if (section === 'msgstr') cur.msgstr += v;
-      else {
-        cur.msgid += v;
-        section = 'msgid';
-      }
+      else if (section === 'msgid') cur.msgid += v;
       continue;
     }
-    // 其他关键字（msgid_plural 等）忽略
   }
-  if (cur && sawMsgid && sawMsgstr && cur.msgid !== '') entries.push(cur);
+  flush();
   return entries;
 }
 

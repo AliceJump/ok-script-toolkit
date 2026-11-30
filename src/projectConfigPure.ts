@@ -25,6 +25,14 @@ export interface ProjectTemplates {
   cocoAnnotations?: string;
 }
 
+/** `position` 一组：Rect / Point 发布到运行时数据的路径约定。 */
+export interface ProjectPosition {
+  /** Position JSON 输出文件，相对项目根 */
+  jsonPath?: string;
+  /** Python Position 输出目录，相对项目根 */
+  pythonDirectory?: string;
+}
+
 export interface ProjectConfig {
   labelEnum?: ProjectLabelEnum;
   executor?: {
@@ -34,6 +42,7 @@ export interface ProjectConfig {
     };
   };
   templates?: ProjectTemplates;
+  position?: ProjectPosition;
   i18n?: ProjectI18n;
   characters?: ProjectCharacters;
   effects?: ProjectEffects;
@@ -151,6 +160,12 @@ export function templatesOf(config: ProjectConfig): ProjectTemplates {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
 }
 
+/** `position` 一组（保证是对象）。 */
+export function positionOf(config: ProjectConfig): ProjectPosition {
+  const value = config.position;
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+}
+
 /** `i18n` 一组（保证是对象）。 */
 export function i18nOf(config: ProjectConfig): ProjectI18n {
   const value = config.i18n;
@@ -228,6 +243,24 @@ export function templatesDirectoryResolved(
 /** 只要值时的薄封装（绝大多数消费点用这个）。 */
 export function templatesDirectoryOf(config: ProjectConfig, ideValue: unknown, fallback: string): string {
   return templatesDirectoryResolved(config, ideValue, fallback).value;
+}
+
+/* ---------------- position 一组 ---------------- */
+
+/** Position JSON 输出文件路径，相对项目根。 */
+export function positionJsonPathResolved(config: ProjectConfig, ideValue: unknown, fallback: string): ResolvedSetting<string> {
+  return relPathResolved(ideValue, positionOf(config).jsonPath, fallback);
+}
+export function positionJsonPath(config: ProjectConfig, ideValue: unknown, fallback: string): string {
+  return positionJsonPathResolved(config, ideValue, fallback).value;
+}
+
+/** Python Position 输出目录，相对项目根。 */
+export function positionPythonDirectoryResolved(config: ProjectConfig, ideValue: unknown, fallback: string): ResolvedSetting<string> {
+  return relPathResolved(ideValue, positionOf(config).pythonDirectory, fallback);
+}
+export function positionPythonDirectory(config: ProjectConfig, ideValue: unknown, fallback: string): string {
+  return positionPythonDirectoryResolved(config, ideValue, fallback).value;
 }
 
 /* ---------------- i18n 一组 ---------------- */

@@ -23,8 +23,8 @@
 | ----- | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | --------------------------------------------- | ---------------------------------------------------------------------- |
 | **甲** | **① ② ④**                           | 枚举 3 项 + 模板目录 1 项 + i18n 4 项 + 角色 5 项 + 效果 1 项 + Position 发布路径 2 项                                                                                                        | **16**                 | 能被团队约定，也能被我覆盖；**不碰 `config.py`**              | `projectConfig.ts` 的 `xxxSetting()`；子仓 `OkScriptToolkitSettings.xxx()` |
 | **乙** | **② ③ ④** | `templates.cocoAnnotations` | **1** | 项目约定或 `config.py`；没有个人偏好层 | `cocoFeaturePath.ts` / 子仓 `core/CocoFeaturePath.kt` |
-| **丙** | **③**                               | `windows.{exe, title, hwnd_class, args}`                                                                                                              | **4**（另有 2 项是死字段，见 §9） | 只有 `config.py` 这一层；探不到时**交互式兜底**（让用户手输窗口标题正则） | `python/probe_window_config.py`                                        |
-| **丁** | **① ④**                             | `displayLocale` / `enableInlayHints` / `annotationKeybindings` / `enableTemplateGallery` / `okScriptProjectPath` / `okScriptPython` / `captureMethod` | **7**（任一端 6）           | 只属于**我这台机器 / 我个人**；**不碰项目文件**                 | `getConfiguration().get()`；子仓直接读 `SettingsState`                       |
+| **丙** | **③**                               | `windows.{exe, title, title_is_regex, hwnd_class, top_hwnd_class, args}`                                                                               | **6**（另有 1 项是死字段，见 §9） | 只有 `config.py` 这一层；探不到时**交互式兜底**（让用户手输窗口标题正则） | `python/probe_window_config.py`                                        |
+| **丁** | **① ④**                             | `displayLocale` / `enableInlayHints` / `annotationKeybindings` / `copyCoordsSpace` / `enableTemplateGallery` / `okScriptProjectPath` / `okScriptPython` / `captureMethod` | **8**（父仓 7 / 子仓 6）     | 只属于**我这台机器 / 我个人**；**不碰项目文件**                 | `getConfiguration().get()`；子仓直接读 `SettingsState`                       |
 | **戊** | 独立探测链（`okScriptProjectPath` → 自动探测） | 项目根解析                                                                                                                                                 | **2 条**                | "到哪儿去找这个项目"                                   | 父仓 `resolveProjectDir()`；子仓 `core/ProjectDirResolution.kt`             |
 | **己** | **② ④**                             | `executor.startupHooks.{before,after}ConfigImport`                                                                                                    | **2**                  | 约定文件 + 内置兜底；**没有 IDE 设置**，且**只由执行器读**（插件不读）   | `python/run_executor.py`                                               |
 
@@ -124,7 +124,7 @@
 | `positionJsonPath` | `position.jsonPath` | `src/scene/positions.json` |
 | `positionPythonDirectory` | `position.pythonDirectory` | `src/scene` |
 
-两项都走个人偏好 → 项目约定 → 默认值。发布配置显示当前来源，可修改或清除个人覆盖。留空恢复项目约定；写入前拒绝绝对路径、越界段、项目根目录本身及越界符号链接。Python 发布保护手写模块；已有自定义 JSON 目标需要明确覆盖确认。这两项不决定标注来源和 `self.pos` 索引来源。见 [位置资源契约](box-resources.md)。
+两项都走个人偏好 → 项目约定 → 默认值，并已纳入 `conventionSources()` 溯源与一键恢复登记表。发布配置显示当前来源，可修改或清除个人覆盖。留空恢复项目约定；写入前拒绝绝对路径、越界段、项目根目录本身及越界符号链接。Python 发布保护手写模块；已有自定义 JSON 目标需要明确覆盖确认。这两项不决定标注来源和 `self.pos` 索引来源。见 [位置资源契约](box-resources.md)。
 
 ### 2.6 只由执行器读的 `executor.startupHooks`
 
@@ -167,13 +167,13 @@
 
 ---
 
-## 4. 丙型 · ③：只有 `config.py` 这一层（窗口匹配，4 项）
+## 4. 丙型 · ③：只有 `config.py` 这一层（窗口匹配，6 项）
 
 **层组合 = ③**：**没有 ①（没有 IDE 设置）、没有 ②（约定文件里没有对应字段）**，  
 兜底也不是常量而是**交互式**的 —— 探不到可用配置时，让用户手输窗口标题正则。
 
-⚠️ 本节表格 7 个输出里，`coco_feature_json` **不是终点**，它是 §3（乙型）那条链的**中间层**；  
-`top_hwnd_class` / `capture_method` 是**没人读的死字段**（见 §9）。
+⚠️ 本节表格输出里，`coco_feature_json` **不是终点**，它是 §3（乙型）那条链的**中间层**；  
+`capture_method` 是未接线字段（见 §9）。
 
 **脚本**：`python/probe_window_config.py`（用 AST 安全解析，**不导入项目代码**）  
 **调用方**：父仓 `src/screenshotCapture.ts` 的 `probeWindowConfig()`、子仓 `core/ScreenshotCapture.kt`，  
@@ -191,10 +191,11 @@
 
 | 键                      | 这个配置是干什么的                           | 谁消费                                                                                                                                                              |
 | ---------------------- | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `exe`                  | 游戏进程名（可多个），用于**找游戏窗口**              | 父仓 / 子仓截图；`connect_game.py`                                                                                                                                      |
-| `title`                | 窗口标题**正则**                          | 同上                                                                                                                                                               |
+| `exe`                  | 游戏进程名（可多个），用于**找游戏窗口**              | 父仓 / 子仓截图；`capture_game_window.py`；`connect_game.py`                                                                                                             |
+| `title`                | 窗口标题（字面量或正则文本）                      | 同上                                                                                                                                                               |
+| `title_is_regex`       | 标识 `title` 是否来自 `re.compile(...)`   | `screenshotCapture.ts`、`capture_game_window.py`、`connect_game.py`（还原 `re.Pattern` 以对齐 `find_hwnd` 语义）                                                           |
 | `hwnd_class`           | 窗口类名                                | 同上                                                                                                                                                               |
-| `top_hwnd_class`       | **顶层**窗口类名（游戏被嵌在别的窗口里时用）            | ⚠️ 见 §9                                                                                                                                                          |
+| `top_hwnd_class`       | **顶层**窗口类名（游戏被嵌在别的窗口里时用）            | `screenshotCapture.ts`、`capture_game_window.py`、`connect_game.py`                                                                                                |
 | `args`（`windows.args`） | **游戏启动参数**（如 `-start=xxx_launcher`） | **只有 `connect_game.py`** —— 框架 `start_device()` 拼启动命令时只认全局配置 "Launch with DX11"，**没有读 `windows.args` 的入口**；项目以往靠 `main.py` 里的猴子补丁补这一步，而插件不走 `main.py`，所以必须自己读自己传 |
 | `capture_method`       | 项目声明的截图方式                           | ⚠️ 见 §9                                                                                                                                                          |
 | `coco_feature_json`    | **运行时模板库路径**                        | 作为 §3 那条链的**中间层**                                                                                                                                                |
@@ -212,18 +213,19 @@
 
 ---
 
-## 5. 丁型 · ① ④：只属于我这台机器（7 项，任一端 6）
+## 5. 丁型 · ① ④：只属于我这台机器（8 项，父仓 7 / 子仓 6）
 
 **层组合 = ① ④**：只读 IDE 设置，兜底是设置项自己的 `default`。  
 **既没有 ②（约定文件里没有对应字段）、也没有 ③（`config.py` 不管这些）** —— 这是刻意的，理由见"为什么"列。  
-下表 7 项里，`annotationKeybindings` 只在父仓、`enableTemplateGallery` 只在子仓  
-（见本节末尾的差异表），所以**任一端实际是 6 项**。
+下表 8 项里，`annotationKeybindings` 与 `copyCoordsSpace` 在父仓、`enableTemplateGallery` 在子仓  
+（见本节末尾的差异表）。
 
 | IDE 键                   | 这个配置是干什么的                                                                                                                                  | 为什么不该进链                        | 默认                                   |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------ | ------------------------------------ |
 | `displayLocale`         | **幽灵注释用哪种语言**；`auto` 跟随 IDE 显示语言                                                                                                           | 纯 UI 偏好                        | `auto`                               |
 | `enableInlayHints`      | **要不要显示幽灵注释**（语言值、效果描述的行内提示）                                                                                                               | 纯 UI 偏好                        | `true`                               |
-| `annotationKeybindings` | **标注编辑器的键位**（`drawBbox` / `copyCoords` / `deleteMode` / `undo` / `redo` / `copy` / `paste` / `deleteSelected` / `prevImage` / `nextImage`） | 纯 UI 偏好                        | 见 `package.json`                     |
+| `annotationKeybindings` | **标注编辑器的键位**（`drawBbox` / `copyCoords` / `deleteMode` / `undo` / `redo` / `copy` / `paste` / `deleteSelected` / `prevImage` / `nextImage` / `cycleMode`） | 纯 UI 偏好                        | 见 `package.json`                     |
+| `copyCoordsSpace`       | **复制归一化坐标时逗号后是否加空格**（`0.1, 0.2` vs `0.1,0.2`）                                                                                             | 个人代码排版偏好                       | `true`                               |
 | `enableTemplateGallery` | 模板素材面板的**画廊视图开关**                                                                                                                          | 纯 UI 偏好                        | `true`                               |
 | `okScriptProjectPath`   | **ok-script 项目根在哪**（含 `src/config.py` 的那个目录）                                                                                               | **机器相关**：同一份仓库在不同人机器上路径不同      | 空（自动探测）                              |
 | `okScriptPython`        | **用哪个 Python 跑任务 / 脚本**                                                                                                                    | **机器相关**                       | 空（优先目标项目 `.venv/Scripts/python.exe`） |
@@ -234,6 +236,7 @@
 | 键                       | 父仓  | 子仓  | 原因                                |
 | ----------------------- | --- | --- | --------------------------------- |
 | `annotationKeybindings` | ✅ 有 | ❌ 无 | 子仓用 IntelliJ **原生 keymap**，不该自造一套 |
+| `copyCoordsSpace`       | ✅ 有 | ❌ 无 | 父仓标注/临时截图复制坐标格式开关                 |
 | `enableTemplateGallery` | ❌ 无 | ✅ 有 | 父仓的模板画廊恒开                         |
 
 ---
@@ -318,21 +321,21 @@ characterProjectPath（走取值链）
 | JetBrains | ① `SettingsState` 字段 ② `KEY_*` 常量 ③ `personal(KEY_X)` 消费 ④ `OkScriptToolkitConfigurable` 的 `recordIfChanged` + UI + `reset()` ⑤ `ConventionPersonal` + `conventionSourceRows()` 登记表 ⑥ `OkScriptToolkitBundle*.properties` ×6                                 |
 
 守卫测试：父仓 `scripts/test_convention_sources.js`（对着 `package.json` 核对键名，  
-并反向检查"每个走 `ideSetting` 的键都在登记表里"）、子仓 `OverrideKeyParityTest`  
+并反向检查"每个走 `ideSetting`（含双参 `scope`）的键都在登记表里"）、子仓 `OverrideKeyParityTest`  
 （声明集 == 消费集 == 记账集，含键数量断言）。
 
 ---
 
 ## 9. 已知不一致与待定事项
 
-以下保留初次审计记录。第 4 项已实现：VS Code 和 JetBrains 的导出入口都把 `config.py` 的 `template_tab.label_enum_relative_path` 作为枚举路径后备；普通设置访问器和溯源面板不直接包含这一探测层。其他行是历史风险记录，不等同于本轮已复现的故障。
+以下保留初次审计记录。第 2、3、4 项均已在当前版本完成修复或接入：
 
-| # | 现象                                                                                                                                                                           | 性质   | 建议                                                                                                                                                                                                                                                                             |
+| # | 现象                                                                                                                                                                           | 性质   | 状态与建议                                                                                                                                                                                                                                                                         |
 | - | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | 1 | 探针提取了 `windows.capture_method`，但**两端都没有消费点**                                                                                                                                 | 死提取  | 要么把它接成 `captureMethod` 的一层，要么把提取删掉。**倾向删掉** —— 截图方式确实是机器相关的（见 §5），项目声明的那个值不该压过我这台机器的设置                                                                                                                                                                                         |
-| 2 | `player_id` 只出现在探针的 **docstring** 里（既没产出、也没消费）                                                                                                                               | 陈旧注释 | 改 docstring                                                                                                                                                                                                                                                                    |
-| 3 | `top_hwnd_class` 被父仓解析进 `WindowConfig`，但 `captureGameWindow` 组装的 `windowConfigJson` **只发 3 个键**（exe / title / hwnd_class），所以这个字段**没人读**                                      | 死字段  | 真正用到 `top_hwnd_class` 的是 `connect_game.py`，而它是**自己重新探一遍** `config.py` 的。要么把它也传下去，要么从 `WindowConfig` 里删掉                                                                                                                                                                        |
-| 4 | `labelEnum.path` 的 **③ 层没接**：`config.py` 的 `template_tab.label_enum_relative_path` 实测 **7 个项目里 4 个**声明了（ok-ap / ok-end-field / ok-gf2 / ok-neverness-to-everness），插件**完全不读** | 缺一层  | **这是唯一「本可以走满四层」的项** —— 它同时有 ①（`labelEnumPath` 设置）、②（`labelEnum.path`）、③（`template_tab.label_enum_relative_path`）和 ④（兜底）。要接的话注意这个值**两种写法都可能**：手写的是 `src/data/FeatureList`（斜杠），而框架自己的 `_normalize_label_enum_relative_path()` 会剥掉 `.py`、把 `/` 换成 `.` 再存盘（`src.data.FeatureList`） |
+| 2 | `player_id` 只出现在探针的 **docstring** 里（既没产出、也没消费）                                                                                                                               | 陈旧注释 | 已清理 `probe_window_config.py` docstring                                                                                                                                                                                                                                        |
+| 3 | `top_hwnd_class` 与 `title` 正则标记此前未传给 `capture_game_window.py`                                                                                                                | 已修复  | 父仓 `screenshotCapture.ts` 现已把 `top_hwnd_class` 与 `title_is_regex` 完整传给 `capture_game_window.py`，与 `connect_game.py` 窗口匹配语义对齐                                                                                                                                                  |
+| 4 | `labelEnum.path` 的 **③ 层**：`config.py` 的 `template_tab.label_enum_relative_path`                                                                                             | 已接入  | 两端导出入口均已把 `template_tab.label_enum_relative_path` 作为前两层缺席时的枚举路径后备（兼容斜杠与点号写法）                                                                                                                                                                                                  |
 | 5 | `config.py` 的 `template_tab.generate_label_enum`（框架自带默认 `False`，实测 4/7 项目写 `True`）也没读                                                                                        | 缺一层  | 语义与「`labelEnumPath` 留空 = 不生成」**重叠**。接的话要先想清楚「项目说生成、我说不生成」谁赢 —— 按既有优先级应该是**我赢**                                                                                                                                                                                                 |
 | 6 | 读约定文件用哪个根：**模板与角色不一致**                                                                                                                                                       | 待统一  | `templatesDirectory(projectDir?)` 接可选根（模板数据可能来自另一个仓库）；`characters*Setting()` 一律读当前工作区。两种解释都能自圆其说，见 [`docs/project-config.md`](project-config.md) 的「未决事项」                                                                                                                       |
 | 7 | `featureAliases` 有两套历史机制并存（`state` 默认留空 + `featureAliasesTouched`，以及 `overriddenKeys`）                                                                                       | 历史包袱 | 改它时别混淆                                                                                                                                                                                                                                                                         |

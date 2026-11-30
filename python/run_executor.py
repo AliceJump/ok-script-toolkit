@@ -70,12 +70,13 @@ stdout 标记行（宿主按行扫描）:
 执行器的写入只落沙箱，项目侧文件保持原样。
 
 `devices.json` 是连接信息的特例：工具箱的 connect_game.py 把连接结果写在
-`<项目>/configs/devices.json`（`folder=` 硬指定，不受 config_folder 影响），
+`<项目>/<config_folder>/devices.json`（`folder=` 硬指定，不受 config_folder 影响），
 而执行器需要读到同一个窗口。故启动时把它**拷进沙箱**做桥接；此后执行器对它的
 写入只落沙箱，项目侧文件保持原样。
 """
 import argparse
 import ast
+import copy
 import functools
 import importlib
 import inspect
@@ -118,6 +119,7 @@ _last_state = None
 
 # 挂在任务 config 对象上的标记（见 apply_overrides_to / install_override_save_patch）
 OVERRIDDEN_KEYS_ATTR = "_toolkit_overridden_keys"
+BASELINE_VALUES_ATTR = "_toolkit_baseline_values"
 SAVING_ATTR = "_toolkit_saving_config"
 
 # _disk_config_value 的哨兵：磁盘上没有这个键（区别于「值就是 None」）
@@ -175,6 +177,7 @@ def copy_account_file_once(source: str, target: str) -> None:
                 raise
     finally:
         os.unlink(temporary)
+
 
 def apply_config_sandbox(config: dict) -> str:
     """把 ok 框架的配置读写改道到沙箱目录，避免污染目标项目的 configs/。
@@ -625,11 +628,34 @@ def install_trigger_persistence_patch() -> None:
     TriggerTask.disable = disable
     TriggerTask._toolkit_memory_only_enabled = True
 
+
+def _restore_unoverridden_key(task, config, key: str, baselines) -> None:
+    """把刚取消覆盖的键还原为磁盘当前值；磁盘尚未落键时回退首次覆盖前基线或默认值。"""
+    had_baseline = isinstance(baselines, dict) and key in baselines
+    baseline_value = baselines.pop(key, _MISSING) if isinstance(baselines, dict) else _MISSING
+    if key not in config:
+        return
+    disk_value = _disk_config_value(config, key)
+    if disk_value is not _MISSING:
+        dict.__setitem__(config, key, disk_value)
+        return
+    if had_baseline:
+        dict.__setitem__(config, key, copy.deepcopy(baseline_value))
+        return
+    default_map = getattr(config, "default", None)
+    if isinstance(default_map, dict) and key in default_map:
+        dict.__setitem__(config, key, copy.deepcopy(default_map[key]))
+        return
+    task_defaults = getattr(task, "default_config", None)
+    if isinstance(task_defaults, dict) and key in task_defaults:
+        dict.__setitem__(config, key, copy.deepcopy(task_defaults[key]))
+
+
 def apply_overrides_to(task) -> None:
     """把插件侧覆盖应用到任务内存配置上（只改内存，绝不落盘）。
 
-    同时维护「哪些键是被覆盖的」这一信息（挂在 config 对象上），供
-    install_override_save_patch() 在保存时把它们还原成磁盘值。
+    同时维护「哪些键是被覆盖的」以及「首次覆盖前的内存基线」（挂在 config 对象上），供
+    install_override_save_patch() 在保存时还原磁盘当前值，并在取消覆盖时即时回退。
 
     落盘语义（2026-09-22 与用户对齐后的结论）：各 ok 项目任务在运行期写 config
     的实践全部是「把配置更正为有效值」（如 ok-end-field DeliveryTask 修正失效地点、
@@ -642,15 +668,13 @@ def apply_overrides_to(task) -> None:
     overrides = overrides if isinstance(overrides, dict) else {}
 
     overridden = getattr(config, OVERRIDDEN_KEYS_ATTR, None)
+    baselines = getattr(config, BASELINE_VALUES_ATTR, None)
 
-    # 本次不再覆盖的键：还原成磁盘原值（以前只能等执行器重启才恢复）
+    # 本次不再覆盖的键：还原成磁盘原值或首次覆盖前基线（无需重启执行器即恢复）
     if overridden:
         for key in [k for k in overridden if k not in overrides]:
             overridden.discard(key)
-            if key in config:
-                disk_value = _disk_config_value(config, key)
-                if disk_value is not _MISSING:
-                    dict.__setitem__(config, key, disk_value)
+            _restore_unoverridden_key(task, config, key, baselines)
 
     if not overrides:
         return
@@ -661,6 +685,12 @@ def apply_overrides_to(task) -> None:
             setattr(config, OVERRIDDEN_KEYS_ATTR, overridden)
         except Exception:  # noqa: BLE001 — 挂不上标记就退化成「只改内存」
             overridden = None
+    if baselines is None and overridden is not None:
+        baselines = {}
+        try:
+            setattr(config, BASELINE_VALUES_ATTR, baselines)
+        except Exception:  # noqa: BLE001
+            baselines = None
 
     applied = []
     missing = []
@@ -668,6 +698,8 @@ def apply_overrides_to(task) -> None:
         if key not in config:
             missing.append(key)
             continue
+        if overridden is not None and key not in overridden and isinstance(baselines, dict):
+            baselines[key] = copy.deepcopy(config[key])
         dict.__setitem__(config, key, value)
         if overridden is not None:
             overridden.add(key)
@@ -710,8 +742,9 @@ def install_override_save_patch() -> bool:
     做法
     ----
     写盘前把被覆盖的键换成**磁盘当前值**（不是加载时的旧值，免得把任务自己写过的
-    值回退），写完立刻换回内存里的覆盖值。磁盘上本来就没有这个键时，先从 payload
-    里摘掉，写完再放回。
+    值回退），写完立刻换回内存里的覆盖值。磁盘上本来就没有这个键时，先从写盘字典
+    里摘掉，写完再把覆盖值放回内存，并**继续保留在 overridden 集合中**，防止后续
+    第二次 `save_file()` 把覆盖值漏写进沙箱。
 
     用 `dict.__setitem__`/`dict.__delitem__` 是必须的：走 `Config.__setitem__` 会
     再次触发 `save_file()`，直接无限递归。
@@ -734,26 +767,22 @@ def install_override_save_patch() -> bool:
             return original_save_file(self)
 
         restore = {}
-        removed = set()
         try:
             setattr(self, SAVING_ATTR, True)
             for key in list(overridden):
                 if key not in self:
+                    overridden.discard(key)
                     continue
                 restore[key] = self[key]
                 disk_value = _disk_config_value(self, key)
                 if disk_value is _MISSING:
                     dict.__delitem__(self, key)
-                    removed.add(key)
                 else:
                     dict.__setitem__(self, key, disk_value)
             return original_save_file(self)
         finally:
             for key, value in restore.items():
                 dict.__setitem__(self, key, value)
-            for key in removed:
-                # 内存里本来就没有这个键，摘掉就别再放回
-                overridden.discard(key)
             setattr(self, SAVING_ATTR, False)
 
     Config.save_file = save_file
@@ -906,8 +935,7 @@ def _apply_params(executor, argument: str) -> None:
     """整体替换参数覆盖表，并即时应用到已加载的任务实例。
 
     宿主每次推送的是**全量**覆盖表，所以这里做替换而不是合并 —— 合并会让用户清掉的
-    覆盖值一直留着。注意已注入过、本次被移除的 key 会保持上次的值直到执行器重启
-    （重新读盘需要 task.load_config()，运行期调用风险大于收益）。
+    覆盖值一直留着；本次被移除的覆盖键会即时还原为沙箱磁盘值或首次覆盖前基线。
     """
     global _overrides
     if not argument:

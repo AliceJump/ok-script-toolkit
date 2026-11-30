@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""连接游戏窗口：按项目 windows 配置搜索窗口，并写入 configs/devices.json 的
+"""连接游戏窗口：按项目 windows 配置搜索窗口，并写入 <config_folder>/devices.json 的
 selected_exe / selected_hwnd / pc_full_path（DeviceManager 启动时原生优先选中该窗口，
 见 hwnd_window.py 的 find_hwnd(selected_hwnd=...)；窗口失效时自动回退普通搜索）。
 
@@ -25,8 +25,11 @@ pc_full_path 记录的游戏（与 StartController.start_device 同源），然�
 """
 import json
 import os
+import re
 import sys
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 sys.stdout.reconfigure(encoding="utf-8")
 sys.stderr.reconfigure(encoding="utf-8")
@@ -50,6 +53,17 @@ def _plain(value):
     if isinstance(value, str) and value.startswith("<"):
         return None
     return value
+
+
+def _compile_title(win: dict):
+    """还原 windows.title：若原配置为 re.compile(...)，恢复为正则对象供 find_hwnd 匹配。"""
+    raw_title = _plain(win.get("title")) if isinstance(win.get("title"), str) else None
+    if raw_title and bool(win.get("title_is_regex")):
+        try:
+            return re.compile(raw_title)
+        except re.error:
+            return raw_title
+    return raw_title
 
 
 def _extract_start_timeout(config_path):
@@ -88,15 +102,28 @@ def main():
     os.chdir(project_dir)
 
     # 项目窗口匹配配置（AST 解析 config.py，不导入项目代码）
-    from probe_window_config import _extract_config_dict_keys, _resolve_config_path
+    from project_runtime import detect_config_folder
+    from probe_window_config import (
+        _config_path_to_module,
+        _extract_config_dict_keys,
+        _resolve_config_path,
+    )
 
     config_path = _resolve_config_path(project_dir)
+    config_module = _config_path_to_module(project_dir, config_path)
+    config_folder = detect_config_folder(project_dir, config_module)
+    devices_folder = (
+        config_folder
+        if os.path.isabs(config_folder)
+        else os.path.join(project_dir, config_folder)
+    )
+
     win = _extract_config_dict_keys(config_path) if config_path else {}
     exe = win.get("exe")
     if isinstance(exe, str):
         exe = [exe]
     exe_names = [e for e in (exe or []) if _plain(e)]
-    title = _plain(win.get("title")) if isinstance(win.get("title"), str) else None
+    title = _compile_title(win)
     hwnd_class = _plain(win.get("hwnd_class")) if isinstance(win.get("hwnd_class"), str) else None
     top_hwnd_class = _plain(win.get("top_hwnd_class")) if isinstance(win.get("top_hwnd_class"), str) else None
 
@@ -115,7 +142,7 @@ def main():
 
     from ok.util.config import Config
 
-    devices = Config("devices", DEVICES_DEFAULTS, folder=os.path.join(project_dir, "configs"))
+    devices = Config("devices", DEVICES_DEFAULTS, folder=devices_folder)
 
     if disconnect:
         devices["selected_hwnd"] = 0
@@ -145,7 +172,7 @@ def main():
 
         exe_path = devices.get("pc_full_path")
         if not exe_path or str(exe_path).lower() == "none" or not os.path.isfile(str(exe_path)):
-            _emit_error("游戏未运行，且没有可用的游戏路径（configs/devices.json 的 pc_full_path）。"
+            _emit_error(f"游戏未运行，且没有可用的游戏路径（{config_folder}/devices.json 的 pc_full_path）。"
                         "请先手动运行一次游戏并连接，或在该文件中填写游戏完整路径。")
         if not execute(str(exe_path), arguments=launch_args or None,
                        start_method=WINDOWS_START_METHOD_START):

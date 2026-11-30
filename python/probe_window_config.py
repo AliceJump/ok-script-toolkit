@@ -10,8 +10,9 @@
 
 用法: python probe_window_config.py <project_dir>
 输出(最后一行 JSON):
-  {"ok": true, "config_path": "...", "exe_names": [...], "title": "...",
-   "player_id": N, "hwnd_class": "...", "coco_feature_json": "assets/coco_annotations.json"}
+  {"ok": true, "config_path": "...", "exe": [...], "title": "...",
+   "title_is_regex": false, "hwnd_class": "...", "top_hwnd_class": "...",
+   "coco_feature_json": "assets/coco_annotations.json"}
 """
 import ast
 import json
@@ -104,6 +105,24 @@ def _resolve_config_path(project_dir):
     return None
 
 
+def _config_path_to_module(project_dir, config_path):
+    """将项目内的 config.py 文件路径转为可 import 的点分模块名（如 src.config）。"""
+    if not config_path:
+        return None
+    try:
+        rel = os.path.relpath(os.path.abspath(config_path), os.path.abspath(project_dir))
+    except ValueError:
+        return None
+    if os.path.basename(rel) == "__init__.py":
+        rel = os.path.dirname(rel)
+    else:
+        rel = os.path.splitext(rel)[0]
+    parts = [part for part in rel.replace("\\", "/").split("/") if part and part != "."]
+    if not parts or any(not part.isidentifier() for part in parts):
+        return None
+    return ".".join(parts)
+
+
 def _find_config_dict(tree):
     """找到顶层 `config = {...}` 字典节点；找不到返回 None。
 
@@ -124,6 +143,18 @@ def _find_config_dict(tree):
     return None
 
 
+def _is_regex_compile_call(node):
+    """判断 AST 节点是否为静态可解析的 `re.compile("...")` 调用。"""
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "compile"
+        and bool(node.args)
+        and isinstance(node.args[0], ast.Constant)
+        and isinstance(node.args[0].value, str)
+    )
+
+
 def _extract_sub_dict(config_dict, name, allowed_keys):
     """从 config dict 里取出 `name` 子字典中 [allowed_keys] 覆盖的那些键。"""
     if not config_dict:
@@ -134,6 +165,8 @@ def _extract_sub_dict(config_dict, name, allowed_keys):
             for sub_key, sub_value in zip(value.keys, value.values):
                 if isinstance(sub_key, ast.Constant) and sub_key.value in allowed_keys:
                     result[sub_key.value] = _extract_value(sub_value)
+                    if name == "windows" and sub_key.value == "title" and isinstance(result.get("title"), str):
+                        result["title_is_regex"] = _is_regex_compile_call(sub_value)
             return result
     return {}
 
@@ -292,6 +325,8 @@ def probe_project_config(project_dir):
     template_tab = _extract_sub_dict(config_dict, "template_tab", TEMPLATE_TAB_SUB_KEYS)
 
     window_config = {k: _clean(v) for k, v in window_config.items()}
+    if window_config.get("title") is None:
+        window_config.pop("title_is_regex", None)
     coco_feature_json = _clean(template_matching.get("coco_feature_json"))
     label_enum_relative_path = _clean(template_tab.get("label_enum_relative_path"))
     template_folder, template_folder_declared, template_folder_resolved = _template_folder_state(config_dict)

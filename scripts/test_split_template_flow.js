@@ -554,6 +554,8 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
   fs.mkdirSync(packedPages, { recursive: true });
   fs.mkdirSync(defaultSplit, { recursive: true });
   await withFixtureCleanup(async () => {
+    // POSIX VFS traverses intermediate symlinks before '..'; Win32 collapses '..' lexically before reparse evaluation.
+    if (process.platform === 'win32') return;
     try {
       fs.symlinkSync(packedPages, packedImages, 'dir');
       // Keep .. in the link contents: path.join would erase the dependency before the OS follows it.

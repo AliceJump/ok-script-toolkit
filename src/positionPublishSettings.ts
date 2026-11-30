@@ -5,8 +5,10 @@ import {
   ideSetting,
   loadProjectConfig,
   normalizeRelPath,
+  positionJsonPathResolved,
+  positionOf,
+  positionPythonDirectoryResolved,
   resolveProjectDir,
-  resolveSetting,
   setIdeSetting,
 } from './projectConfig';
 import { isPathInsideRoot } from './saveToAssetsPure';
@@ -23,23 +25,10 @@ export interface PositionPublishTargetSetting {
   projectValue?: string;
 }
 
-interface ProjectPositionConvention {
-  jsonPath?: string;
-  pythonDirectory?: string;
-}
-
 const TARGET_SPECS = {
   json: { key: 'positionJsonPath' as const, field: 'jsonPath' as const, fallback: DEFAULT_POSITION_JSON },
   python: { key: 'positionPythonDirectory' as const, field: 'pythonDirectory' as const, fallback: DEFAULT_POSITION_PY_DIR },
 };
-
-function projectConvention(kind: PositionPublishTargetKind, projectRoot: string): string | undefined {
-  const config = loadProjectConfig(projectRoot) as ReturnType<typeof loadProjectConfig> & {
-    position?: ProjectPositionConvention;
-  };
-  const value = config.position?.[TARGET_SPECS[kind].field];
-  return normalizeRelPath(value);
-}
 
 /**
  * Resolve Position targets through the repository-wide convention chain:
@@ -52,9 +41,13 @@ export function positionPublishTargetSetting(
 ): PositionPublishTargetSetting {
   const spec = TARGET_SPECS[kind];
   const root = projectRoot || resolveProjectDir() || folderUri.fsPath;
-  const personalValue = normalizeRelPath(ideSetting<string>(spec.key, folderUri));
-  const projectValue = projectConvention(kind, root);
-  const resolved = resolveSetting(personalValue, projectValue, spec.fallback);
+  const config = loadProjectConfig(root);
+  const personalRaw = ideSetting<string>(spec.key, folderUri);
+  const personalValue = normalizeRelPath(personalRaw);
+  const projectValue = normalizeRelPath(positionOf(config)[spec.field]);
+  const resolved = kind === 'json'
+    ? positionJsonPathResolved(config, personalRaw, spec.fallback)
+    : positionPythonDirectoryResolved(config, personalRaw, spec.fallback);
   const source: PositionPublishTargetSource = resolved.layer === 'personal'
     ? 'Personal'
     : resolved.layer === 'project'

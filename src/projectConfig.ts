@@ -32,6 +32,8 @@ import {
   normalizeLabelEnumFile,
   normalizeRelPath,
   parseProjectConfig,
+  positionJsonPath,
+  positionPythonDirectory,
   templatesDirectoryOf,
   templatesOf,
 } from './projectConfigPure';
@@ -65,6 +67,10 @@ export const DEFAULT_LABEL_ENUM_PATH = '';
  * 真正求值在 `labelEnumNameSetting(filePath)` 里。
  */
 export const DEFAULT_LABEL_ENUM_NAME = '';
+
+/** Position 发布路径的内置兜底（与 `positionPublishStore` 同值）。 */
+export const DEFAULT_POSITION_JSON_PATH = 'src/scene/positions.json';
+export const DEFAULT_POSITION_PYTHON_DIRECTORY = 'src/scene';
 
 /* ---------------- i18n / characters / effects 三组的兜底 ---------------- */
 
@@ -236,6 +242,24 @@ export function templatesDirectory(projectDir?: string): string {
     loadProjectConfig(projectDir),
     ideSetting<string>('okTemplatesDirectory'),
     DEFAULT_TEMPLATES_DIRECTORY,
+  );
+}
+
+/** Position JSON 输出文件路径，相对项目根（绑定工作区文件夹作用域）。 */
+export function positionJsonPathSetting(scope?: vscode.Uri, projectDir?: string): string {
+  return positionJsonPath(
+    loadProjectConfig(projectDir),
+    ideSetting<string>('positionJsonPath', scope),
+    DEFAULT_POSITION_JSON_PATH,
+  );
+}
+
+/** Position Python 输出目录，相对项目根（绑定工作区文件夹作用域）。 */
+export function positionPythonDirectorySetting(scope?: vscode.Uri, projectDir?: string): string {
+  return positionPythonDirectory(
+    loadProjectConfig(projectDir),
+    ideSetting<string>('positionPythonDirectory', scope),
+    DEFAULT_POSITION_PYTHON_DIRECTORY,
   );
 }
 

@@ -4,7 +4,12 @@
 ok-script's TaskManager normally drops tasks whose supported_languages does
 not contain the active UI locale. A development launcher needs to inspect and
 run those tasks as well, while still passing the selected locale to the app.
+
+Each task is initialized inside its own try/except block so a single broken
+task records its error on ``task_manager.init_task_errors`` instead of
+aborting the entire schema probe or executor session.
 """
+import sys
 
 
 def install_all_registered_tasks(locale=None):
@@ -26,12 +31,25 @@ def install_all_registered_tasks(locale=None):
 
     def init_tasks(self, task_classes):
         tasks = []
-        for module_name, class_name in task_classes:
-            task = init_class_by_name(
-                module_name, class_name, executor=self.task_executor, app=self.app
-            )
-            task.after_init(executor=self.task_executor, scene=self.scene)
-            tasks.append(task)
+        errors = getattr(self, "init_task_errors", None)
+        if not isinstance(errors, list):
+            errors = []
+            self.init_task_errors = errors
+        for entry in task_classes or ():
+            if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+                continue
+            module_name, class_name = entry[0], entry[1]
+            task_key = f"{module_name}::{class_name}"
+            try:
+                task = init_class_by_name(
+                    module_name, class_name, executor=self.task_executor, app=self.app
+                )
+                task.after_init(executor=self.task_executor, scene=self.scene)
+                tasks.append(task)
+            except Exception as exc:  # noqa: BLE001 — isolate broken task
+                err_msg = f"{type(exc).__name__}: {exc}"
+                errors.append((task_key, err_msg))
+                sys.stderr.write(f"[toolkit] task init failed ({task_key}): {err_msg}\n")
         return tasks
 
     init_tasks._toolkit_all_tasks = True

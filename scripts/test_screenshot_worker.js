@@ -30,6 +30,8 @@ rl.on('line', line => {
     const reply = JSON.stringify({ capture_response: r.id, restart: true }) + '\\n';
     const tailCode = 'setTimeout(() => process.stdout.write(' + JSON.stringify(reply) + '), 30)';
     const tail = require('child_process').spawn(process.execPath, ['-e', tailCode], {
+      detached: true,
+      windowsHide: true,
       stdio: ['ignore', 'inherit', 'ignore'],
     });
     tail.unref();

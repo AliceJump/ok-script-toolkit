@@ -24,6 +24,7 @@ export function setCaptureLogger(logger: (message: string) => void): void {
 export interface WindowConfig {
   exe?: string[];
   title?: string;
+  title_is_regex?: boolean;
   hwnd_class?: string;
   top_hwnd_class?: string;
   /**
@@ -49,6 +50,7 @@ interface ProbeWindowConfigResult {
   config_path?: string;
   exe?: string[];
   title?: string;
+  title_is_regex?: boolean;
   hwnd_class?: string;
   top_hwnd_class?: string;
   coco_feature_json?: string | null;
@@ -61,7 +63,11 @@ interface ProbeWindowConfigResult {
 function windowConfigFromProbe(parsed: ProbeWindowConfigResult | undefined): WindowConfig | undefined {
   if (!parsed?.ok) return undefined;
   return {
-    exe: parsed.exe, title: parsed.title, hwnd_class: parsed.hwnd_class, top_hwnd_class: parsed.top_hwnd_class,
+    exe: parsed.exe,
+    title: parsed.title,
+    title_is_regex: parsed.title_is_regex,
+    hwnd_class: parsed.hwnd_class,
+    top_hwnd_class: parsed.top_hwnd_class,
     cocoFeatureJson: parsed.coco_feature_json ?? undefined,
     templateFolder: parsed.template_folder,
     templateFolderDeclared: parsed.template_folder_declared === true,
@@ -169,17 +175,22 @@ export async function captureGameWindow(outputPath: string, methodOverride?: str
   }
 
   let titleRegex: string | undefined;
+  let titleIsRegex = false;
   let exeNames: string[] | undefined;
   let hwndClass: string | undefined;
+  let topHwndClass: string | undefined;
 
   if (windowConfig && (windowConfig.exe || windowConfig.title || windowConfig.hwnd_class)) {
     exeNames = windowConfig.exe;
     titleRegex = windowConfig.title;
+    titleIsRegex = windowConfig.title_is_regex === true;
     hwndClass = windowConfig.hwnd_class;
+    topHwndClass = windowConfig.top_hwnd_class;
     const desc = [
       exeNames ? `exe: ${exeNames.join(', ')}` : '',
       titleRegex ? `title: ${titleRegex}` : '',
       hwndClass ? `class: ${hwndClass}` : '',
+      topHwndClass ? `top_class: ${topHwndClass}` : '',
     ].filter(Boolean).join(' | ');
     void vscode.window.showInformationMessage(tr('Auto-detected window config: {config}', { config: desc }));
   } else {
@@ -188,12 +199,19 @@ export async function captureGameWindow(outputPath: string, methodOverride?: str
       placeHolder: tr('screenshotWindowPlaceholder'),
     });
     if (titleRegex === undefined) return { ok: false, reason: 'cancelled' };
+    titleIsRegex = Boolean(titleRegex);
   }
 
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
 
-  const windowConfigJson = (exeNames || hwndClass || titleRegex)
-    ? JSON.stringify({ exe: exeNames, title: titleRegex, hwnd_class: hwndClass })
+  const windowConfigJson = (exeNames || hwndClass || topHwndClass || titleRegex)
+    ? JSON.stringify({
+      exe: exeNames,
+      title: titleRegex,
+      title_is_regex: titleRegex ? titleIsRegex : undefined,
+      hwnd_class: hwndClass,
+      top_hwnd_class: topHwndClass,
+    })
     : undefined;
 
   return runCaptureScript(captureScript, outputPath, titleRegex, windowConfigJson, pythonPath, projectDir || undefined, methodOverride);
@@ -213,7 +231,9 @@ function runCaptureScript(
     || 'auto';
   const worker = getCaptureWorker(pythonPath, scriptPath, projectDir);
   const started = Date.now();
-  const windowConfig = configJson ? JSON.parse(configJson) : { title: titlePattern };
+  const windowConfig = configJson
+    ? JSON.parse(configJson)
+    : { title: titlePattern, title_is_regex: Boolean(titlePattern) };
   return worker.capture(outputPath, windowConfig, method).then((): CaptureOutcome => {
     captureLogger(`[capture] request_ms=${Date.now() - started}`);
     if (!fs.existsSync(outputPath)) {

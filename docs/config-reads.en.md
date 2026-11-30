@@ -21,8 +21,8 @@
 |---|---|---|---|---|---|
 | **A** | **① ② ④** | Enum 3 + template directory 1 + i18n 4 + characters 5 + effects 1 + Position publication paths 2 | **16** | Team conventions plus personal overrides; no `config.py` in ordinary accessors | `projectConfig.ts` `xxxSetting()`; child `OkScriptToolkitSettings.xxx()` |
 | **B** | **② ③ ④** | `templates.cocoAnnotations` | **1** | Project convention or `config.py`; no personal preferences | `cocoFeaturePath.ts` / child `core/CocoFeaturePath.kt` |
-| **C** | **③** | `windows.{exe, title, hwnd_class, args}` | **4**, plus 2 unused fields (§9) | `config.py` only; interactive title-regex fallback | `python/probe_window_config.py` |
-| **D** | **① ④** | `displayLocale` / `enableInlayHints` / `annotationKeybindings` / `enableTemplateGallery` / `okScriptProjectPath` / `okScriptPython` / `captureMethod` | **7**, 6 per host | Personal/machine preferences; no project files | `getConfiguration().get()`; child `SettingsState` |
+| **C** | **③** | `windows.{exe, title, title_is_regex, hwnd_class, top_hwnd_class, args}` | **6**, plus 1 unused field (§9) | `config.py` only; interactive title-regex fallback | `python/probe_window_config.py` |
+| **D** | **① ④** | `displayLocale` / `enableInlayHints` / `annotationKeybindings` / `copyCoordsSpace` / `enableTemplateGallery` / `okScriptProjectPath` / `okScriptPython` / `captureMethod` | **8** (parent 7, child 6) | Personal/machine preferences; no project files | `getConfiguration().get()`; child `SettingsState` |
 | **E** | Independent discovery (`okScriptProjectPath` → detection) | Project root resolution | **2 paths** | Where to find the project | Parent `resolveProjectDir()`; child `core/ProjectDirResolution.kt` |
 | **F** | **② ④** | `executor.startupHooks.{before,after}ConfigImport` | **2** | Convention + built-in fallback; no IDE setting; executor only | `python/run_executor.py` |
 
@@ -106,7 +106,7 @@ Parsed data maps effect ID → description/category, both from that file. Adding
 | `positionJsonPath` | `position.jsonPath` | `src/scene/positions.json` |
 | `positionPythonDirectory` | `position.pythonDirectory` | `src/scene` |
 
-Both use personal preference → project convention → default. Publishing settings show the source and allow changing or clearing overrides. Empty input resets the override; absolute paths, traversal, the project root itself, and symlink escapes are rejected before writes. Python publication protects handwritten modules; existing custom JSON targets require explicit overwrite confirmation. These fields do not decide the authoring source or `self.pos` indexing. See [Position Resource Contract](box-resources.en.md).
+Both use personal preference → project convention → default and are registered in `conventionSources()` for provenance inspection and one-click reset. Publishing settings show the source and allow changing or clearing overrides. Empty input resets the override; absolute paths, traversal, the project root itself, and symlink escapes are rejected before writes. Python publication protects handwritten modules; existing custom JSON targets require explicit overwrite confirmation. These fields do not decide the authoring source or `self.pos` indexing. See [Position Resource Contract](box-resources.en.md).
 
 ### 2.6 Executor-Only `executor.startupHooks`
 
@@ -144,11 +144,11 @@ No personal preference layer or provenance-panel entry: these describe project f
 
 ---
 
-## 4. Type C · ③: `config.py` Only (Window Matching, 4 Settings)
+## 4. Type C · ③: `config.py` Only (Window Matching, 6 Settings)
 
 No IDE/convention layers. Unavailable usable configuration falls back **interactively** to a window-title regex.
 
-Of the seven outputs below, `coco_feature_json` is an **intermediate layer** in type B, not a terminal setting; `top_hwnd_class` / `capture_method` have unused consumers described in §9.
+Of the outputs below, `coco_feature_json` is an **intermediate layer** in type B, not a terminal setting; `capture_method` is an unwired field described in §9.
 
 **Script:** `python/probe_window_config.py`, safe AST parsing **without importing project code**. Callers: parent `src/screenshotCapture.ts` `probeWindowConfig()`, child `core/ScreenshotCapture.kt`, and Python `connect_game.py` / `capture_game_window.py` importing probe helpers. Child `core/OkProjectDataService` uses the same probe for template paths; the instance probe is on `ScreenshotCapture`, while `detectPythonPath` / `detectProjectDir` belong to the service itself.
 
@@ -158,10 +158,11 @@ Window and template matching share a probe because each Python process costs rou
 
 | Key | Purpose | Consumer |
 |---|---|---|
-| `exe` | Game process names for window discovery | Both screenshot hosts; `connect_game.py` |
-| `title` | Window-title regex | Same |
+| `exe` | Game process names for window discovery | Both screenshot hosts; `capture_game_window.py`; `connect_game.py` |
+| `title` | Window title (literal or regex pattern text) | Same |
+| `title_is_regex` | Whether `title` came from `re.compile(...)` | `screenshotCapture.ts`, `capture_game_window.py`, `connect_game.py` (restores `re.Pattern` for `find_hwnd`) |
 | `hwnd_class` | Window class | Same |
-| `top_hwnd_class` | Top-level class for embedded windows | See §9 |
+| `top_hwnd_class` | Top-level class for embedded windows | `screenshotCapture.ts`, `capture_game_window.py`, `connect_game.py` |
 | `args` (`windows.args`) | Game startup arguments such as `-start=xxx_launcher` | `connect_game.py` only; framework `start_device()` uses Launch with DX11, not `windows.args`. Projects formerly patched this in `main.py`, which the plugin does not execute, so it reads/passes arguments itself |
 | `capture_method` | Project-declared capture backend | See §9 |
 | `coco_feature_json` | Runtime template path | Intermediate layer in §3 |
@@ -176,15 +177,16 @@ Window and template matching share a probe because each Python process costs rou
 
 ---
 
-## 5. Type D · ① ④: Personal/Machine Settings (7 Total, 6 per Host)
+## 5. Type D · ① ④: Personal/Machine Settings (8 Total: Parent 7, Child 6)
 
-IDE settings plus their own defaults only; neither conventions nor `config.py` participate. `annotationKeybindings` exists only in the parent; `enableTemplateGallery` only in the child.
+IDE settings plus their own defaults only; neither conventions nor `config.py` participate. `annotationKeybindings` and `copyCoordsSpace` exist only in the parent; `enableTemplateGallery` only in the child.
 
 | IDE key | Purpose | Why outside project resolution | Default |
 |---|---|---|---|
 | `displayLocale` | Inlay language; `auto` follows IDE | UI preference | `auto` |
 | `enableInlayHints` | Inline language values/effect descriptions | UI preference | `true` |
-| `annotationKeybindings` | `drawBbox` / `copyCoords` / `deleteMode` / `undo` / `redo` / `copy` / `paste` / `deleteSelected` / `prevImage` / `nextImage` | UI preference | See `package.json` |
+| `annotationKeybindings` | `drawBbox` / `copyCoords` / `deleteMode` / `undo` / `redo` / `copy` / `paste` / `deleteSelected` / `prevImage` / `nextImage` / `cycleMode` | UI preference | See `package.json` |
+| `copyCoordsSpace` | Add space after commas when copying normalized coordinates (`0.1, 0.2` vs `0.1,0.2`) | Personal formatting preference | `true` |
 | `enableTemplateGallery` | Template asset gallery view | UI preference | `true` |
 | `okScriptProjectPath` | Root containing project `src/config.py` | Machine paths differ | Empty, auto-discovery |
 | `okScriptPython` | Python for tasks/scripts | Machine-specific | Empty; prefer target `.venv/Scripts/python.exe` |
@@ -195,6 +197,7 @@ IDE settings plus their own defaults only; neither conventions nor `config.py` p
 | Key | Parent | Child | Reason |
 |---|---|---|---|
 | `annotationKeybindings` | ✅ | ❌ | Child uses native IntelliJ keymap |
+| `copyCoordsSpace` | ✅ | ❌ | Parent coordinate-copy formatting toggle |
 | `enableTemplateGallery` | ❌ | ✅ | Parent gallery is always enabled |
 
 ---
@@ -261,20 +264,20 @@ Check all eight before modifying configuration reads; violations fail silently.
 | VS Code | ① `package.json` configuration ② six `package.nls*.json` files ③ pure `xxxResolved()` with `{value, layer}` ④ `xxxSetting()` using `ideSetting()` ⑤ provenance registry ⑥ six `l10n/bundle.l10n*.json` files |
 | JetBrains | ① `SettingsState` field ② `KEY_*` constant ③ `personal(KEY_X)` ④ configurable `recordIfChanged` + UI + `reset()` ⑤ `ConventionPersonal` + registry ⑥ six `OkScriptToolkitBundle*.properties` files |
 
-Guards: parent `scripts/test_convention_sources.js` checks `package.json` keys and every `ideSetting` consumer; child `OverrideKeyParityTest` enforces declaration = consumption = change-tracking sets, including counts.
+Guards: parent `scripts/test_convention_sources.js` checks `package.json` keys and every `ideSetting` consumer (including 2-arg scoped calls); child `OverrideKeyParityTest` enforces declaration = consumption = change-tracking sets, including counts.
 
 ---
 
 ## 9. Known Inconsistencies and Open Questions
 
-These retain the initial audit record. Item 4 is implemented in both export entry points; ordinary accessors/provenance do not directly include that probe layer. Other rows record historical risks, not failures reproduced in this pass.
+These retain the initial audit record. Items 2, 3, and 4 are resolved in the current version:
 
-| # | Observation | Kind | Recommendation |
+| # | Observation | Kind | Status & Recommendation |
 |---|---|---|---|
 | 1 | Probe extracts `windows.capture_method` with no host consumers | Unused extraction | Connect it or remove extraction; prefer removal because capture method is machine-specific (§5) |
-| 2 | `player_id` exists only in probe docstring | Stale comment | Update docstring |
-| 3 | Parent parses `top_hwnd_class`, but capture JSON sends only exe/title/hwnd_class | Unused field | `connect_game.py` probes it independently; pass it through or remove from `WindowConfig` |
-| 4 | Initial audit lacked the `labelEnum.path` project-fact layer; 4/7 projects declared it | Former missing layer | All four sources can participate at export. Support slash `src/data/FeatureList` and framework-normalized dotted `src.data.FeatureList` (framework strips `.py` and converts `/` to `.`) |
+| 2 | `player_id` existed only in probe docstring | Stale comment | Removed stale docstring entry in `probe_window_config.py` |
+| 3 | `top_hwnd_class` and `title` regex flag were previously omitted from `capture_game_window.py` | Fixed | Parent `screenshotCapture.ts` now forwards `top_hwnd_class` and `title_is_regex` to `capture_game_window.py`, matching `connect_game.py` window matching |
+| 4 | `labelEnum.path` project-fact layer (`template_tab.label_enum_relative_path`) | Wired | Both hosts probe `template_tab.label_enum_relative_path` as export fallback when personal/convention layers are empty |
 | 5 | `template_tab.generate_label_enum` is not consumed (framework default False; 4/7 projects True) | Missing layer | Overlaps empty path = no generation. Decide precedence before wiring; existing policy gives personal choice priority |
 | 6 | Template and character roots differ for convention reads | Unresolved | Templates accept an optional root; characters read current workspace. Clarify semantics first; see [project convention design](project-config.en.md) |
 | 7 | Historical `featureAliasesTouched` plus `overriddenKeys` mechanisms coexist | Legacy | Do not confuse them when changing aliases |

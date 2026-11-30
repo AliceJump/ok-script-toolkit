@@ -18,8 +18,11 @@ import sys
 import tempfile
 from enum import Enum
 
-import project_store
-from project_runtime import detect_config_folder, load_account_store_module, resolve_run_dir
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import project_store  # noqa: E402
+from project_runtime import detect_config_folder, load_account_store_module, resolve_run_dir  # noqa: E402
+from probe_window_config import _config_path_to_module, _resolve_config_path  # noqa: E402
 
 sys.stdout.reconfigure(encoding="utf-8")
 sys.stderr.reconfigure(encoding="utf-8")
@@ -51,7 +54,7 @@ def _po_string(fragment):
 
 
 def load_po_catalog(project_dir, locale, po_directory="i18n", domain="ok"):
-    """直接读取目标项目 PO，返回 msgid -> msgstr；空译文回退 msgid。"""
+    """直接读取目标项目 PO，返回 msgid -> msgstr；跳过 fuzzy，空译文回退 msgid。"""
     po_root = po_directory if os.path.isabs(po_directory) else os.path.join(project_dir, po_directory)
     file_path = os.path.join(po_root, locale, "LC_MESSAGES", f"{domain}.po")
     if not os.path.isfile(file_path):
@@ -60,14 +63,16 @@ def load_po_catalog(project_dir, locale, po_directory="i18n", domain="ok"):
     msgid = None
     msgstr = None
     section = None
+    is_fuzzy = False
 
     def flush():
-        nonlocal msgid, msgstr, section
+        nonlocal msgid, msgstr, section, is_fuzzy
         if msgid:
-            catalog[msgid] = msgstr or msgid
+            catalog[msgid] = (msgstr or msgid) if not is_fuzzy else msgid
         msgid = None
         msgstr = None
         section = None
+        is_fuzzy = False
 
     with open(file_path, encoding="utf-8") as stream:
         for raw in stream:
@@ -75,7 +80,19 @@ def load_po_catalog(project_dir, locale, po_directory="i18n", domain="ok"):
             if not line:
                 flush()
                 continue
+            if line.startswith("#,"):
+                if msgid is not None and section in ("msgstr", "msgstr_plural"):
+                    flush()
+                flags = [flag.strip() for flag in line[2:].split(",")]
+                if "fuzzy" in flags:
+                    is_fuzzy = True
+                continue
             if line.startswith("#"):
+                continue
+            if line.startswith("msgctxt "):
+                if msgid is not None:
+                    flush()
+                section = "msgctxt"
                 continue
             if line.startswith("msgid "):
                 if msgid is not None:
@@ -84,9 +101,19 @@ def load_po_catalog(project_dir, locale, po_directory="i18n", domain="ok"):
                 msgstr = ""
                 section = "msgid"
                 continue
+            if line.startswith("msgid_plural "):
+                section = "msgid_plural"
+                continue
             if line.startswith("msgstr "):
                 msgstr = _po_string(line[7:])
                 section = "msgstr"
+                continue
+            if line.startswith("msgstr[0] "):
+                msgstr = _po_string(line[10:])
+                section = "msgstr"
+                continue
+            if line.startswith("msgstr["):
+                section = "msgstr_plural"
                 continue
             if line.startswith('"'):
                 value = _po_string(line)
@@ -688,6 +715,12 @@ def force_headless(cfg):
     return cfg
 
 
+def _import_project_config(project_dir):
+    config_path = _resolve_config_path(project_dir)
+    module_name = _config_path_to_module(project_dir, config_path)
+    return importlib.import_module(module_name).config, module_name
+
+
 def main():
     global _ACTIVE_TEMP_DIR
     if len(sys.argv) < 2:
@@ -701,11 +734,18 @@ def main():
     sys.path.insert(0, project_dir)
     os.chdir(project_dir)
 
+    config_path = _resolve_config_path(project_dir)
+    config_module_name = _config_path_to_module(project_dir, config_path)
+
     temp_dir = tempfile.TemporaryDirectory(prefix="ok-script-toolkit-probe-")
     _ACTIVE_TEMP_DIR = temp_dir
-    source_config_folder = detect_config_folder(project_dir)
+    source_config_folder = detect_config_folder(project_dir, config_module_name)
     temp_config_folder = os.path.join(temp_dir.name, "configs")
-    source_config_path = os.path.join(project_dir, source_config_folder)
+    source_config_path = (
+        source_config_folder
+        if os.path.isabs(source_config_folder)
+        else os.path.join(project_dir, source_config_folder)
+    )
     if os.path.isdir(source_config_path):
         shutil.copytree(source_config_path, temp_config_folder, dirs_exist_ok=True)
 
@@ -715,9 +755,10 @@ def main():
     from ok.util.config import Config
 
     original_get_relative_path = ok_file.get_relative_path
+    redirected_names = {"configs", os.path.normcase(str(source_config_folder))}
 
     def sandboxed_get_relative_path(*files):
-        if files and os.path.normcase(str(files[0])) == "configs":
+        if files and os.path.normcase(str(files[0])) in redirected_names:
             return os.path.normpath(os.path.join(temp_config_folder, *files[1:]))
         return original_get_relative_path(*files)
 
@@ -727,10 +768,7 @@ def main():
     ok_config.get_relative_path = sandboxed_get_relative_path
     Config.config_folder = temp_config_folder
 
-    try:
-        from src.config import config
-    except Exception:
-        from config import config
+    config, _ = _import_project_config(project_dir)
 
     from ok import OK
     from task_visibility import install_all_registered_tasks
@@ -767,6 +805,14 @@ def main():
 
         schemas = {}
         broken = []
+        for failed_key, err_msg in getattr(getattr(ok, "task_manager", None), "init_task_errors", ()) or ():
+            broken.append({"task": failed_key, "error": err_msg})
+            schemas[failed_key] = {
+                "fields": [],
+                "broken": True,
+                "error": err_msg,
+                "locale": locale,
+            }
         for task_key, cls_name, task_kind, task in tasks:
             try:
                 default_config = dict(getattr(task, "default_config", {}) or {})
@@ -834,7 +880,7 @@ def main():
 
         result = json.dumps({
             "ok": True,
-            "total": len(tasks),
+            "total": len(tasks) + len(getattr(getattr(ok, "task_manager", None), "init_task_errors", ()) or ()),
             "broken": broken,
             "schemas": schemas,
             "globalConfigGroups": global_groups,

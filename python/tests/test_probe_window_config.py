@@ -273,8 +273,8 @@ for expression in ('b"assets/templates"', 'b"\\xff"', '17', 'True', '["templates
     check(result.get("exe") == ["game.exe"] and result.get("title") == "game" and result.get("coco_feature_json") == "assets/coco.json",
           f"非法模板目录类型不能破坏窗口与 COCO JSON 输出：{expression}")
 
-# ── 3. windows 提取没有回归 ─────────────────────────────────────────
-print("\nwindows 提取（回归）")
+# ── 3. windows 提取与正则标题识别 ────────────────────────────────────
+print("\nwindows 提取与正则标题识别（回归）")
 
 both = probe(
     'config = {\n'
@@ -284,7 +284,16 @@ both = probe(
 )
 check(both.get("exe") == ["a.exe", "b.exe"], "exe 列表照旧提取")
 check(both.get("title") == "^Game", "title 照旧提取")
+check(both.get("title_is_regex") is False, "纯字符串 title 标记 title_is_regex=False（按字面量匹配）")
 check("coco_feature_json" in both, "同一份 config 里两组键**一次调用**都取到（共用一个探针的理由）")
+
+regex_title = probe(
+    'import re\n'
+    'config = {"windows": {"title": re.compile(r"^Endfield.*"), "top_hwnd_class": "LauncherWnd"}}\n'
+)
+check(regex_title.get("title") == "^Endfield.*", "re.compile 提取正则文本")
+check(regex_title.get("title_is_regex") is True, "re.compile 标记 title_is_regex=True（避免降级为相等匹配）")
+check(regex_title.get("top_hwnd_class") == "LauncherWnd", "top_hwnd_class 正常提取")
 
 whitelist = probe('config = {"windows": {"exe": ["a.exe"], "unknown_key": 1}}\n')
 check(whitelist.get("unknown_key") is None, "windows 下不在白名单里的键仍然被丢掉（与改动前一致）")
@@ -295,11 +304,19 @@ check(nested.get("title") == "nested", "config 写在分支里时的 ast.walk �
 no_config = probe('config = {"windows": {}}\n', at="nothing/here.py")
 check(no_config.get("ok") is False, "找不到 config.py 时 ok=false（插件据此走兜底，不报错）")
 
-# ── 4. 找不到 config.py 时的路径解析 ────────────────────────────────
-print("\n找不到 config.py")
+# ── 4. 找不到 config.py 与模块路径转换 ───────────────────────────────
+print("\n找不到 config.py 与模块路径转换")
 
 empty_dir = make_tmp_dir("ok-probe-empty")
 check(mod._resolve_config_path(empty_dir) is None, "目录里没有 config.py 时返回 None（不抛异常）")
+check(
+    mod._config_path_to_module("/proj", "/proj/app/custom_cfg.py") == "app.custom_cfg",
+    "自定义路径正确反推模块名 app.custom_cfg",
+)
+check(
+    mod._config_path_to_module("/proj", "/proj/src/config.py") == "src.config",
+    "标准路径正确反推模块名 src.config",
+)
 
 print("\n" + ("失败 %d 项" % len(failures) if failures else "全部通过"))
 sys.exit(1 if failures else 0)

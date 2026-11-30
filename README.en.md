@@ -83,8 +83,8 @@ When editing Python code, the extension automatically detects ok-script-specific
 - **Template panel**: Open via the sidebar icon or `Ctrl+Alt+T` shortcut (requires focus on a Python editor). Displays all workspace templates in a thumbnail grid with real-time name search and filtering.
 - **Quick insert**: Click a card to insert `fL.<template_name>` at the editor cursor, double-click to copy to clipboard, or use **View Original** to open the source. VS Code template and box galleries use a shared 500 ms card double-click window; clicks beyond that window are independent single clicks. The insert, copy and source buttons act immediately.
 - **Template code hints**: Type `fL.` or `FeatureList.` to complete template names with size info. Hover shows thumbnail preview, dimensions, and source info.
-- You can also open a larger grid view in the editor area via the command **ok-script Toolkit: Open Template Panel in Editor**.
-- Supports both sidebar (template panel and template asset views) and large editor window browsing modes.
+- You can also open a larger grid view in the editor area via the command **ok-script Toolkit: Open Resource Preview in Editor**.
+- Supports both sidebar (resource preview and annotation management views) and large editor window browsing modes.
 - **Split template export**: publishing Template resources offers **Split templates (recommended)** alongside the existing packed COCO format. Split writes one PNG per template into `assets/templates` or `ok_tasks/assets/templates`, with reference dimensions and coordinates encoded in the filename, matching ok-script's Split format. Original screenshots and authoring COCO remain available for editing and source navigation. See [Template export and original-image navigation](docs/template-export.en.md).
 - **Swap annotations**: in the template assets panel (annotation manager), the **⇄** button at the bottom-right of a thumbnail card swaps that image's whole annotation set with another image in the same list — the fix for "annotated the wrong image / images are in the wrong order". The target is picked from thumbnails (template names are mostly numeric, so names alone are not enough). When the two images differ in size, box coordinates are **scaled proportionally** and the confirmation dialog spells out both sizes. The swap is written in one go and **cannot be undone**, so it always asks before saving.
 
@@ -128,6 +128,7 @@ Details:
 </p>
 
 - Automatically parses all one-time tasks and trigger tasks from the target project's `src/config.py` / `config.py`, generating complete parameter configuration forms.
+- Development mode preserves all registered framework tasks, including tasks hidden in the project UI or not declaring support for the current locale; injects the selected `displayLocale` into the executor before launch.
 - Supports multiple parameter types: boolean, number, text, multiline text, dropdown, multi-select, list, cascading dropdown, and structured condition sequences.
 - Task names, descriptions, parameter names, and option labels are automatically read from the target project's i18n translations; supports recursively collapsible sub-task configuration trees.
 - **Single persistent executor**: Only one process per project — after connecting to the game once, the ok-script framework's native `TaskExecutor` polls all enabled trigger tasks in rotation, enabling multi-trigger task chained polling (the old per-task launch would narrow the trigger task list to a single task).
@@ -142,7 +143,11 @@ Details:
 
 ### Character Skill Management
 
-Run the command **ok-script Toolkit: Open Character Skill Management Panel** to open the character database overview in the editor area:
+<p align="center">
+  <a href="screenshots/character-manager.gif"><img src="screenshots/character-manager.gif" alt="Character skill management: filter, edit, and data diagnostics" width="900"></a>
+</p>
+
+Run the command **ok-script Toolkit: Open Character & Skill Manager** to open the character database overview in the editor area:
 
 - **Filter & View**: Filter characters by star rating, element, profession, skill type, enhancement group, and diagnostic status. View basic info, multi-language names, skill descriptions, multipliers, stagger, cooldown, and SP data.
 - **Skill & Enhancement Group Management**: Add, modify, and delete custom skills; configure enhancement groups for any skill with base effects, trigger conditions, and output effects, all selected by category from the effect definitions.
@@ -154,7 +159,7 @@ Run the command **ok-script Toolkit: Open Character Skill Management Panel** to 
 ### Multi-language Support
 
 - The extension UI (notifications, output channel, hover, template panel, task launcher, toolbox, and character skill management panel) supports Simplified Chinese, Traditional Chinese, English, Japanese, Korean, and Spanish, defaulting to the VS Code display language.
-- The sidebar is split into three independent activity bar containers: **ok-script Toolbox** (toolbox + task launcher), **ok-script Templates** (template panel + template assets), and **ok-script Temp Shots**.
+- The sidebar is split into three independent activity bar containers: **ok-script Tools** (Console), **ok-script Resources** (Resource Preview + Annotation Management), and **ok-script Temp Shots**.
 - Language data in code hints always uses the target project's own locale and original protocol values, unaffected by the plugin UI language.
 
 > [!NOTE]
@@ -177,7 +182,7 @@ Reads from the current workspace by default:
 | `src/data/effects.py` | Skill effect ID data source (`EffectType` enum + `EFFECT_DESCRIPTIONS` Chinese descriptions) |
 | `assets/lang/effect_names.json` | Localized effect names for the character skill management panel; falls back to effect descriptions and raw IDs when missing |
 
-About PO data: Only loads domains within the `okScriptToolkit.poDomains` whitelist (default `ocr`, excluding UI strings like `ok.po`). `msgid` (e.g., `借 款 金 额`, `体力.*`) serves as the key, `msgstr` as the corresponding language's `string` value. `msgid` values containing spaces automatically generate space-stripped copies (e.g., `借款金额`). This data is used for OCR function `match` parameter hints, not as a `self.lang` module.
+About PO data: Only loads domains within the `okScriptToolkit.poDomains` whitelist (default `ocr`, excluding UI strings like `ok.po`), automatically skipping unverified `#, fuzzy` entries. `msgid` (e.g., `借 款 金 额`, `体力.*`) serves as the key, `msgstr` as the corresponding language's `string` value. `msgid` values containing spaces automatically generate space-stripped copies (e.g., `借款金额`). This data is used for OCR function `match` parameter hints, not as a `self.lang` module.
 
 After saving JSON (including effect names), COCO annotations, PNG, or `effects.py`, the extension auto-refreshes — no project restart needed.
 
@@ -193,11 +198,13 @@ See [DEVELOPMENT.en.md](DEVELOPMENT.en.md) for project structure, JetBrains vers
 | `okScriptToolkit.poDirectory` | `i18n` | gettext PO directory (relative to workspace root), scanned by `<locale>/LC_MESSAGES/*.po` |
 | `okScriptToolkit.enablePoData` | `true` | Enable gettext PO data source, merged with lang JSON |
 | `okScriptToolkit.poDomains` | `["ocr"]` | PO domain whitelist to load (default: only `ocr`, excluding UI strings like `ok.po`) |
-| `okScriptToolkit.displayLocale` | `auto` | Language for ghost hints; `auto` follows VS Code UI language |
+| `okScriptToolkit.displayLocale` | `auto` | Language for ghost hints, task names, and executor runtime; `auto` follows VS Code UI language |
 | `okScriptToolkit.enableInlayHints` | `true` | Enable ghost hints |
-| `okScriptToolkit.featureAliases` | `["fL", "FeatureList"]` | Template alias list; aliases are used for template completion and hover detection |
-| `okScriptToolkit.labelEnumPath` | empty | Path of the generated `LabelEnum.py` (relative to workspace root, with or without `.py`); empty follows the project convention. Maps to `labelEnum.path` |
+| `okScriptToolkit.featureAliases` | `["fL", "FeatureList", "Labels"]` | Template alias list; aliases are used for template completion and hover detection |
+| `okScriptToolkit.labelEnumPath` | empty | Path of the generated `LabelEnum.py` (relative to workspace root, with or without `.py`); empty follows the project convention and `config.py`. Maps to `labelEnum.path` |
 | `okScriptToolkit.labelEnumName` | empty | Class name of the generated enum; empty derives it from the file name. Maps to `labelEnum.name`. ⚠️ Project code imports this class by name, so renaming it breaks those imports — you will be asked to confirm before an existing file is overwritten |
+| `okScriptToolkit.positionJsonPath` | `src/scene/positions.json` | Project-relative output path for Position JSON publishing; maps to `position.jsonPath` |
+| `okScriptToolkit.positionPythonDirectory` | `src/scene` | Project-relative directory for generated `ScreenRatio.py` and `PositionMap.py`; maps to `position.pythonDirectory` |
 | `okScriptToolkit.effectsFile` | `src/data/effects.py` | Skill effect ID definition file (`EffectType` enum + `EFFECT_DESCRIPTIONS`), relative to workspace root |
 | `okScriptToolkit.okScriptProjectPath` | empty | ok-script project root for the task launcher; tries the current workspace when empty |
 | `okScriptToolkit.okScriptPython` | empty | Python for the task launcher; prefers `<project>/.venv/Scripts/python.exe` when empty |
@@ -207,13 +214,14 @@ See [DEVELOPMENT.en.md](DEVELOPMENT.en.md) for project structure, JetBrains vers
 | `okScriptToolkit.characterSkillsDirectory` | `assets/data/character_skills` | Character skills JSON directory |
 | `okScriptToolkit.characterLocaleFile` | `assets/lang/characters.json` | Character name multi-language JSON |
 | `okScriptToolkit.characterAvatarTemplateRegex` | `^battle[_-]?icon[_-]?` | Character avatar template name regex; uses the first capture group if present, otherwise the name after the matched prefix, matched against the character master table's English slug; defaults to `battleicon`, `battle_icon`, and `battle-icon` prefixes |
-| `okScriptToolkit.okTemplatesDirectory` | `ok_templates` | ok_templates folder name (relative to workspace root), used by the template asset manager |
-| `okScriptToolkit.annotationKeybindings` | see defaults | Annotation editor keyboard shortcuts; values are key names with modifier prefixes like `ctrl+z` |
+| `okScriptToolkit.okTemplatesDirectory` | `ok_templates` | ok_templates folder name (relative to workspace root), used by annotation management |
+| `okScriptToolkit.copyCoordsSpace` | `true` | Add a space after each comma when copying normalized coordinates (`x, y, tox, toy`); application scope only |
+| `okScriptToolkit.annotationKeybindings` | see defaults | Unified annotation editor keyboard shortcuts; values are key names with modifier prefixes like `ctrl+z` |
 
 ### Project Convention File `ok-script-toolkit.json`
 
 Put **project-scoped** conventions in the **root of the debugged project**: the label
-enum's path and class name, the templates directory, executor startup hooks, i18n
+enum's path and class name, the templates directory, Position publishing paths, executor startup hooks, i18n
 (language / PO directories and the gettext toggle), character data locations, the
 effects definition file, and so on.
 Commit it to the repository and teammates — plus the other IDE (the JetBrains plugin
@@ -233,20 +241,29 @@ Settings that take part in the precedence chain ↔ the field they map to:
 | `okTemplatesDirectory` | `templates.directory` |
 | `featureAliases` | `labelEnum.aliases` |
 | `labelEnumPath` / `labelEnumName` | `labelEnum.path` / `labelEnum.name` (**deliberately the same names**: both mean the same thing, and different names would just be one more word to remember) |
+| `positionJsonPath` / `positionPythonDirectory` | `position.jsonPath` / `position.pythonDirectory` |
 | `langDirectory` / `poDirectory` / `poDomains` | `i18n.langDirectory` / `i18n.poDirectory` / `i18n.poDomains` |
 | `enablePoData` | `i18n.enabled` (**deliberately different names**: the setting is "does this machine read it", the field is "what this project's i18n looks like") |
 | `characterProjectPath` / `characterMasterFile` / `characterSkillsDirectory` / `characterLocaleFile` / `characterAvatarTemplateRegex` | `characters.projectPath` / `characters.masterFile` / `characters.skillsDirectory` / `characters.localeFile` / `characters.avatarTemplateRegex` |
 | `effectsFile` | `effects.file` |
+
+> `templates.cocoAnnotations` has no corresponding IDE setting (so no personal preference layer):
+> it declares the **runtime template library** loaded by ok-script, resolved via
+> `templates.cocoAnnotations` → `template_matching.coco_feature_json` in `config.py`
+> → fallback discovery (`assets/coco_annotations.json`, `ok_tasks/assets/coco_annotations.json`).
+>
+> ⚠️ The asset panel's own `<templates_dir>/coco_annotations.json` is a **separate working file**
+> controlled by `templates.directory`, unaffected by `cocoAnnotations`.
 
 > ⚠️ **Personal preference wins** has a side effect: once you change something yourself,
 > the project's declaration for that item is **permanently shadowed** for you, silently.
 > The **`okScriptToolkit.showConventionSources`** command ("Project Convention vs My Settings")
 > lists which layer each effective value comes from and lets you revert to the project convention.
 
-See [`docs/project-config.md`](docs/project-config.en.md) for the full field list and design notes,
+See [`docs/project-config.en.md`](docs/project-config.en.md) for the full field list and design notes,
 and [`docs/ok-script-toolkit.example.json`](docs/ok-script-toolkit.example.json) for a copy-paste example.
 For **what the plugin actually reads at runtime, what each setting does, and the precedence rules**,
-see [`docs/config-reads.md`](docs/config-reads.en.md) (six read-path types, per-item purpose, the invariants, and a troubleshooting list).
+see [`docs/config-reads.en.md`](docs/config-reads.en.md) (six read-path types, per-item purpose, the invariants, and a troubleshooting list).
 
 ### Configuration Example
 
@@ -287,15 +304,17 @@ Command categories display as "ok-script 工具箱" / "ok-script Toolkit" depend
 
 | Command | Shortcut | Description |
 |---|---|---|
-| `ok-script 工具箱: Open Template Gallery` | `Ctrl+Alt+T` (macOS `Cmd+Alt+T`, requires Python editor focus) | Focus the template sidebar view in the activity bar |
-| `ok-script 工具箱: Open Template Gallery in Editor` | — | Open a large grid view in the editor area |
-| `ok-script 工具箱: Open Task Launcher` | — | Focus the task launcher view in the activity bar |
-| `ok-script 工具箱: Open Character & Skill Manager` | — | Open the character, skill, effect, enhancement group, and name localization management page |
-| `ok-script 工具箱: Open Template Assets` | — | Open the template asset management panel in the editor area |
-| `ok-script 工具箱: Open Annotation Editor` | — | Prompts to click an image in the template asset panel to enter the COCO annotation editor (the command itself does not open the editor directly) |
-| `ok-script 工具箱: Open Temp Screenshots` | — | Focus the temp screenshots view in the activity bar |
-| `ok-script 工具箱: Screenshot to Template Assets` | `Ctrl+Alt+S` (macOS `Cmd+Alt+S`) | Open the template asset panel and take a screenshot immediately. Reuses the panel's own screenshot action; the shot is registered into COCO. Rebindable in Keyboard Shortcuts |
-| `ok-script 工具箱: Project Convention vs My Settings` | — | List the settings that take part in the precedence chain and show **which layer each effective value comes from** (my settings / project convention / built-in default). Rows you have overridden carry a Revert button that drops your override and goes back to the project convention. Exists to fix "once I changed it, I can never see what the team changed" |
+| `ok-script Toolkit: Getting Started` | — | Open the interactive walkthrough (load project → create visual resources → publish resources → run and debug) |
+| `ok-script Toolkit: Open Resource Preview` | `Ctrl+Alt+T` (macOS `Cmd+Alt+T`, requires Python editor focus) | Focus the resource preview sidebar view in the activity bar |
+| `ok-script Toolkit: Open Resource Preview in Editor` | — | Open a large grid view in the editor area |
+| `ok-script Toolkit: Open Console` | — | Focus the console view (Tasks / Game / Config / Accounts) in the activity bar |
+| `ok-script Toolkit: Open Character & Skill Manager` | — | Open the character, skill, effect, enhancement group, and name localization management page |
+| `ok-script Toolkit: Open Annotation Management` | — | Open the annotation management panel in the editor area |
+| `ok-script Toolkit: Open Resource Publishing` | — | Open the unified resource publishing panel (publish Template / Rect / Point resources) |
+| `ok-script Toolkit: Open Annotation Editor` | — | Prompts to click an image in the annotation management panel to enter the unified annotation editor |
+| `ok-script Toolkit: Open Temp Screenshots` | — | Focus the temp screenshots view in the activity bar |
+| `ok-script Toolkit: Screenshot to Annotation Management` | `Ctrl+Alt+S` (macOS `Cmd+Alt+S`) | Open the annotation management panel and take a screenshot immediately. Reuses the panel's own screenshot action; the shot is registered into COCO. Rebindable in Keyboard Shortcuts |
+| `ok-script Toolkit: Project Convention vs My Settings` | — | List all 16 settings that take part in the precedence chain and show **which layer each effective value comes from** (my settings / project convention / built-in default). Overridden rows carry a Revert button to drop your override and return to the project convention |
 
 ## Update Not Taking Effect
 
