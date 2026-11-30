@@ -123,6 +123,8 @@ interface SchemaProbeResult {
   ok: boolean;
   error?: string;
   errorCode?: string;
+  /** Module actually imported by this probe, not the preceding AST guess. */
+  configModule?: string;
   schemas?: Record<string, TaskSchema>;
   /** 参与采集的任务总数 */
   total?: number;
@@ -266,7 +268,8 @@ async function parseConfigTasks(extensionUri: vscode.Uri, projectDir: string, py
     if (!parsed || !parsed.ok) {
       return { ok: false, error: parsed?.error || tr('Failed to parse task list'), errorCode: parsed?.error_code };
     }
-    const configModule = parsed.config_module || 'src.config';
+    const configModule = typeof parsed.config_module === 'string' && parsed.config_module.trim()
+      ? parsed.config_module : undefined;
     const tasks: TaskInfo[] = [
       ...(parsed.onetime || []).map((t: any) => ({ ...t, kind: 'onetime' })),
       ...(parsed.trigger || []).map((t: any) => ({ ...t, kind: 'trigger' })),
@@ -323,6 +326,7 @@ async function probeTaskSchemas(
     }
     return {
       ok: true,
+      configModule: typeof parsed.config_module === 'string' ? parsed.config_module : undefined,
       schemas: parsed.schemas,
       total: parsed.total,
       globalConfigGroups: parsed.globalConfigGroups || [],
@@ -404,6 +408,8 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
 
   private readonly output: vscode.OutputChannel;
   private configModule = 'src.config';
+  /** Only an AST success can establish the source used for cache and launch. */
+  private configModuleResolved = false;
   private view: vscode.WebviewView | null = null;
   private currentProjectDir = '';
   private refreshGeneration = 0;
@@ -411,10 +417,13 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
   private readonly configResolutionErrors = new Map<string, string>();
   /** 每任务独立配置（内存缓存 + 持久化到 .vscode/ok-script-toolkit-tasks.json） */
   private taskConfigs: Record<string, TaskConfig> = {};
+  /** Source of all in-memory task/global snapshots and saved startup intent. */
+  private taskConfigProjectDir = '';
   private knownTasks: TaskInfo[] = [];
   private knownTasksProjectDir = '';
   /** 采集到的任务参数 schema（缓存到 .vscode/ok-script-toolkit-schema.json） */
   private schemas: Record<string, TaskSchema> = {};
+  private schemaConfigModule = '';
   /** 全局配置组（probe 的 globalConfigGroups 段，缓存随 schema 落盘） */
   private globalGroups: GlobalConfigGroup[] = [];
   /** 全局配置组快照（持久化到 tasks.json 的 globalConfigs 段；执行器按它注入） */
@@ -443,6 +452,8 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
   private snapshot: ExecutorSnapshot = {};
   /** 已勾选「启用」的触发任务 key；执行器启动时作为 OK_TOOLKIT_TRIGGERS 传入 */
   private enabledTriggers = new Set<string>();
+  /** Live process state is independent of persisted intent for the next launch. */
+  private executorEnabledTriggers = new Set<string>();
   /** 调试浮层当前是否生效（启动沿用工具箱状态，运行中经 overlay_* 标记同步） */
   private overlayActive = false;
   /** stdout 按行扫描的未完结残留（标记行可能跨 chunk 到达） */
@@ -669,7 +680,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
     const tasks = new Map(this.knownTasks.map((task) => [this.taskKey(task), task]));
     for (const task of this.executorTriggerTasks()) {
       const key = this.taskKey(task);
-      if (this.enabledTriggers.has(key) && tasks.get(key)?.kind !== 'trigger') {
+      if (this.executorEnabledTriggers.has(key) && tasks.get(key)?.kind !== 'trigger') {
         tasks.set(key, { ...task, disableOnly: true });
       }
     }
@@ -759,7 +770,8 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
         error: e instanceof Error ? e.message : String(e),
       }));
     }
-    if (this.view && !this.configResolutionErrors.has(projectDir)) {
+    this.taskConfigProjectDir = projectDir;
+    if (this.view && this.isCurrentTaskStore() && !this.configResolutionErrors.has(projectDir)) {
       void this.view.webview.postMessage({ type: 'taskConfigs', configs: this.taskConfigs, uiState: this.uiState });
     }
   }
@@ -821,7 +833,8 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
 
   /** 物化全部快照（probe 成功 / schema 缓存加载后调用）并落盘，返回新增键总数 */
   private materializeAllSnapshots(): number {
-    if (this.configResolutionErrors.has(this.currentProjectDir)) return 0;
+    if (this.configResolutionErrors.has(this.currentProjectDir) || !this.isCurrentTaskStore()
+      || !this.configModuleResolved || this.schemaConfigModule !== this.configModule) return 0;
     let taskAdded = 0;
     for (const [key, schema] of Object.entries(this.schemas)) {
       taskAdded += this.materializeTaskSnapshot(key, schema);
@@ -894,7 +907,12 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
    */
   private runAccountStore(command: string[]): void {
     const { projectDir, pythonPath } = this.getConfig();
-    if (!projectDir) return;
+    const generation = this.refreshGeneration;
+    const configModule = this.configModule;
+    const isCurrent = () => this.isCurrentTaskProbe(projectDir, generation)
+      && this.configModuleResolved && this.configModule === configModule
+      && !this.configResolutionErrors.has(projectDir);
+    if (!projectDir || !isCurrent()) return;
     // 存储位置与执行器一致：OK_TOOLKIT_RUN_DIR 让 account_store.py 把 configs 改道沙箱
     const runDir = runDirForProject(projectDir);
     const child = cp.spawn(
@@ -909,6 +927,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
       launchFailed = true;
       const message = error.message || String(error);
       this.appendOutputLine(`[toolkit] account_store ${command[0]} 启动失败：${message}`);
+      if (!isCurrent()) return;
       this.view?.webview.postMessage({
         type: 'accountStore',
         data: null,
@@ -916,7 +935,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
       });
     });
     child.on('close', () => {
-      if (launchFailed) return;
+      if (launchFailed || !isCurrent()) return;
       const parsed = parseJsonFromStdout(stdout);
       if (!parsed?.ok) {
         const error = parsed?.error || `exit code ${child.exitCode}`;
@@ -1025,6 +1044,8 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
 
   /** 把任务配置与启用集合写回 .vscode/ok-script-toolkit-tasks.json */
   private saveStore(): boolean {
+    if (!this.isCurrentTaskStore()) return false;
+    const projectDir = this.taskConfigProjectDir;
     try {
       const p = this.dataFile('ok-script-toolkit-tasks.json');
       fs.mkdirSync(path.dirname(p), { recursive: true });
@@ -1035,8 +1056,8 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
           store = { projects: raw.projects };
         }
       }
-      const existing = store.projects[this.currentProjectDir] || { tasks: {} };
-      store.projects[this.currentProjectDir] = {
+      const existing = store.projects[projectDir] || { tasks: {} };
+      store.projects[projectDir] = {
         ...existing,
         tasks: this.taskConfigs,
         enabledTriggers: [...this.enabledTriggers],
@@ -1056,13 +1077,20 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  private isCurrentTaskStore(): boolean {
+    return !!this.taskConfigProjectDir && this.taskConfigProjectDir === this.currentProjectDir
+      && this.taskConfigProjectDir === this.getConfig().projectDir;
+  }
+
   /** 读取 schema 缓存；无缓存时返回空 */
-  private loadSchemaCache(projectDir: string, locale: string): {
+  private loadSchemaCache(projectDir: string, locale: string, configModule?: string): {
+    configModule: string;
     schemas: Record<string, TaskSchema>;
     globalGroups: GlobalConfigGroup[];
     multiAccount: MultiAccountInfo;
   } {
     const empty = {
+      configModule: '',
       schemas: {} as Record<string, TaskSchema>,
       globalGroups: [] as GlobalConfigGroup[],
       multiAccount: { available: false } as MultiAccountInfo,
@@ -1071,7 +1099,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
       const p = this.dataFile('ok-script-toolkit-schema.json');
       if (fs.existsSync(p)) {
         const raw = JSON.parse(fs.readFileSync(p, 'utf-8')) as SchemaProbeResult & { projectDir?: string; locale?: string; taskMode?: string };
-        if (raw.taskMode !== 'all') return empty;
+        if (raw.taskMode !== 'all' || !configModule || raw.configModule !== configModule) return empty;
         const cachedLocale = raw.locale || Object.values(raw.schemas || {})[0]?.locale;
         if (raw.projectDir !== projectDir || cachedLocale !== locale) return empty;
         // 缓存版本化：旧格式缓存没有 enabledTasks（账号编辑器键集）——作废重探，
@@ -1079,6 +1107,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
         const cachedMulti = raw.multiAccount;
         if (cachedMulti && cachedMulti.available === true && cachedMulti.enabledTasks === undefined) return empty;
         return {
+          configModule,
           schemas: raw.schemas || {},
           globalGroups: raw.globalConfigGroups || [],
           multiAccount: cachedMulti || empty.multiAccount,
@@ -1092,6 +1121,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
   private saveSchemaCache(
     projectDir: string,
     locale: string,
+    configModule: string,
     schemas: Record<string, TaskSchema>,
     globalGroups: GlobalConfigGroup[],
     multiAccount: MultiAccountInfo,
@@ -1101,7 +1131,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
       fs.mkdirSync(path.dirname(p), { recursive: true });
       fs.writeFileSync(
         p,
-        JSON.stringify({ ok: true, projectDir, locale, taskMode: 'all', schemas, globalConfigGroups: globalGroups, multiAccount }, null, 2),
+        JSON.stringify({ ok: true, projectDir, locale, configModule, taskMode: 'all', schemas, globalConfigGroups: globalGroups, multiAccount }, null, 2),
         'utf-8',
       );
     } catch { /* 缓存失败不阻塞 */ }
@@ -1129,6 +1159,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
     this.knownTasks = [];
     this.knownTasksProjectDir = '';
     this.schemas = {};
+    this.schemaConfigModule = '';
     this.globalGroups = [];
     this.multiAccount = { available: false };
     this.accountStoreData = null;
@@ -1178,7 +1209,10 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
       });
       return;
     }
-    if (this.currentProjectDir !== projectDir) this.configModule = 'src.config';
+    if (this.currentProjectDir !== projectDir) {
+      this.configModule = 'src.config';
+      this.configModuleResolved = false;
+    }
     this.currentProjectDir = projectDir;
     const blocked = this.configResolutionErrors.get(projectDir);
     if (blocked !== undefined) {
@@ -1196,12 +1230,14 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
     }
     if (result.ok) {
       this.configResolutionErrors.delete(projectDir);
+      this.configModuleResolved = !!result.configModule;
       if (result.configModule) this.configModule = result.configModule;
     }
     // Both a successful AST and the ordinary-error cache fallback reach here.
     // Resolve the gate/module before cached fields can be saved or pushed.
-    const cached = this.loadSchemaCache(projectDir, locale);
+    const cached = this.loadSchemaCache(projectDir, locale, this.configModuleResolved ? this.configModule : undefined);
     this.schemas = cached.schemas;
+    this.schemaConfigModule = cached.configModule;
     this.globalGroups = cached.globalGroups;
     this.multiAccount = cached.multiAccount;
     this.loadTaskConfigs(projectDir);
@@ -1247,6 +1283,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
     locale: string,
     generation: number,
   ): Promise<void> {
+    const configModule = this.configModuleResolved ? this.configModule : undefined;
     // 取值链：IDE 设置 `poDirectory` → 项目约定 `i18n.poDirectory` → `i18n`
     const poDirectory = i18nPoDirectorySetting();
     const probe = await probeTaskSchemas(
@@ -1274,12 +1311,19 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
       });
       return;
     }
+    if (!configModule || probe.configModule !== configModule || this.configModule !== configModule) {
+      void view.webview.postMessage({ type: 'status', level: 'warn',
+        text: tr('Refresh the task list before starting the executor.'),
+      });
+      return;
+    }
     this.schemas = probe.schemas;
+    this.schemaConfigModule = configModule;
     this.setKnownTasks(reconcileTaskList(this.knownTasks, this.schemas), projectDir);
     this.globalGroups = probe.globalConfigGroups || [];
     this.multiAccount = probe.multiAccount || { available: false };
     if (this.multiAccount.hasStoreModule === true) this.runAccountStore(['get']);
-    this.saveSchemaCache(projectDir, locale, probe.schemas, this.globalGroups, this.multiAccount);
+    this.saveSchemaCache(projectDir, locale, configModule, probe.schemas, this.globalGroups, this.multiAccount);
     const brokenCount = Object.values(probe.schemas).filter((s) => s.broken).length;
     // 配置接管：物化快照（首建继承项目值 / 新键补出厂值 / 孤儿键保留），落盘并回推
     const materialized = this.materializeAllSnapshots();
@@ -1352,13 +1396,18 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
         || this.rejectChangedExecutorConfig(view)) return;
     } else if (!this.isKnownTask(task, 'trigger') && !this.isExecutorTrigger(task)) return;
     const key = this.taskKey(task);
-    if (enabled) this.enabledTriggers.add(key);
-    else this.enabledTriggers.delete(key);
-    this.saveStore();
-    this.pushExecutorState(view);
+    if (this.isCurrentTaskStore()) {
+      if (enabled) this.enabledTriggers.add(key);
+      else this.enabledTriggers.delete(key);
+      this.saveStore();
+    }
     // 执行器没起过：只记状态，等显式启动时按集合入列
-    if (!this.isCurrentProjectExecutor()) return;
-    this.writeCommand(enabled ? `trigger_enable ${key}` : `trigger_disable ${key}`);
+    if (this.isCurrentProjectExecutor()
+      && this.writeCommand(enabled ? `trigger_enable ${key}` : `trigger_disable ${key}`)) {
+      if (enabled) this.executorEnabledTriggers.add(key);
+      else this.executorEnabledTriggers.delete(key);
+    }
+    this.pushExecutorState(view);
   }
 
   /** 显式启动执行器（状态条按钮）：环境不满足时会在 UI 提示 */
@@ -1397,7 +1446,8 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
       void vscode.window.showErrorMessage(tr('Project directory does not exist: {path}', { path: projectDir }));
       return false;
     }
-    if (projectDir !== this.knownTasksProjectDir || projectDir !== this.currentProjectDir) {
+    if (projectDir !== this.knownTasksProjectDir || projectDir !== this.currentProjectDir
+      || !this.configModuleResolved || !this.isCurrentTaskStore()) {
       void vscode.window.showErrorMessage(tr('Refresh the task list before starting the executor.'));
       return false;
     }
@@ -1454,6 +1504,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
     this.stdoutOutputRemainder = '';
     this.stderrOutputRemainder = '';
     this.snapshot = {};
+    this.executorEnabledTriggers = new Set(this.enabledTriggers);
     const child = cp.spawn(pythonPath, buildExecutorCommand(this.extensionUri, this.configModule), {
       cwd: projectDir,
       windowsHide: true,
@@ -1533,13 +1584,18 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
   }
 
   private isCurrentConfigExecutor(): boolean {
-    return this.isCurrentProjectExecutor() && this.executorConfigModule === this.configModule
+    return this.isCurrentProjectExecutor() && this.isCurrentTaskStore() && this.configModuleResolved
+      && this.executorConfigModule === this.configModule
       && !this.configResolutionErrors.has(this.currentProjectDir);
   }
 
   private rejectChangedExecutorConfig(view: vscode.WebviewView): boolean {
-    if (!this.isCurrentProjectExecutor() || this.executorConfigModule === this.configModule) return false;
-    const text = tr('Restart the executor to use the updated configuration module.');
+    if (!this.isCurrentProjectExecutor()) return false;
+    const sourceReady = this.configModuleResolved && this.isCurrentTaskStore();
+    if (sourceReady && this.executorConfigModule === this.configModule) return false;
+    const text = sourceReady
+      ? tr('Restart the executor to use the updated configuration module.')
+      : tr('Refresh the task list before starting the executor.');
     void view.webview.postMessage({ type: 'status', level: 'error', text });
     void vscode.window.showErrorMessage(text);
     return true;
@@ -1627,6 +1683,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
     this.executorProjectDir = '';
     this.executorConfigModule = '';
     this.executorTasks = [];
+    this.executorEnabledTriggers.clear();
     this.connecting = false;
     this.snapshot = {};
     this.stdoutRemainder = '';
@@ -1672,7 +1729,8 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
       current: projectMismatch ? '' : (this.snapshot.current || ''),
       currentIsTrigger: !projectMismatch && this.snapshot.currentIsTrigger === true,
       onetimeQueue: projectMismatch ? [] : (this.snapshot.onetimeQueue || []),
-      enabledTriggers: [...this.enabledTriggers],
+      enabledTriggers: this.isCurrentProjectExecutor()
+        ? [...this.executorEnabledTriggers] : this.isCurrentTaskStore() ? [...this.enabledTriggers] : [],
     });
   }
 
@@ -1715,7 +1773,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
         this.connecting = false;
         void prewarmScreenshotCapture(this.executorProjectDir, this.executor?.spawnargs?.[0]);
         this.appendOutputLine(tr('Executor ready · {count} trigger task(s) enabled', {
-          count: this.enabledTriggers.size,
+          count: this.executorEnabledTriggers.size,
         }));
         this.pushExecutorState();
       } else if (line.includes('OK_TOOLKIT_PAUSED')) {
@@ -1735,8 +1793,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
 
   /**
    * 应用执行器状态快照。
-   * 执行器侧的触发任务启用状态是权威值（用户在执行器里停掉某任务也会反映到这里），
-   * 因此把勾选集合与它对齐后再推给 UI。
+   * 执行器侧状态决定当前运行的勾选与停用入口；下次启动的持久化意图只由用户操作更新。
    */
   private applySnapshot(payload: string): void {
     if (!payload) return;
@@ -1746,22 +1803,18 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
     } catch {
       return;
     }
-    if (this.executorProjectDir !== this.currentProjectDir) {
-      return;
-    }
     this.snapshot = parsed;
     let changed = false;
     for (const item of parsed.triggers || []) {
       const key = item?.key;
       if (typeof key !== 'string' || !key) continue;
       const enabled = item.enabled === true;
-      if (enabled === this.enabledTriggers.has(key)) continue;
-      if (enabled) this.enabledTriggers.add(key);
-      else this.enabledTriggers.delete(key);
+      if (enabled === this.executorEnabledTriggers.has(key)) continue;
+      if (enabled) this.executorEnabledTriggers.add(key);
+      else this.executorEnabledTriggers.delete(key);
       changed = true;
     }
     if (changed) {
-      this.saveStore();
       if (this.view && (this.configResolutionErrors.has(this.currentProjectDir)
         || this.executorConfigModule !== this.configModule)) void this.publishTaskList(this.view);
     }

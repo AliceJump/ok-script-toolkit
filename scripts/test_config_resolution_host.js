@@ -23,7 +23,7 @@ const astSuccess = module => ({ ok: true, config_module: module,
   onetime: [{ module: task.module, class: task.className }],
   trigger: [{ module: trigger.module, class: trigger.className }],
 });
-const schemaSuccess = { ok: true, schemas, total: 2, globalConfigGroups: [], multiAccount: { available: false } };
+const schemaSuccess = { ok: true, config_module: 'working.settings', schemas, total: 2, globalConfigGroups: [], multiAccount: { available: false } };
 const plain = value => JSON.parse(JSON.stringify(value));
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const delayed = () => ({ deferred: true, resolve: undefined });
@@ -37,9 +37,9 @@ function fixture() {
     Object.fromEntries(projects.map(project => [project, { tasks: { [taskKey]: { params: { retries: 7 } } }, enabledTriggers: [] }])) }));
   const state = { projectDir: projects[0], messages: [], notices: [], spawned: [], requests: [],
     responses: { ast: [], schema: [] } };
-  function cache(project, cachedSchemas = schemas, globalConfigGroups = []) {
+  function cache(project, cachedSchemas = schemas, globalConfigGroups = [], configModule = 'working.settings') {
     fs.writeFileSync(path.join(workspace, '.vscode/ok-script-toolkit-schema.json'), JSON.stringify({
-      ok: true, taskMode: 'all', projectDir: project, locale: 'en', schemas: cachedSchemas,
+      ok: true, taskMode: 'all', projectDir: project, locale: 'en', schemas: cachedSchemas, configModule,
       globalConfigGroups, multiAccount: { available: false },
     }));
   }
@@ -65,6 +65,12 @@ function fixture() {
     setTimeout(fn, ms) { const timer = { fn, ms }; timers.add(timer); return timer; },
     clearTimeout(timer) { timers.delete(timer); },
     require(name) {
+      if (name === 'fs') return { ...fs, writeFileSync(file, ...args) {
+        if (state.failStoreWrite && file === path.join(workspace, '.vscode/ok-script-toolkit-tasks.json')) {
+          throw new Error('fixture: task store is not writable');
+        }
+        return fs.writeFileSync(file, ...args);
+      } };
       if (name === 'vscode') return vscode;
       if (name === 'child_process') return {
         execFile(_python, args, options, callback) {
@@ -213,6 +219,8 @@ async function identityRegressions() {
   await check('configuration failure retains actual UI disable-only control', async f => {
     await f.refresh(astSuccess('working.settings'));
     assert.equal(await f.host.ensureExecutor(f.view), true);
+    const originalTask = currentTask(f, taskKey);
+    assert.equal(originalTask?.projectDir, f.state.projectDir, 'retain the actual published one-time card before blocking');
     const originalTrigger = currentTask(f, triggerKey);
     await f.dispatch({ type: 'triggerSet', task: originalTrigger, enabled: true });
     const process = f.state.spawned[0];
@@ -241,7 +249,7 @@ async function identityRegressions() {
       const disabled = ui.card(triggerKey)?.querySelector('[data-role="trigger-toggle"]');
       assert(!disabled || disabled.disabled, 'the blocked UI must not offer re-enabling');
       await f.dispatch({ type: 'triggerSet', task: originalTrigger, enabled: true });
-      await f.dispatch({ type: 'enqueue', task: currentTask(f, taskKey) || task });
+      await f.dispatch({ type: 'enqueue', task: originalTask });
       await f.dispatch({ type: 'triggerSet', task: { ...originalTrigger, className: 'Unknown' }, enabled: false });
       assert.deepEqual(process.writes, [`trigger_disable ${triggerKey}\n`], 'only recognized same-project disables are accepted');
       const runtimeToggle = ui.card(runtimeKey)?.querySelector('[data-role="trigger-toggle"]');
@@ -302,7 +310,7 @@ async function identityRegressions() {
     f.host.globalSnapshots = { Pending: { value: 44 } };
     f.host.scheduleParamsPush();
     f.host.scheduleGParamsPush();
-    await f.refresh(astSuccess('latest.settings'), { ...schemaSuccess,
+    await f.refresh(astSuccess('latest.settings'), { ...schemaSuccess, config_module: 'latest.settings',
       globalConfigGroups: [{ name: 'NewModule', fields: [{ key: 'value', default: 55, value: 55 }] }],
     });
     f.runTimers();
@@ -311,6 +319,188 @@ async function identityRegressions() {
       'module changes without an intervening error also block pending parameter timers and require restart');
   });
   if (failures.length) throw new AggregateError(failures.map(item => item.error), `${failures.length} executor identity regressions failed`);
+}
+
+async function review302Regressions() {
+  const failures = [];
+  async function check(name, run) {
+    const f = fixture();
+    try { await run(f); console.log(`PASS ${name}`); }
+    catch (error) { failures.push({ name, error }); console.error(`FAIL ${name}: ${error.message}`); }
+    finally { f.close(); }
+  }
+  const sendSnapshot = (process, triggers) => process.child.stdout.emit('data',
+    Buffer.from(`OK_TOOLKIT_STATE:${JSON.stringify({ triggers })}\n`));
+  const readStore = f => JSON.parse(fs.readFileSync(f.storePath, 'utf8'));
+  const clearStore = f => fs.writeFileSync(f.storePath, JSON.stringify({ projects: {
+    [f.state.projectDir]: { tasks: {}, enabledTriggers: [] },
+  } }));
+
+  await check('failed trigger persistence cannot hide the actual running disable control', async f => {
+    await f.refresh(astSuccess('working.settings'));
+    assert.equal(await f.host.ensureExecutor(f.view), true);
+    const process = f.state.spawned[0];
+    const card = currentTask(f, triggerKey);
+    f.state.failStoreWrite = true;
+    await f.dispatch({ type: 'triggerSet', task: card, enabled: true });
+    assert(f.state.notices.some(message => message.includes('task store is not writable')));
+    f.state.failStoreWrite = false;
+    assert.equal(process.writes.at(-1), `trigger_enable ${triggerKey}\n`);
+    sendSnapshot(process, [{ key: triggerKey, enabled: true }]);
+    assert.deepEqual(readStore(f).projects[f.state.projectDir].enabledTriggers, [],
+      'an executor acknowledgement must not silently change persisted startup intent');
+    await f.refresh(resolutionError);
+    const ui = mountWebview(f);
+    try {
+      const toggle = ui.card(triggerKey)?.querySelector('[data-role="trigger-toggle"]');
+      assert(toggle?.checked && !toggle.disabled, 'disk rollback must retain the live process disable control');
+      toggle.click();
+      await Promise.all(ui.requests);
+      assert.equal(process.writes.at(-1), `trigger_disable ${triggerKey}\n`);
+      sendSnapshot(process, [{ key: triggerKey, enabled: false }]);
+      assert(!ui.card(triggerKey)?.querySelector('[data-role="trigger-toggle"]')?.checked);
+    } finally { f.state.deliver = undefined; ui.dom.window.close(); }
+  });
+
+  await check('returning to A during AST probing never saves B settings into A', async f => {
+    const [first, second] = f.projects;
+    const stores = {
+      [first]: { tasks: { [taskKey]: { params: { retries: 11 } } }, globalConfigs: { Global: { owner: 'A' } }, enabledTriggers: [] },
+      [second]: { tasks: { [taskKey]: { params: { retries: 22 } } }, globalConfigs: { Global: { owner: 'B' } }, enabledTriggers: [] },
+    };
+    fs.writeFileSync(f.storePath, JSON.stringify({ projects: stores }));
+    await f.refresh(astSuccess('src.config'));
+    assert.equal(await f.host.ensureExecutor(f.view), true);
+    const process = f.state.spawned[0];
+    f.state.projectDir = second;
+    await f.refresh(astSuccess('second.settings'));
+    assert.equal(f.host.taskConfigs[taskKey].params.retries, 22);
+    const pending = delayed();
+    f.state.responses.ast.push(pending);
+    f.state.projectDir = first;
+    const returning = f.host.refreshTasks(f.view);
+    await flush();
+    sendSnapshot(process, [{ key: triggerKey, enabled: true }]);
+    // This real UI write used to serialize the still-loaded B store under A.
+    await f.dispatch({ type: 'saveUiState', key: 'expanded', value: true });
+    f.host.scheduleParamsPush();
+    f.host.scheduleGParamsPush();
+    f.runTimers();
+    assert.deepEqual(process.writes, [], 'unloaded project settings cannot be sent to its matching-name executor');
+    const whilePending = readStore(f);
+    pending.resolve(astSuccess('src.config'));
+    await returning;
+    await flush();
+    assert.deepEqual(whilePending.projects, stores, 'a runtime snapshot must not persist another project\'s in-memory settings');
+    assert.deepEqual(readStore(f).projects, stores);
+    assert.equal(f.host.taskConfigs[taskKey].params.retries, 11);
+    const uiState = f.state.messages.filter(message => message.type === 'executor').at(-1);
+    assert(uiState.enabledTriggers.includes(triggerKey), 'the returned project still exposes its actual running trigger');
+  });
+
+  for (const cacheModule of ['old.settings', null]) {
+    await check(`schema cache ${cacheModule || 'without provenance'} cannot materialize a different module`, async f => {
+      clearStore(f);
+      const oldSchemas = { [taskKey]: { ...schemas[taskKey], fields: [{ key: 'retries', value: 7, default: 7 }] } };
+      f.cache(f.state.projectDir, oldSchemas,
+        [{ name: 'Global', fields: [{ key: 'retries', value: 8, default: 8 }] }], cacheModule);
+      const before = fs.readFileSync(f.storePath, 'utf8');
+      const pending = delayed();
+      await f.refresh(astSuccess('fixed.settings'), pending);
+      const beforeProbe = fs.readFileSync(f.storePath, 'utf8');
+      const fresh = { ...schemaSuccess, config_module: 'fixed.settings',
+        schemas: { [taskKey]: { ...schemas[taskKey], fields: [{ key: 'retries', value: 1, default: 1 }] } },
+        globalConfigGroups: [{ name: 'Global', fields: [{ key: 'retries', value: 2, default: 2 }] }],
+      };
+      pending.resolve(fresh);
+      await flush();
+      assert.equal(beforeProbe, before, 'untrusted cache must not seed a snapshot before the current module replies');
+      const entry = readStore(f).projects[f.state.projectDir];
+      assert.equal(entry.tasks[taskKey].params.retries, 1);
+      assert.equal(entry.globalConfigs.Global.retries, 2);
+      const cache = JSON.parse(fs.readFileSync(path.join(path.dirname(f.storePath), 'ok-script-toolkit-schema.json'), 'utf8'));
+      assert.equal(cache.configModule, 'fixed.settings');
+    });
+  }
+
+  await check('unknown AST source cannot authorize a matching-looking cached default module', async f => {
+    clearStore(f);
+    f.cache(f.state.projectDir, { [taskKey]: { ...schemas[taskKey], fields: [{ key: 'retries', value: 7, default: 7 }] } }, [], 'src.config');
+    const before = fs.readFileSync(f.storePath, 'utf8');
+    await f.refresh(ordinaryError);
+    assert.equal(fs.readFileSync(f.storePath, 'utf8'), before);
+    assert.equal(await f.host.ensureExecutor(f.view), false, 'a fallback module name is not a resolved source');
+  });
+
+  await check('fresh AST kind owns cached task controls', async f => {
+    const pending = delayed();
+    await f.refresh({ ...astSuccess('working.settings'), onetime: [], trigger: [
+      { module: task.module, class: task.className }, { module: trigger.module, class: trigger.className },
+    ] }, pending);
+    const card = currentTask(f, taskKey);
+    pending.resolve(ordinaryError);
+    await flush();
+    assert.equal(card.kind, 'trigger', 'the same-key stale onetime schema must not override the AST registration');
+    await f.dispatch({ type: 'enqueue', task: card });
+    assert.equal(f.state.spawned.length, 0);
+    await f.dispatch({ type: 'triggerSet', task: card, enabled: true });
+    assert(f.host.enabledTriggers.has(taskKey), 'the actual current trigger control is accepted');
+  });
+
+  for (const actualModule of ['other.settings', null]) {
+    await check(`schema reply from ${actualModule || 'unknown module'} cannot alter the AST module or executor params`, async f => {
+      clearStore(f);
+      f.cache(f.state.projectDir, {}, [], 'working.settings');
+      const pending = delayed();
+      await f.refresh(astSuccess('working.settings'), pending);
+      assert.equal(await f.host.ensureExecutor(f.view), true);
+      const process = f.state.spawned[0];
+      const before = fs.readFileSync(f.storePath, 'utf8');
+      const cachePath = path.join(path.dirname(f.storePath), 'ok-script-toolkit-schema.json');
+      const oldCache = fs.readFileSync(cachePath, 'utf8');
+      pending.resolve({ ...schemaSuccess, config_module: actualModule,
+        schemas: { [taskKey]: { ...schemas[taskKey], fields: [{ key: 'retries', value: 99, default: 99 }] } },
+        globalConfigGroups: [{ name: 'WrongModule', fields: [{ key: 'value', value: 88, default: 88 }] }],
+      });
+      await flush();
+      f.runTimers();
+      assert.equal(fs.readFileSync(f.storePath, 'utf8'), before);
+      assert.equal(fs.readFileSync(cachePath, 'utf8'), oldCache);
+      assert.deepEqual(plain(f.host.schemas), {});
+      assert.deepEqual(process.writes, []);
+      assert.equal(f.host.configModule, 'working.settings');
+    });
+  }
+
+  await check('schema bridge preserves the actual imported config module', async f => {
+    f.state.responses.schema.push({ ...schemaSuccess, config_module: 'actual.imported' });
+    const result = await f.boundary.probeTaskSchemas({ fsPath: root }, f.state.projectDir, 'python', 'en', 'i18n');
+    assert.equal(result.configModule, 'actual.imported');
+  });
+
+  for (const transition of ['blocked', 'new-generation', 'new-project', 'current']) {
+    await check(`account get response respects ${transition} project/generation/config state`, async f => {
+      await f.refresh(astSuccess('working.settings'), { ...schemaSuccess,
+        multiAccount: { available: true, enabledTasks: {}, hasStoreModule: true },
+      });
+      const account = f.state.spawned.find(item => path.basename(item.args[0]) === 'account_store.py');
+      assert(account, 'the successful real schema handler must start account get');
+      if (transition === 'blocked') await f.refresh(resolutionError);
+      else if (transition === 'new-generation') await f.refresh(astSuccess('new.settings'));
+      else if (transition === 'new-project') f.state.projectDir = f.projects[1];
+      const before = f.state.messages.filter(message => message.type === 'accountStore').length;
+      account.child.stdout.emit('data', Buffer.from(JSON.stringify({ ok: true, account_list_text: 'old account' })));
+      account.child.emit('close', 0);
+      if (transition === 'current') {
+        assert.equal(f.host.accountStoreData?.accountListText, 'old account');
+        assert.equal(f.state.messages.filter(message => message.type === 'accountStore').length, before + 1);
+      } else {
+        assert.equal(f.host.accountStoreData, null, 'stale get must not repopulate cleared/current state');
+        assert.equal(f.state.messages.filter(message => message.type === 'accountStore').length, before);
+      }
+    });
+  }
+  if (failures.length) throw new AggregateError(failures.map(item => item.error), `${failures.length} review 302 regressions failed`);
 }
 
 function assertCleared(f) {
@@ -324,6 +514,7 @@ function assertCleared(f) {
 }
 
 (async () => {
+  await review302Regressions();
   await identityRegressions();
   const f = fixture();
   f.host.configModule = 'old.settings';
@@ -362,6 +553,8 @@ function assertCleared(f) {
   assert.equal(await dynamic.host.ensureExecutor(dynamic.view), true);
   const child = dynamic.state.spawned[0];
   const dynamicTrigger = currentTask(dynamic, triggerKey);
+  const dynamicTask = currentTask(dynamic, taskKey);
+  assert.equal(dynamicTask?.projectDir, dynamic.state.projectDir);
   await dynamic.dispatch({ type: 'triggerSet', task: dynamicTrigger, enabled: true });
   child.writes.length = 0;
   pending.resolve(resolutionError);
@@ -369,7 +562,7 @@ function assertCleared(f) {
   assertCleared(dynamic);
   assert.equal(dynamic.host.executor, child.child, 'a configuration error must not kill an existing executor');
   assert.equal(await dynamic.host.ensureExecutor(dynamic.view), false, 'the running-executor fast path must honor the gate');
-  await dynamic.host.enqueueOnetime(dynamic.view, task);
+  await dynamic.dispatch({ type: 'enqueue', task: dynamicTask });
   await dynamic.dispatch({ type: 'triggerSet', task: dynamicTrigger, enabled: true });
   assert.deepEqual(child.writes, [], 'no enqueue or trigger-enable command may reach the running process');
   await dynamic.dispatch({ type: 'triggerSet', task: dynamicTrigger, enabled: false });
