@@ -6,6 +6,7 @@ tsconfig.json
 *.vsix
 .git/**
 .github/**
+**/.github/**
 .agents/**
 .workbuddy-ai/**
 # 协作 agent 的本地工作记录（记忆/日志）。与 .workbuddy-ai 同类 —— 属于开发工具状态，
