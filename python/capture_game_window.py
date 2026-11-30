@@ -94,6 +94,12 @@ def _require_resolved_title(title_resolved):
         raise ValueError('WINDOW_TITLE_UNRESOLVED')
 
 
+def _require_resolved_config(config):
+    if config.get('error_code') == 'CONFIG_RESOLUTION_FAILED':
+        from probe_window_config import ConfigResolutionError
+        raise ConfigResolutionError(config.get('error') or 'CONFIG_RESOLUTION_FAILED')
+
+
 def _complete_window_config(config, project_dir):
     """Recover missing protocol fields without dropping an unresolved project title."""
     config = dict(config)
@@ -104,6 +110,7 @@ def _complete_window_config(config, project_dir):
                                       or config.get('title_regex_flags') is None))):
         from probe_window_config import probe_project_config
         probed = probe_project_config(project_dir)
+        _require_resolved_config(probed)
         if probed.get('ok'):
             # Old hosts may have removed the title or the new marker. Its absence
             # must never grant permission to match by executable alone.
@@ -229,24 +236,52 @@ def load_screenshot_processor(project_dir):
         else:
             return None
 
-    if not config_path or not os.path.isfile(config_path):
+    if not config_path:
         return None
+    if not os.path.isfile(config_path):
+        from probe_window_config import ConfigResolutionError
+        raise ConfigResolutionError(f'Selected screenshot configuration no longer exists: {config_path}')
 
     try:
         if project_dir not in sys.path:
             sys.path.insert(0, project_dir)
-        spec = importlib.util.spec_from_file_location(module_name, config_path)
-        mod = importlib.util.module_from_spec(spec)
         previous = sys.modules.get(module_name)
-        sys.modules[module_name] = mod
-        try:
-            spec.loader.exec_module(mod)
-        except BaseException:
-            if previous is None:
-                sys.modules.pop(module_name, None)
-            else:
-                sys.modules[module_name] = previous
-            raise
+        parent_name, _, child_name = module_name.rpartition('.')
+        parent = None
+        if parent_name:
+            # A real import initializes parent packages first; config may rely on
+            # their side effects even without making a relative import itself.
+            parent = importlib.import_module(parent_name)
+            parent_dir = os.path.dirname(config_path)
+            if os.path.basename(config_path) == '__init__.py':
+                parent_dir = os.path.dirname(parent_dir)
+            expected = os.path.normcase(os.path.realpath(parent_dir))
+            if not any(os.path.normcase(os.path.realpath(directory)) == expected
+                       for directory in getattr(parent, '__path__', ())):
+                raise ImportError(f'Selected configuration parent package resolves to another directory: {parent_name}')
+
+        initialized = sys.modules.get(module_name)
+        if initialized is not None and initialized is not previous:
+            # Parent __init__ may have imported/re-exported this exact child.
+            # Reuse that fresh import instead of executing its side effects twice.
+            actual = getattr(initialized, '__file__', None)
+            if not actual or os.path.normcase(os.path.realpath(actual)) != os.path.normcase(os.path.realpath(config_path)):
+                raise ImportError(f'Selected configuration module resolves to another file: {module_name}')
+            mod = initialized
+        else:
+            spec = importlib.util.spec_from_file_location(module_name, config_path)
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[module_name] = mod
+            try:
+                spec.loader.exec_module(mod)
+            except BaseException:
+                if previous is None:
+                    sys.modules.pop(module_name, None)
+                else:
+                    sys.modules[module_name] = previous
+                raise
+            if parent is not None:
+                setattr(parent, child_name, mod)
         cfg_dict = getattr(mod, 'config', {})
         if not isinstance(cfg_dict, dict):
             return None
@@ -268,6 +303,8 @@ def load_screenshot_processor(project_dir):
             print("Loaded blur_area" + (f" + {processor_name}" if processor else ""))
             return _combined_processor
     except Exception as e:
+        if getattr(e, 'error_code', None) == 'CONFIG_RESOLUTION_FAILED':
+            raise
         raise RuntimeError(f"Failed to load screenshot processing configuration: {e}") from e
     return None
 
@@ -728,6 +765,7 @@ def warm_capture_session(project_dir, method='auto', load_project=True):
     """提前导入项目及初始化后台 WGC，丢弃首帧；不写文件、不激活窗口。"""
     from probe_window_config import probe_project_config
     config = probe_project_config(project_dir)
+    _require_resolved_config(config)
     _require_resolved_title(config.get('title_resolved'))
     if load_project:
         load_screenshot_processor(project_dir)
@@ -814,6 +852,8 @@ def serve():
             response['ok'] = True
         except Exception as exc:
             response['error'] = str(exc)
+            if getattr(exc, 'error_code', None):
+                response['error_code'] = exc.error_code
         finally:
             _log_timing('request', started)
         print(json.dumps(response), file=_PROTOCOL_STDOUT, flush=True)

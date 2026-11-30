@@ -285,6 +285,61 @@ class AuditFixesTest(unittest.TestCase):
                 self.assertEqual(find.call_args.args[:2], (None, ["game.exe"]))
                 self.assertEqual(json.loads(response.getvalue())["hwnd"], 456)
 
+    def test_connect_accepts_main_class_only_but_rejects_top_class_only(self):
+        import probe_window_config
+
+        connect = _load_module("audit_connect_class_only", "connect_game.py")
+        devices = type("Devices", (dict,), {})(connect.DEVICES_DEFAULTS)
+        devices.save_file = Mock()
+        config_mod = types.ModuleType("ok.util.config")
+        config_mod.Config = Mock(return_value=devices)
+        window_mod = types.ModuleType("ok.util.window")
+        window_mod.find_hwnd = Mock(return_value=("Game", 123, "game.exe", 0, 0, 640, 480, []))
+        process_mod = types.ModuleType("win32process")
+        process_mod.GetWindowThreadProcessId = Mock(return_value=(1, 2))
+        with make_tmp_tempdir("connect-class-only") as tmp, \
+             patch.dict(sys.modules, {"ok.util.config": config_mod, "ok.util.window": window_mod,
+                                      "win32process": process_mod}), \
+             patch.object(sys, "path", list(sys.path)), patch.object(connect.os, "chdir"), \
+             patch.object(sys, "argv", ["connect_game.py", tmp]):
+            config = Path(tmp) / "config.py"
+            config.write_text('config = {"windows": {"hwnd_class": "GameWnd", "top_hwnd_class": "OverlayWnd"}}\n',
+                              encoding="utf-8")
+            response = io.StringIO()
+            with patch.object(sys, "stdout", response):
+                connect.main()
+            self.assertTrue(json.loads(response.getvalue())["ok"])
+            self.assertEqual(window_mod.find_hwnd.call_args.args[:2], (None, []))
+            self.assertEqual(window_mod.find_hwnd.call_args.kwargs,
+                             {"class_name": "GameWnd", "top_hwnd_class": "OverlayWnd"})
+            self.assertEqual(devices["selected_hwnd"], 123)
+
+            for windows in ({}, {"top_hwnd_class": "OverlayWnd"}):
+                config.write_text('config = ' + repr({"windows": windows}) + '\n', encoding="utf-8")
+                window_mod.find_hwnd.reset_mock()
+                devices.save_file.reset_mock()
+                with self.subTest(windows=windows), patch.object(sys, "stdout", io.StringIO()), \
+                     self.assertRaises(SystemExit) as stopped:
+                    connect.main()
+                self.assertEqual(stopped.exception.code, 1)
+                window_mod.find_hwnd.assert_not_called()
+                devices.save_file.assert_not_called()
+
+    def test_connect_cli_preserves_declared_config_resolution_error(self):
+        with make_tmp_tempdir("connect-missing-config") as tmp:
+            project = Path(tmp)
+            (project / "main.py").write_text('from missing_config import config\n', encoding="utf-8")
+            # An unrelated fallback must not hide the declared source failure.
+            (project / "config.py").write_text('config = {"windows": {"exe": ["game.exe"]}}\n', encoding="utf-8")
+            result = subprocess.run([sys.executable, str(ROOT / "connect_game.py"), tmp],
+                                    capture_output=True, text=True, encoding="utf-8", timeout=10)
+            self.assertEqual(result.returncode, 1)
+            response = json.loads(result.stdout.strip().splitlines()[-1])
+            self.assertFalse(response["ok"])
+            self.assertEqual(response["error_code"], "CONFIG_RESOLUTION_FAILED")
+            self.assertIn("missing_config", response["error"])
+            self.assertFalse((project / "configs" / "devices.json").exists())
+
     def test_selected_package_config_imports_for_overlay_and_schema(self):
         for relative_path, main_text, module_name in (
             ("src/config/__init__.py", "", "src.config"),

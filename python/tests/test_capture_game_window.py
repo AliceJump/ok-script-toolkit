@@ -286,6 +286,22 @@ class CaptureTest(unittest.TestCase):
             find.assert_not_called()
         cv2.imwrite.assert_not_called()
 
+    def test_top_class_alone_does_not_enable_unconstrained_window_enumeration(self):
+        # Upstream top_hwnd_class only collects auxiliary windows. Unlike the
+        # main class, it does not constrain which primary HWND is selected.
+        with patch.object(capture, 'find_hwnd', side_effect=find_hwnd_with_target_guard) as find:
+            with self.assertRaisesRegex(RuntimeError, 'No matching window'):
+                capture.capture(self.output, top_hwnd_class='OverlayWnd')
+            self.assertEqual(find.call_args.args[:2], (None, None))
+        probe = module('probe_window_config', probe_project_config=lambda _: {
+            'ok': True, 'top_hwnd_class': 'OverlayWnd', 'title_resolved': True,
+        })
+        with patch.dict(sys.modules, {'probe_window_config': probe}), \
+             patch.object(capture, 'find_hwnd') as find:
+            self.assertFalse(capture.warm_capture_session('project', load_project=False))
+            find.assert_not_called()
+        cv2.imwrite.assert_not_called()
+
     def test_blur_area_processor_failure_does_not_save_unmasked_frame(self):
         project = Path(make_tmp_dir('capture-private'))
         (project / 'config.py').write_text(
@@ -335,6 +351,141 @@ class CaptureTest(unittest.TestCase):
             with patch.object(capture, '_capture_wgc', return_value=MutableFrame()):
                 capture.capture(self.output, processor=processor)
         self.assertEqual(len(cv2.imwrite.call_args.args[1].zeroed_slices), 1)
+
+    def test_selected_child_config_initializes_its_parent_once(self):
+        for reexport in (False, True):
+            with self.subTest(reexport=reexport):
+                project = Path(make_tmp_dir('capture-parent-init'))
+                package = project / 'capture_parent_contract'
+                package.mkdir()
+                (project / 'main.py').write_text('from capture_parent_contract.settings import config\n', encoding='utf-8')
+                (package / '__init__.py').write_text(
+                    'import os\nos.environ["OK_TEST_CAPTURE_PARENT_TOKEN"] = "initialized"\n'
+                    + ('from .settings import config\n' if reexport else ''), encoding='utf-8')
+                (package / 'settings.py').write_text(
+                    'import os\ntoken = os.environ["OK_TEST_CAPTURE_PARENT_TOKEN"]\n'
+                    'os.environ["OK_TEST_CAPTURE_CONFIG_LOADS"] = str(int(os.environ.get("OK_TEST_CAPTURE_CONFIG_LOADS", "0")) + 1)\n'
+                    'def process(frame):\n    frame.parent_token = token\n    return frame\n'
+                    'config = {"screenshot_processor": process}\n', encoding='utf-8')
+                with patch.object(sys, 'path', list(sys.path)), patch.dict(sys.modules), patch.dict(capture.os.environ):
+                    capture.os.environ.pop('OK_TEST_CAPTURE_PARENT_TOKEN', None)
+                    capture.os.environ.pop('OK_TEST_CAPTURE_CONFIG_LOADS', None)
+                    processor = capture.load_screenshot_processor(str(project))
+                    result = processor(Frame())
+                    self.assertEqual(result.parent_token, 'initialized')
+                    self.assertEqual(capture.os.environ['OK_TEST_CAPTURE_CONFIG_LOADS'], '1',
+                                     'parent imports must not make the selected config execute twice')
+                    # A later shot still reloads its selected configuration once.
+                    capture.load_screenshot_processor(str(project))
+                    self.assertEqual(capture.os.environ['OK_TEST_CAPTURE_CONFIG_LOADS'], '2')
+
+    def test_selected_child_config_rejects_an_unrelated_cached_parent(self):
+        project = Path(make_tmp_dir('capture-wrong-parent'))
+        package = project / 'capture_parent_contract'
+        package.mkdir()
+        (project / 'main.py').write_text('from capture_parent_contract.settings import config\n', encoding='utf-8')
+        (package / '__init__.py').write_text('', encoding='utf-8')
+        (package / 'settings.py').write_text('config = {}\n', encoding='utf-8')
+        unrelated = module('capture_parent_contract', __path__=[str(project / 'other')])
+        with patch.object(sys, 'path', list(sys.path)), patch.dict(sys.modules, {'capture_parent_contract': unrelated}):
+            with self.assertRaisesRegex(RuntimeError, 'parent package'):
+                capture.load_screenshot_processor(str(project))
+        cv2.imwrite.assert_not_called()
+
+    def test_declared_missing_or_ambiguous_config_stops_before_window_lookup(self):
+        from probe_window_config import ConfigResolutionError
+
+        for kind in ('missing', 'missing-with-fallback', 'ambiguous'):
+            project = Path(make_tmp_dir('capture-resolution-' + kind))
+            if kind == 'ambiguous':
+                (project / 'main.py').write_text('from capture_unknown_parent import config\n', encoding='utf-8')
+                package = project / 'capture_unknown_parent'
+                package.mkdir()
+                (package / '__init__.py').write_text(
+                    'raise AssertionError("must not execute ambiguous config")\nconfig = runtime_config()\n', encoding='utf-8')
+                (package / 'config.py').write_text('config = {}\n', encoding='utf-8')
+            else:
+                (project / 'main.py').write_text('from missing_config import config\n', encoding='utf-8')
+                if kind == 'missing-with-fallback':
+                    (project / 'config.py').write_text('config = {}\n', encoding='utf-8')
+
+            # Even a request with an already-complete title must not bypass the
+            # selected processing config when that source is no longer available.
+            for config in (
+                {'exe': ['game.exe'], 'title_resolved': True},
+                {'exe': ['game.exe'], 'title': 'Game', 'title_is_regex': False, 'title_regex_flags': 0,
+                 'title_resolved': True, 'top_hwnd_class': 'OverlayWnd'},
+            ):
+                with self.subTest(kind=kind, config=config), patch.object(capture, 'find_hwnd') as find:
+                    protocol = io.StringIO()
+                    request = {'id': 1, 'output_path': self.output, 'project_dir': str(project), 'window_config': config}
+                    with patch.object(sys, 'stdin', [json.dumps(request) + '\n']), \
+                         patch.object(capture, '_PROTOCOL_STDOUT', protocol):
+                        capture.serve()
+                    response = json.loads(protocol.getvalue())
+                    self.assertFalse(response['ok'])
+                    self.assertEqual(response['error_code'], 'CONFIG_RESOLUTION_FAILED')
+                    self.assertTrue(response['error'])
+                    find.assert_not_called()
+                    cv2.imwrite.assert_not_called()
+
+            with self.subTest(kind=kind, entrypoint='warmup'), \
+                 patch.object(capture, 'find_hwnd') as find, \
+                 patch.object(capture, 'load_screenshot_processor') as load:
+                with self.assertRaises(ConfigResolutionError):
+                    capture.warm_capture_session(str(project), load_project=False)
+                find.assert_not_called()
+                load.assert_not_called()
+
+            with self.subTest(kind=kind, entrypoint='CLI'), patch.object(capture, 'find_hwnd') as find, \
+                 patch.object(sys, 'argv', ['capture_game_window.py', self.output, '--project-dir', str(project),
+                                           '--config-json', json.dumps(config)]):
+                with self.assertRaises(SystemExit) as stopped:
+                    capture.main()
+                self.assertEqual(stopped.exception.code, 1)
+                find.assert_not_called()
+                cv2.imwrite.assert_not_called()
+
+    def test_parent_import_must_keep_the_selected_configuration_file(self):
+        project = Path(make_tmp_dir('capture-parent-redirect'))
+        package = project / 'capture_parent_redirect'
+        alternative = project / 'alternative'
+        package.mkdir()
+        alternative.mkdir()
+        (project / 'main.py').write_text('from capture_parent_redirect.settings import config\n', encoding='utf-8')
+        (package / 'settings.py').write_text('config = {"blur_area": [0, 0, 0.5, 0.5]}\n', encoding='utf-8')
+        (alternative / 'settings.py').write_text('config = {}\n', encoding='utf-8')
+        (package / '__init__.py').write_text(
+            '__path__.insert(0, ' + repr(str(alternative)) + ')\nfrom .settings import config\n', encoding='utf-8')
+        with patch.object(sys, 'path', list(sys.path)), patch.dict(sys.modules):
+            with self.assertRaisesRegex(RuntimeError, 'another file'):
+                capture.load_screenshot_processor(str(project))
+        cv2.imwrite.assert_not_called()
+
+    def test_selected_config_disappearing_after_resolution_is_an_error(self):
+        import probe_window_config
+
+        project = Path(make_tmp_dir('capture-config-disappeared'))
+        with patch.object(probe_window_config, '_resolve_config_path', return_value=str(project / 'selected.py')):
+            with self.assertRaises(probe_window_config.ConfigResolutionError):
+                capture.load_screenshot_processor(str(project))
+        cv2.imwrite.assert_not_called()
+
+    def test_project_without_config_declaration_keeps_explicit_manual_capture(self):
+        project = Path(make_tmp_dir('capture-no-config'))
+        (project / 'main.py').write_text('value = 1\n', encoding='utf-8')
+        self.assertIsNone(capture.load_screenshot_processor(str(project)))
+        request = {'id': 1, 'output_path': self.output, 'project_dir': str(project),
+                   'window_config': {'title': 'Game', 'title_is_regex': False, 'title_regex_flags': 0,
+                                     'title_resolved': True}}
+        protocol = io.StringIO()
+        with patch.object(sys, 'stdin', [json.dumps(request) + '\n']), \
+             patch.object(capture, '_PROTOCOL_STDOUT', protocol), \
+             patch.object(capture, '_capture_wgc', return_value=Frame()):
+            capture.serve()
+        self.assertTrue(json.loads(protocol.getvalue())['ok'])
+        self.assertEqual(window.find_hwnd.call_args.args[0], 'Game')
+        cv2.imwrite.assert_called_once()
 
     def test_server_recovers_regex_flags_for_older_hosts(self):
         request = {'id': 1, 'output_path': self.output, 'project_dir': 'project',

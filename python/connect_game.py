@@ -86,8 +86,11 @@ def _extract_start_timeout(config_path):
     return 0
 
 
-def _emit_error(message):
-    print(json.dumps({"ok": False, "error": message}, ensure_ascii=False))
+def _emit_error(message, error_code=None):
+    result = {"ok": False, "error": message}
+    if error_code:
+        result["error_code"] = error_code
+    print(json.dumps(result, ensure_ascii=False))
     sys.exit(1)
 
 
@@ -159,12 +162,12 @@ def main():
 
     def search():
         return find_hwnd(
-            title, exe_names or None, 0, 0,
+            title, exe_names or ([] if hwnd_class and title is None else None), 0, 0,
             class_name=hwnd_class, top_hwnd_class=top_hwnd_class,
         )
 
-    if not exe_names and not title:
-        _emit_error("config.py 的 windows 配置中缺少可用的 exe/title，无法定位游戏窗口")
+    if not exe_names and not title and not hwnd_class:
+        _emit_error("config.py 的 windows 配置中缺少可用的 exe/title/hwnd_class，无法定位游戏窗口")
 
     name, hwnd, exe_full_path, _rx, _ry, _rw, _rh, hwnds = search()
     started = False
@@ -227,5 +230,4 @@ if __name__ == "__main__":
     except SystemExit:
         raise
     except Exception as e:
-        print(json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"}, ensure_ascii=False))
-        sys.exit(1)
+        _emit_error(f"{type(e).__name__}: {e}", getattr(e, "error_code", None))
