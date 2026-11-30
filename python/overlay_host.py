@@ -102,6 +102,12 @@ def main():
             if line.strip().lower() in ("quit", "exit"):
                 break
     finally:
+        # os._exit 绕过外层异常处理；先保留异常与退出码，不能把初始化失败报告为成功。
+        error = sys.exc_info()
+        if error[0] is not None:
+            import traceback
+
+            traceback.print_exception(*error)
         if ok is not None:
             try:
                 og.app.set_overlay_setting("boxes", False)
@@ -117,7 +123,7 @@ def main():
             pass
         sys.stdout.flush()
         sys.stderr.flush()
-        os._exit(0)
+        os._exit(1 if error[0] is not None else 0)
 
 
 if __name__ == "__main__":

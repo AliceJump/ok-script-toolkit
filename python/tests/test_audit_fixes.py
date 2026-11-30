@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+import textwrap
 import types
 import unittest
 from pathlib import Path
@@ -229,9 +230,75 @@ class AuditFixesTest(unittest.TestCase):
         self.assertIsInstance(literal, str)
         self.assertEqual(literal, "Endfield (64-bit)")
 
-    def test_overlay_host_redirects_screenshots_folder_to_sandbox(self):
-        overlay_text = (ROOT / "overlay_host.py").read_text(encoding="utf-8")
-        self.assertIn('cfg["screenshots_folder"] = temp_screenshots_folder', overlay_text)
+    def _run_overlay_host(self, failure):
+        bootstrap = textwrap.dedent('''\
+            import os
+            from pathlib import Path
+            import runpy
+            import sys
+            import threading
+            import types
+
+            script, project, failure = sys.argv[1:]
+            ok = types.ModuleType("ok")
+            ok.__path__ = []
+            util = types.ModuleType("ok.util")
+            util.__path__ = []
+            file = types.ModuleType("ok.util.file")
+            file.get_relative_path = lambda *parts: os.path.join(*parts)
+            config = types.ModuleType("ok.util.config")
+            config.Config = type("Config", (), {})
+
+            def make_ok(cfg):
+                # Model the framework's destructive screenshot-folder initialization.
+                for item in Path(cfg["screenshots_folder"]).iterdir():
+                    item.unlink()
+                if failure == "initialize":
+                    raise RuntimeError("injected initialization failure")
+                return types.SimpleNamespace(exit_event=threading.Event())
+
+            def set_overlay_setting(key, enabled):
+                if enabled and failure == "enable":
+                    raise RuntimeError("injected overlay enable failure")
+
+            ok.OK = make_ok
+            ok.og = types.SimpleNamespace(app=types.SimpleNamespace(set_overlay_setting=set_overlay_setting))
+            ok.util = util
+            util.file = file
+            util.config = config
+            sys.modules.update({"ok": ok, "ok.util": util, "ok.util.file": file, "ok.util.config": config})
+            sys.argv = [script, project]
+            runpy.run_path(script, run_name="__main__")
+        ''')
+        with make_tmp_tempdir("ok-overlay-host") as tmp:
+            project = Path(tmp)
+            screenshots = project / "screenshots"
+            screenshots.mkdir()
+            original = screenshots / "important.png"
+            original.write_bytes(b"existing project screenshot")
+            (project / "config.py").write_text(
+                'config = {"screenshots_folder": "screenshots"}\n', encoding="utf-8"
+            )
+            result = subprocess.run(
+                [sys.executable, "-c", bootstrap, str(ROOT / "overlay_host.py"), str(project), failure],
+                input="quit\n", capture_output=True, text=True, encoding="utf-8", timeout=10,
+            )
+            self.assertEqual(original.read_bytes(), b"existing project screenshot")
+            return result
+
+    def test_overlay_host_reports_initialization_and_enable_failures(self):
+        for failure in ("initialize", "enable"):
+            with self.subTest(failure=failure):
+                result = self._run_overlay_host(failure)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Traceback", result.stderr)
+                self.assertIn("injected", result.stderr)
+                self.assertNotIn("OK_TOOLKIT_OVERLAY_HOST_READY", result.stdout)
+
+    def test_overlay_host_normal_exit_preserves_project_screenshots(self):
+        result = self._run_overlay_host("")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("OK_TOOLKIT_OVERLAY_HOST_READY", result.stdout)
 
 
 if __name__ == "__main__":

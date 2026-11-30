@@ -168,7 +168,7 @@ def load_screenshot_processor(project_dir):
     先解析 main.py 的 import，再 fallback 到 src/config.py 或 config.py；
     处理顺序对齐 ok.ui.qt.tasks.TemplateTab.save_template_screenshot。
 
-    返回 callable 或 None。
+    返回 callable 或 None；配置导入失败时中止截图，避免跳过隐私处理后保存原图。
     """
     try:
         from probe_window_config import _resolve_config_path
@@ -214,7 +214,7 @@ def load_screenshot_processor(project_dir):
             print("Loaded blur_area" + (f" + {processor.__name__}" if processor else ""))
             return _combined_processor
     except Exception as e:
-        print(f"Failed to load screenshot_processor: {e}", file=sys.stderr)
+        raise RuntimeError(f"Failed to load screenshot processing configuration: {e}") from e
     return None
 
 
@@ -533,7 +533,7 @@ def capture(
         try:
             frame = processor(frame.copy())
         except Exception as e:
-            print(f"screenshot_processor error: {e}", file=sys.stderr)
+            raise RuntimeError(f"Screenshot processing failed; screenshot was not saved: {e}") from e
         finally:
             _log_timing('processor', started)
 

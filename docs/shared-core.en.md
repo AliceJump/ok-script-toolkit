@@ -19,6 +19,8 @@ Hosts own IDE lifecycle, controls, Python processes, caches, and user data locat
 
 Task keys use `module::Class`. The first screen takes task membership from a fresh AST parse; cached data only supplies names and types. After a successful probe, runtime schema keys determine the final list. Probe failures must tell users that only stale cache or task names may be available; degraded results must not appear as a successful complete scan.
 
+Screenshots first apply the project's `blur_area` as black masks, then call `screenshot_processor`. A configuration import or processing failure returns an error without saving that screenshot, preventing unprocessed images from entering the assets. The persistent overlay also uses a sandbox screenshot directory. Initialization or overlay activation failures print the exception and exit with a nonzero status; a normal quit command or closed input pipe returns zero.
+
 Each host still persists its own configuration snapshots, with the same semantics: inherit current values initially, use defaults for new keys later, retain old keys, and isolate by project root. Forms and IDE storage cannot share source code across languages. When changing these rules, verify both `src/consolePanel.ts` and the child's `TaskConfigMerge.kt` / `GlobalSnapshotRules.kt`. Asset and editor UIs also remain host implementations; they are not presented as shared Python core.
 
 Before release, run parent `npm test` and `npm run package`, and child `gradlew test buildPlugin`. Check that the `python/*.py` file sets and contents match between the VSIX and JetBrains JAR. Parent version validation also checks both repositories' versions.

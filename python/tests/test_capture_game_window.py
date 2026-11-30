@@ -217,6 +217,40 @@ class CaptureTest(unittest.TestCase):
         self.assertEqual((first_slice[1].start, first_slice[1].stop), (160, 200))
         self.assertEqual(first_val, 0)
 
+    def test_blur_area_processor_failure_does_not_save_unmasked_frame(self):
+        project = Path(make_tmp_dir('capture-private'))
+        (project / 'config.py').write_text(
+            'def process(frame):\n'
+            '    raise RuntimeError("custom privacy processor failed")\n'
+            'config = {"blur_area": [0, 0, 0.5, 0.5], "screenshot_processor": process}\n',
+            encoding='utf-8',
+        )
+        frame = MutableFrame()
+        with patch.object(sys, 'path', list(sys.path)):
+            processor = capture.load_screenshot_processor(str(project))
+        with patch.object(capture, '_capture_wgc', return_value=frame):
+            with self.assertRaisesRegex(RuntimeError, 'screenshot was not saved'):
+                capture.capture(self.output, processor=processor)
+        cv2.imwrite.assert_not_called()
+        self.assertEqual(frame.zeroed_slices, [], 'processing must not mutate the source frame')
+
+    def test_processor_failure_without_blur_does_not_save_original_frame(self):
+        processor = Mock(side_effect=RuntimeError('privacy processing failed'))
+        with patch.object(capture, '_capture_wgc', return_value=Frame()):
+            with self.assertRaisesRegex(RuntimeError, 'privacy processing failed'):
+                capture.capture(self.output, processor=processor)
+        cv2.imwrite.assert_not_called()
+
+    def test_processing_configuration_import_failure_is_reported(self):
+        project = Path(make_tmp_dir('capture-invalid-config'))
+        (project / 'config.py').write_text(
+            'raise RuntimeError("privacy configuration unavailable")\n', encoding='utf-8',
+        )
+        with patch.object(sys, 'path', list(sys.path)):
+            with self.assertRaisesRegex(RuntimeError, 'privacy configuration unavailable'):
+                capture.load_screenshot_processor(str(project))
+        cv2.imwrite.assert_not_called()
+
     def test_explicit_wgc_keeps_a_larger_budget_and_never_falls_back(self):
         with patch.object(capture, '_capture_wgc', return_value=None) as first, \
              patch.object(capture, '_capture_bitblt') as fallback:
