@@ -573,6 +573,34 @@ async function review8ceRegressions() {
     } finally { reopened.close(); }
   });
 
+  for (const metadata of ['ui', 'disable']) {
+    await check(`unconfirmed ${metadata} save preserves legacy top-level non-parameter settings`, async f => {
+      const legacy = { tasks: { [taskKey]: { extraArgs: '--legacy', env: { DEMO: 'legacy' }, params: { retries: 91 } } },
+        enabledTriggers: [triggerKey] };
+      fs.writeFileSync(f.storePath, JSON.stringify(legacy));
+      f.cache(f.state.projectDir, {}, [], 'working.settings');
+      let runningTrigger;
+      if (metadata === 'disable') {
+        await f.refresh(astSuccess('working.settings'));
+        runningTrigger = currentTask(f, triggerKey);
+        assert.equal(await f.host.ensureExecutor(f.view), true);
+        assert.equal(JSON.parse(fs.readFileSync(f.storePath, 'utf8')).projects, undefined,
+          'no parameter materialization or explicit intent write has migrated the legacy file yet');
+      }
+      await f.refresh(ordinaryError);
+      if (metadata === 'disable') await f.dispatch({ type: 'triggerSet', task: runningTrigger, enabled: false });
+      else await f.dispatch({ type: 'saveUiState', key: 'expanded', value: true });
+      assert.equal(readEntry(f).config_module, undefined, 'unconfirmed metadata cannot claim legacy snapshot ownership');
+      f.close();
+      await f.refresh(astSuccess('working.settings'), schemaFor('working.settings', 1, 2));
+      const current = readEntry(f);
+      assert.equal(current.tasks[taskKey].extraArgs, '--legacy');
+      assert.deepEqual(current.tasks[taskKey].env, { DEMO: 'legacy' });
+      assert.equal(current.tasks[taskKey].params.retries, 1, 'legacy parameter values remain untrusted');
+      assert.equal(current.config_module, 'working.settings');
+    });
+  }
+
   for (const failure of [ordinaryError, { timeout: true }]) {
     await check(`${failure.timeout ? 'timed out' : 'ordinary failed'} AST refresh keeps old cache read-only until current source is confirmed`, async f => {
       freshStore(f);

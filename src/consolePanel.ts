@@ -1074,7 +1074,15 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
         const raw = JSON.parse(fs.readFileSync(p, 'utf-8')) as Partial<TaskConfigStore>;
         store = { ...raw, projects: raw.projects && typeof raw.projects === 'object' ? raw.projects : {} };
       }
-      const existing = store.projects[projectDir] || { tasks: {} };
+      const existing = store.projects[projectDir] || {
+        // A metadata-only save may create the first project entry over a legacy
+        // top-level store. Preserve its loaded non-parameter settings so the new
+        // entry does not shadow them; unconfirmed params retain no authority.
+        tasks: Object.fromEntries(Object.entries(this.taskConfigs).map(([key, config]) => {
+          const { params, ...settings } = config || {};
+          return [key, settings];
+        })),
+      };
       store.projects[projectDir] = {
         ...existing,
         // Metadata/disable writes remain available while AST is unresolved;
