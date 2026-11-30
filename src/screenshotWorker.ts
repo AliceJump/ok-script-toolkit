@@ -5,6 +5,7 @@ interface CaptureReply {
   capture_response: number;
   ok: boolean;
   error?: string;
+  error_code?: string;
   restart?: boolean;
   config?: unknown;
   frame_ready?: boolean;
@@ -55,7 +56,9 @@ export class ScreenshotWorker {
           this.stop();
           continue;
         }
-        if (!reply.ok) throw new Error(reply.error || 'Screenshot worker failed');
+        if (!reply.ok) throw Object.assign(new Error(reply.error || 'Screenshot worker failed'), {
+          code: typeof reply.error_code === 'string' ? reply.error_code : undefined,
+        });
         return reply;
       }
       throw new Error('Screenshot sources changed repeatedly');

@@ -172,6 +172,17 @@ async function withFixtureCleanup(run, ...cleanups) {
 }
 function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.from({ length: count }, () => [project, 'project-python'])); }
 (async () => {
+  for (const failureProbe of [1, 2, 3]) {
+    reset({ probeHook: () => {
+      if (state.probes.length === failureProbe) throw Object.assign(new Error('Declared app.config is missing'), {
+        code: 'CONFIG_RESOLUTION_FAILED',
+      });
+    } });
+    assert.strictEqual(await prepare(), undefined, 'configuration resolution failure cancels preparation at every probe boundary');
+    assert(state.errors.some(message => message.includes('Declared app.config is missing')));
+    assert.strictEqual(state.writes.length, 0);
+    assert.strictEqual(state.commits.length, 0);
+  }
   for (const format of ['split', 'packed']) {
     reset({ format });
     const plan = await prepare();

@@ -152,7 +152,7 @@ Of the outputs below, `coco_feature_json` is an **intermediate layer** in type B
 
 **Script:** `python/probe_window_config.py`, safe AST parsing **without importing project code**. Callers: parent `src/screenshotCapture.ts` `probeWindowConfig()`, child `core/ScreenshotCapture.kt`, and Python `connect_game.py` / `capture_game_window.py` importing probe helpers. Child `core/OkProjectDataService` uses the same probe for template paths; the instance probe is on `ScreenshotCapture`, while `detectPythonPath` / `detectProjectDir` belong to the service itself.
 
-Window and template matching share a probe because each Python process costs roughly hundreds of milliseconds and reads the same file/AST. Locate `config.py` through imports in `main.py` / `run.py` / `run_task.py`, then fall back to `src/config.py` / `config.py`.
+Window and template matching share a probe because each Python process costs roughly hundreds of milliseconds and reads the same file/AST. Locate the configuration through imports in `main.py` / `run.py` / `run_task.py`, including statically identifiable package re-exports. The final module-level binding is used. A declared import that is missing or ambiguous returns `ok: false` with `error_code: CONFIG_RESOLUTION_FAILED`; hosts stop capture and publication instead of switching to another configuration or a manual target. Only when no import declares a configuration does discovery use the existing `src/config.py` / `config.py` and package fallbacks. A project with no configuration declaration or default file can still use manual capture.
 
 **Outputs (last-line JSON):**
 
@@ -162,17 +162,17 @@ Window and template matching share a probe because each Python process costs rou
 | `title` | Window title (literal or regex pattern text) | Same |
 | `title_is_regex` | Whether `title` came from `re.compile(...)` | `screenshotCapture.ts`, `capture_game_window.py`, `connect_game.py` (restores `re.Pattern` for `find_hwnd`) |
 | `title_regex_flags` | Static regex flags (integer, `re` flags, bitwise OR, or simple module constants) | Both screenshot hosts, `capture_game_window.py`, and `connect_game.py` retain matching options such as case-insensitivity |
-| `title_resolved` | Whether the declared title and its flags were resolved statically; omitted or explicit `None` titles are resolved | Both hosts retain `false`; Python rejects before window lookup and re-probes old requests that omit this field |
-| `hwnd_class` | Window class | Same |
-| `top_hwnd_class` | Top-level class for embedded windows | `screenshotCapture.ts`, `capture_game_window.py`, `connect_game.py` |
+| `title_resolved` | Whether the declared title and its flags were resolved statically; omitted or explicit `None` titles are resolved | Both hosts retain `false`, which Python rejects before window lookup. Old requests missing this field are re-probed only when `project_dir` is supplied. Without it, legacy target arguments remain caller-supplied and are accepted without project inference |
+| `hwnd_class` | Primary window class; can identify a class-only target | Both screenshot hosts, `capture_game_window.py`, and `connect_game.py` |
+| `top_hwnd_class` | Auxiliary top-level class for embedded windows; requires a primary exe, title, or `hwnd_class` target | Forwarded by both hosts to Python; upstream uses it for auxiliary windows after selecting the main window, so it cannot identify an automatic target by itself |
 | `args` (`windows.args`) | Game startup arguments such as `-start=xxx_launcher` | `connect_game.py` only; framework `start_device()` uses Launch with DX11, not `windows.args`. Projects formerly patched this in `main.py`, which the plugin does not execute, so it reads/passes arguments itself |
 | `capture_method` | Project-declared capture backend | See §9 |
 | `coco_feature_json` | Runtime template path | Intermediate layer in §3 |
 
 **Static parsing boundaries (`_extract_value`):**
 
-- Supports `os.path.join("assets", "coco_annotations.json")`, pathlib `Path("a") / "b"`, and `re.compile("...")`.
-- Variables return `None`; AST cannot statically evaluate them, so callers fall back.
+- Supports `os.path.join("assets", "coco_annotations.json")`, pathlib `Path("a") / "b"`, and static positional or keyword `re.compile(pattern="...", flags=re.I)` arguments.
+- Unresolved window titles or flags return `title_resolved: false`. Missing or ambiguous configuration bindings return `CONFIG_RESOLUTION_FAILED`; these cases do not use an unconstrained target or another configuration. Optional fields retain their documented unknown-value behavior.
 - Only `join` with `func.value.attr == "path"` matches, excluding `str.join`.
 
 **Lazy discovery + background refresh:** synchronous consumers treat unprobed values as undeclared (existing behavior), launching discovery in the background. After discovery, invalidate snapshots, rebuild watchers, and broadcast. On config changes, **reprobe → refresh data → rebuild watchers**, avoiding reads with stale paths.

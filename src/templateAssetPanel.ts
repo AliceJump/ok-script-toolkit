@@ -11,7 +11,7 @@ import { AnnotationPanel } from './annotationPanel';
 import { cropTemplateThumbFileAsync, THUMB_HEIGHT } from './pngCrop';
 import { injectWebviewLocalization, tr } from './localization';
 import { TempScreenshotStore } from './tempScreenshotStore';
-import { captureGameWindow, getProjectConfig, probeWindowConfig, prewarmScreenshotCapture } from './screenshotCapture';
+import { captureGameWindow, getProjectConfig, probeWindowConfig, prewarmScreenshotCapture, WindowConfig } from './screenshotCapture';
 import { takePendingDrag } from './tempDrag';
 import { ideSetting, labelEnumClassName, labelEnumPathInputError, labelEnumPathSetting, normalizeLabelEnumPathInput, setIdeSetting, templatesDirectory } from './projectConfig';
 import { labelEnumRenameImpact, labelEnumRenameMessage, referencingFiles, writableClassName } from './labelEnumGuard';
@@ -163,7 +163,15 @@ async function checkTemplatePublishTarget(
 ): Promise<{ status: 'ready' | 'retry' | 'cancel'; packedWarning?: string; positionProtectedPaths?: readonly string[]; positionSources?: readonly string[] }> {
   for (;;) {
     const { pythonPath } = getProjectConfig();
-    const config = await probeWindowConfig(projectRoot, pythonPath);
+    let config: WindowConfig | undefined;
+    try { config = await probeWindowConfig(projectRoot, pythonPath); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'CONFIG_RESOLUTION_FAILED') throw error;
+      void vscode.window.showErrorMessage(tr('The declared project configuration could not be resolved: {error}', {
+        error: error instanceof Error ? error.message : String(error),
+      }));
+      return { status: 'cancel' };
+    }
     const sources = resolveSplitFeatureFolders(projectRoot, config?.templateFolder, config?.templateFolderDeclared, config?.templateFolderResolved);
     const mainTarget = sameAnnotationFile(targetFolder, path.join(projectRoot, 'assets'));
     if (config?.templateFolderResolved === false && (format === 'packed' || mainTarget || enumFile || positionFiles)) {
@@ -818,7 +826,15 @@ class AssetGalleryController {
     if (!formatPick) return undefined;
     let format = formatPick.format;
     const { pythonPath } = getProjectConfig();
-    const windowConfig = await probeWindowConfig(projectRoot, pythonPath);
+    let windowConfig: WindowConfig | undefined;
+    try { windowConfig = await probeWindowConfig(projectRoot, pythonPath); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'CONFIG_RESOLUTION_FAILED') throw error;
+      void vscode.window.showErrorMessage(tr('The declared project configuration could not be resolved: {error}', {
+        error: error instanceof Error ? error.message : String(error),
+      }));
+      return undefined;
+    }
     const targets: SaveTarget[] = [
       { label: 'assets', description: tr('saveToAssetsStandaloneApp'), folder: path.join(projectRoot, 'assets') },
       { label: 'ok_tasks/assets', description: tr('saveToAssetsCustomScripts'), folder: path.join(projectRoot, 'ok_tasks', 'assets') },

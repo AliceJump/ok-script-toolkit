@@ -309,5 +309,6 @@
   "The runtime template configuration could not be read. Fix the interpreter or configuration before publishing templates and positions together.": "无法读取运行时模板配置。请先修复解释器或配置，再联合发布模板和位置资源。",
   "The position output {position} conflicts with the template output {template}. Choose different output paths.": "位置资源输出 {position} 与模板输出 {template} 冲突。请选择不同的输出路径。",
   "Main Split template folder could not be determined statically from config.py. Use a literal path or a supported static path expression.": "无法从 config.py 静态确定主项目 Split 模板目录。请使用路径字面量或支持的静态路径表达式。",
-  "windowTitleUnresolved": "无法静态确定配置中的窗口标题或正则标志。请在 config.py 中使用字面量标题和静态正则标志后，再连接或截图。"
+  "The configured window title or regex flags could not be determined statically. Use a literal title and static regex flags in config.py before connecting or taking screenshots.": "无法静态确定配置中的窗口标题或正则标志。请在 config.py 中使用字面量标题和静态正则标志后，再连接或截图。",
+  "The declared project configuration could not be resolved: {error}": "无法解析项目声明的配置：{error}"
 }

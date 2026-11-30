@@ -110,7 +110,9 @@ export class GameConnectService implements vscode.Disposable {
         );
         const parsed = parseJsonFromStdout(result.stdout || '');
         if (!parsed || !parsed.ok) {
-          throw new Error(parsed?.error || tr('Unknown error'));
+          throw Object.assign(new Error(parsed?.error || tr('Unknown error')), {
+            code: typeof parsed?.error_code === 'string' ? parsed.error_code : undefined,
+          });
         }
         const game: GameConnection = {
           hwnd: Number(parsed.hwnd) || 0,
@@ -128,7 +130,10 @@ export class GameConnectService implements vscode.Disposable {
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e);
         this.reportStatus(tr('Failed to connect game window: {error}', {
-          error: message === 'WINDOW_TITLE_UNRESOLVED' ? tr('windowTitleUnresolved') : message,
+          error: (e as NodeJS.ErrnoException)?.code === 'CONFIG_RESOLUTION_FAILED'
+            ? tr('The declared project configuration could not be resolved: {error}', { error: message })
+            : message === 'WINDOW_TITLE_UNRESOLVED'
+              ? tr('The configured window title or regex flags could not be determined statically. Use a literal title and static regex flags in config.py before connecting or taking screenshots.') : message,
         }));
       }
     });

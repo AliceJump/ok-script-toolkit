@@ -234,7 +234,9 @@ export function runPython(
         const message = (parsed && typeof parsed.error === 'string' && parsed.error)
           || stderr?.trim()
           || error.message;
-        reject(new Error(message));
+        reject(Object.assign(new Error(message), {
+          code: typeof parsed?.error_code === 'string' ? parsed.error_code : undefined,
+        }));
         return;
       }
       resolve({ stdout: stdout || '', stderr: stderr || '' });

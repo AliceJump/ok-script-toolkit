@@ -184,8 +184,7 @@
 **为什么窗口匹配与模板匹配共用一个探针**：每次调用都要**拉起一个 Python 进程**（百毫秒级），  
 拆成两个脚本就要付两次启动成本，而它们读的是同一个文件、同一棵 AST。
 
-**查找 `config.py` 的策略**：先解析 `main.py` / `run.py` / `run_task.py` 里的 import 定位实际路径，  
-再回退到 `src/config.py` / `config.py`。
+**查找配置的策略**：先解析 `main.py` / `run.py` / `run_task.py` 里的 import，跟踪可以静态确认的包重导出，并使用模块最终的配置绑定。已声明导入缺失或来源不确定时，返回 `ok: false`、`error_code: CONFIG_RESOLUTION_FAILED`，宿主中止截图或发布，不能改用另一个配置或手输目标绕过。只有入口没有配置导入声明时，才使用既有 `src/config.py` / `config.py` 及包形式的回退路径。完全未声明配置且没有默认配置文件的项目仍可手动截图。
 
 **输出**（最后一行 JSON）：
 
@@ -195,17 +194,17 @@
 | `title`                | 窗口标题（字面量或正则文本）                      | 同上                                                                                                                                                               |
 | `title_is_regex`       | 标识 `title` 是否来自 `re.compile(...)`   | `screenshotCapture.ts`、`capture_game_window.py`、`connect_game.py`（还原 `re.Pattern` 以对齐 `find_hwnd` 语义）                                                           |
 | `title_regex_flags` | 静态正则 flags（整数、`re` 标志、按位或或简单模块常量） | 两端截图宿主、`capture_game_window.py`、`connect_game.py` 保留大小写等匹配语义 |
-| `title_resolved` | 标题及其 flags 是否已静态解析；未声明或显式 `None` 的标题视为已解析 | 两端保留 `false`，Python 在查找窗口前拒绝；旧请求缺少此字段时重新探测 |
-| `hwnd_class`           | 窗口类名                                | 同上                                                                                                                                                               |
-| `top_hwnd_class`       | **顶层**窗口类名（游戏被嵌在别的窗口里时用）            | `screenshotCapture.ts`、`capture_game_window.py`、`connect_game.py`                                                                                                |
+| `title_resolved` | 标题及其 flags 是否已静态解析；未声明或显式 `None` 的标题视为已解析 | 两端保留 `false`，Python 在查找窗口前拒绝。旧请求缺少此字段时，仅在提供 `project_dir` 的情况下重新探测；没有项目目录时，按调用方提供的旧式目标参数处理，不推断项目配置 |
+| `hwnd_class` | 主窗口类名，可单独作为主窗口目标 | 两端截图宿主、`capture_game_window.py`、`connect_game.py` |
+| `top_hwnd_class` | 嵌入窗口的辅助顶层类名，须同时提供主窗口的 exe、title 或 `hwnd_class` | 两端转发给 Python；上游在选定主窗口后使用它查找辅助窗口，不能单独作为自动目标 |
 | `args`（`windows.args`） | **游戏启动参数**（如 `-start=xxx_launcher`） | **只有 `connect_game.py`** —— 框架 `start_device()` 拼启动命令时只认全局配置 "Launch with DX11"，**没有读 `windows.args` 的入口**；项目以往靠 `main.py` 里的猴子补丁补这一步，而插件不走 `main.py`，所以必须自己读自己传 |
 | `capture_method`       | 项目声明的截图方式                           | ⚠️ 见 §9                                                                                                                                                          |
 | `coco_feature_json`    | **运行时模板库路径**                        | 作为 §3 那条链的**中间层**                                                                                                                                                |
 
 **解析能力的边界**（`_extract_value`）：
 
-- 认 `os.path.join("assets", "coco_annotations.json")`、`pathlib` 的 `Path("a") / "b"`、`re.compile("...")`
-- **掺了变量就返回 `None`**（AST 里无从静态求值）→ 交给调用方走兜底
+- 认 `os.path.join("assets", "coco_annotations.json")`、`pathlib` 的 `Path("a") / "b"`，以及位置参数或命名参数形式的静态 `re.compile(pattern="...", flags=re.I)`
+- 无法解析的窗口标题或 flags 返回 `title_resolved: false`；缺失或不确定的配置绑定返回 `CONFIG_RESOLUTION_FAILED`，这些情况不会回落到无约束目标或另一个配置。可选字段继续遵循各自已说明的未知值处理方式。
 - 只认 `func.value.attr == "path"` 的 `join`（否则 `str.join` 也会命中）
 
 **懒探测 + 后台补齐**（可复用的模式）：值来自 Python 子进程（百毫秒级），而消费点却是同步的 ——  

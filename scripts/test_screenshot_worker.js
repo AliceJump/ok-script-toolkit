@@ -9,14 +9,15 @@ async function testUnresolvedTitleContract() {
   const out = path.resolve(__dirname, '../out');
   const project = makeTmpDir('capture-title-contract');
   const output = path.join(project, 'shot.png');
-  const strings = require('../l10n/bundle.l10n.json');
-  const tr = (key, args = {}) => (strings[key] || key).replace(/\{(\w+)\}/g, (_match, name) => String(args[name]));
-  const state = { probe: {}, captures: [], prompts: 0, failure: undefined };
+  const titleMessage = 'The configured window title or regex flags could not be determined statically. Use a literal title and static regex flags in config.py before connecting or taking screenshots.';
+  const configMessage = 'The declared project configuration could not be resolved: {error}';
+  const state = { probe: {}, captures: [], prompts: 0, failure: undefined, failureCode: undefined,
+    probeExit: null, locale: 'en' };
   const worker = class {
     async probe() { return state.probe; }
     async capture(file, config) {
       state.captures.push(config);
-      if (state.failure) throw new Error(state.failure);
+      if (state.failure) throw Object.assign(new Error(state.failure), { code: state.failureCode });
       fs.writeFileSync(file, 'frame');
     }
     dispose() {}
@@ -29,6 +30,14 @@ async function testUnresolvedTitleContract() {
     }, { filename: `${name}.js` });
     return exports;
   }
+  // Exercise the actual tr wrapper. VS Code's default English locale returns
+  // the source message without loading bundle.l10n.json.
+  const { tr } = load('localization', { vscode: { l10n: {
+    t: (key, args = {}) => {
+      const message = state.locale === 'en' ? key : (require(`../l10n/bundle.l10n.${state.locale}.json`)[key] || key);
+      return message.replace(/\{(\w+)\}/g, (_match, name) => String(args[name]));
+    },
+  } } });
   const capture = load('screenshotCapture', {
     vscode: {
       workspace: { getConfiguration: () => ({ get: () => undefined }) },
@@ -40,44 +49,89 @@ async function testUnresolvedTitleContract() {
     './localization': { tr },
     './projectConfig': { resolveProjectDir: () => project },
     './screenshotWorker': { ScreenshotWorker: worker },
-    child_process: { execFile(_python, _args, _options, callback) { callback(null, JSON.stringify(state.probe), ''); } },
+    child_process: { execFile(_python, _args, _options, callback) { callback(state.probeExit, JSON.stringify(state.probe), ''); } },
   });
   try {
-    for (const title of [null, '^game$']) {
+    for (const locale of ['en', 'zh-cn']) for (const title of [null, '^game$']) {
+      state.locale = locale;
       state.probe = { ok: true, exe: ['game.exe'], title, title_is_regex: true, title_resolved: false };
       assert.strictEqual((await capture.probeWindowConfig(project, 'python')).title_resolved, false);
       const result = await capture.captureGameWindow(output);
       assert.strictEqual(result.ok, false);
-      assert.strictEqual(result.error, strings.windowTitleUnresolved);
+      assert.strictEqual(result.error, tr(titleMessage));
+      assert.notStrictEqual(result.error, 'windowTitleUnresolved');
       assert.strictEqual(state.captures.length, 0, 'unknown title must not submit an exe-only capture');
       assert.strictEqual(state.prompts, 0, 'unknown title must not offer an unconstrained fallback');
       assert.strictEqual(fs.existsSync(output), false);
     }
+    state.locale = 'en';
+    for (const probeExit of [null, new Error('probe exited with status 1')]) {
+      state.probeExit = probeExit;
+      state.probe = { ok: false, error_code: 'CONFIG_RESOLUTION_FAILED', error: 'Declared app.config is missing' };
+      await assert.rejects(capture.probeWindowConfig(project, 'python'),
+        error => error.code === 'CONFIG_RESOLUTION_FAILED' && error.message === state.probe.error,
+        'structured resolution failures must survive JSON parsing and nonzero process exits');
+      const result = await capture.captureGameWindow(output);
+      assert.strictEqual(result.ok, false);
+      assert.strictEqual(result.error, tr(configMessage, { error: state.probe.error }));
+      assert.strictEqual(state.captures.length, 0);
+      assert.strictEqual(state.prompts, 0, 'a declared missing configuration cannot fall back to manual capture');
+      assert.strictEqual(fs.existsSync(output), false);
+    }
+    state.probeExit = null;
     state.probe = { ok: true, exe: ['game.exe'], title: '^game$', title_is_regex: true,
       title_regex_flags: 2, title_resolved: true };
     assert.strictEqual((await capture.captureGameWindow(output)).ok, true);
     assert.strictEqual(state.captures[0].title_resolved, true);
     assert.strictEqual(state.captures[0].title_regex_flags, 2);
     state.failure = 'WINDOW_TITLE_UNRESOLVED';
-    assert.strictEqual((await capture.captureGameWindow(output)).error, strings.windowTitleUnresolved,
+    assert.strictEqual((await capture.captureGameWindow(output)).error, titleMessage,
       'worker rejection after a fresh project probe must also be localized');
+    state.failure = 'Declared app.config is missing';
+    state.failureCode = 'CONFIG_RESOLUTION_FAILED';
+    assert.strictEqual((await capture.captureGameWindow(output)).error, tr(configMessage, { error: state.failure }),
+      'a configuration error after the initial probe keeps its code and diagnostic detail');
     state.failure = undefined;
+    state.failureCode = undefined;
     state.probe = { ok: true, exe: ['game.exe'] };
     await capture.captureGameWindow(output);
     assert.strictEqual(state.captures.at(-1).title_resolved, undefined, 'old probe results must request Python revalidation');
-    state.probe = { ok: true };
+    state.probe = { ok: false, error: 'No configuration was declared' };
+    assert.strictEqual(await capture.probeWindowConfig(project, 'python'), undefined);
     await capture.captureGameWindow(output);
     assert.strictEqual(state.prompts, 1);
     assert.strictEqual(state.captures.at(-1).title_resolved, true, 'a user-entered regex explicitly supplies the target');
   } finally { capture.disposeCaptureWorker(); }
 
+  // Use the production runPython function with a real failing subprocess, while
+  // omitting unrelated console-panel initialization from this host contract test.
+  const ts = require('typescript');
+  const consoleSource = fs.readFileSync(path.join(out, 'consolePanel.js'), 'utf8');
+  const consoleAst = ts.createSourceFile('consolePanel.js', consoleSource, ts.ScriptTarget.Latest, true);
+  const functions = ['parseJsonFromStdout', 'runPython'].map(name => {
+    const node = consoleAst.statements.find(item => ts.isFunctionDeclaration(item) && item.name?.text === name);
+    assert(node, `production ${name} must exist`);
+    return node.getText(consoleAst);
+  });
+  const nativeConsole = { cp: require('child_process'), process, Error };
+  vm.runInNewContext(functions.join('\n') + '\nthis.runPython = runPython;', nativeConsole);
+  const failingCommand = "console.log(JSON.stringify({ok:false,error_code:'CONFIG_RESOLUTION_FAILED',error:'Declared app.config is missing'}));process.exit(1)";
+  await assert.rejects(nativeConsole.runPython(process.execPath, ['-e', failingCommand], project, 10000),
+    error => error.code === 'CONFIG_RESOLUTION_FAILED' && error.message === 'Declared app.config is missing');
+
   const statuses = [];
+  let connectResult;
   const { GameConnectService } = load('toolboxConnect', {
     vscode: {}, './localization': { tr },
     './consolePanel': {
       resolveProjectContext: () => ({ projectDir: project, pythonPath: 'python' }),
       pythonScript: () => 'connect_game.py',
-      runPython: async () => { throw new Error('WINDOW_TITLE_UNRESOLVED'); },
+      parseJsonFromStdout: nativeConsole.parseJsonFromStdout,
+      runPython: async () => {
+        if (connectResult) return connectResult;
+        if (state.failureCode) return nativeConsole.runPython(process.execPath, ['-e', failingCommand], project, 10000);
+        throw new Error('WINDOW_TITLE_UNRESOLVED');
+      },
     },
     './toolboxState': {
       onToolboxStateChange: () => ({ dispose() {} }),
@@ -87,7 +141,14 @@ async function testUnresolvedTitleContract() {
   const connect = new GameConnectService({});
   connect.attachUi(message => statuses.push(message), () => {});
   await connect.connect();
-  assert(statuses.at(-1).includes(strings.windowTitleUnresolved), 'connection errors must identify the unresolved title');
+  assert(statuses.at(-1).includes(titleMessage), 'default English connection errors must show the source text');
+  state.failureCode = 'CONFIG_RESOLUTION_FAILED';
+  await connect.connect();
+  assert(statuses.at(-1).includes(tr(configMessage, { error: 'Declared app.config is missing' })));
+  connectResult = { stdout: JSON.stringify({ ok: false, error_code: 'CONFIG_RESOLUTION_FAILED', error: 'Ambiguous config binding' }) };
+  await connect.connect();
+  assert(statuses.at(-1).includes(tr(configMessage, { error: 'Ambiguous config binding' })),
+    'structured errors also survive successful process exits with an ok:false payload');
 }
 
 const tmp = makeTmpDir('capture-worker');
@@ -110,6 +171,11 @@ rl.on('line', line => {
     return;
   }
   if (r.output_path === 'hang') return;
+  if (r.output_path === 'config-error') {
+    console.log(JSON.stringify({ capture_response: r.id, ok: false,
+      error_code: 'CONFIG_RESOLUTION_FAILED', error: 'Declared app.config is missing' }));
+    return;
+  }
   if (r.output_path === 'exit') return process.exit(7);
   if (r.output_path === 'restart' && !fs.existsSync(path.join(r.project_dir, 'restarted'))) {
     fs.writeFileSync(path.join(r.project_dir, 'restarted'), '1');
@@ -147,6 +213,8 @@ rl.on('line', line => {
     await assert.rejects(worker.prewarm('error'), /warmup failed/);
     await worker.prewarm('auto');
     await assert.rejects(worker.capture('error', {}, 'auto'), /capture failed/);
+    await assert.rejects(worker.capture('config-error', {}, 'auto'),
+      error => error.code === 'CONFIG_RESOLUTION_FAILED' && error.message === 'Declared app.config is missing');
     await worker.capture('restart', {}, 'auto');
     assert.strictEqual(logs.filter(line => line.includes('worker_started')).length, 2);
     await assert.rejects(worker.capture('exit', {}, 'auto'), /exited/);
