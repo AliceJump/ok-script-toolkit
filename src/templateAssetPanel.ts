@@ -61,7 +61,7 @@ interface TemplatePublishPlan {
   approvedPositionSources?: readonly string[];
 }
 
-interface PublishPreviewApproval { signature?: string }
+interface PublishPreviewApproval { signature?: string; confirmationVersion?: number }
 
 class TemplatePublishPlanChangedError extends Error {
   constructor(readonly status: 'retry' | 'cancel') { super('Template publication options changed'); }
@@ -584,8 +584,15 @@ class AssetGalleryController {
     if (combined && !reserved) return;
     try {
       const beforePositionWrite = async () => {
-        if (combined && !(await this.validateCombinedPublish(selectedRoot, templatePlan!, positionPlan!, reserved!))) return false;
-        return this.confirmPublishPreview(templatePlan, positionPlan, approval);
+        for (;;) {
+          if (combined && !(await this.validateCombinedPublish(selectedRoot, templatePlan!, positionPlan!, reserved!))) return false;
+          const confirmationVersion = approval.confirmationVersion ?? 0;
+          if (!(await this.confirmPublishPreview(templatePlan, positionPlan, approval))) return false;
+          // Every newly accepted modal can outlive a runtime-source change, including
+          // an A → B → A preview whose final signature equals its initial signature.
+          // Re-probe before allowing the synchronous Position output guard to write.
+          if ((approval.confirmationVersion ?? 0) === confirmationVersion) return true;
+        }
       };
       const checkPositionOutputs = combined
         ? (files: readonly string[]) => this.validateCombinedPositionOutputs(selectedRoot, templatePlan!, positionPlan!, reserved!, files) : undefined;
@@ -662,6 +669,7 @@ class AssetGalleryController {
         });
         if (!confirmed) return false;
         approval.signature = signature;
+        approval.confirmationVersion = (approval.confirmationVersion ?? 0) + 1;
         // The modal can outlive changes to the project, target aliases, or template names.
         // Rebuild before returning and ask again if the reviewed output changed.
       }

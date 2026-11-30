@@ -94,6 +94,7 @@ const dependencies = {
   './saveToAssetsPure': require('../out/saveToAssetsPure'),
   './splitFeaturePathPure': require('../out/splitFeaturePathPure'),
   './splitTemplateFormat': require('../out/splitTemplateFormat'),
+  './publishPreview': require('../out/publishPreview'),
   './templateFileRevision': revisionExports,
   './templateFileTransaction': transactionExports,
   './labelEnumGuard': require('../out/labelEnumGuard'),
@@ -1339,6 +1340,50 @@ function assertProbes(count = 3) { assert.deepStrictEqual(state.probes, Array.fr
     assert.strictEqual(state.writes.length, 0);
     assert.strictEqual(state.warnings.length, 2);
     fs.unlinkSync(defaultSplit);
+  }
+
+  // A fresh preview after Position collection adds another interactive boundary.
+  // Its approval must not reuse protected runtime folders probed before that modal.
+  for (const restoreInitialName of [false, true]) {
+    reset({ enumPath: '', resources: ['template', 'point'] });
+    const joint = controller();
+    joint.data.data = { annotations: [{ category_id: 1 }], categories: [{ id: 1, name: 'button' }] };
+    joint.confirmPublishPreview = methods.confirmPublishPreview;
+    joint.prepareTemplatePublish = async () => ({ projectRoot: project, folderUri,
+      targetFolder: path.join(project, 'ok_tasks/assets'), targetLabel: 'ok_tasks/assets',
+      format: 'split', generateEnum: false });
+    const source = `preview-position-source-${restoreInitialName}`;
+    const output = path.join(project, source, 'positions.json');
+    joint.preparePositionPublish = async () => ({ root: project, format: 'json',
+      options: { rect: false, point: true, jsonTarget: `${source}/positions.json`, pythonTargetDir: 'unused' } });
+    let previews = 0;
+    vscode.window.createQuickPick = () => {
+      let accept, hide;
+      return {
+        onDidAccept(callback) { accept = callback; }, onDidHide(callback) { hide = callback; },
+        show() {
+          previews++;
+          if (previews === 2) {
+            state.windowConfig = { templateFolder: source, templateFolderDeclared: true, templateFolderResolved: true };
+            if (restoreInitialName) joint.data.data.categories[0].name = 'button';
+          }
+          queueMicrotask(() => { this.selectedItems = [this.items[0]]; accept(); });
+        },
+        hide() { hide(); }, dispose() {},
+      };
+    };
+    state.probeHook = () => {
+      if (state.probes.length === 2) joint.data.data.categories[0].name = 'renamed_button';
+    };
+    state.positionPublish = (...args) => realPositionStore.publishPositionsByFormat(...args);
+    await methods.handlePublish.call(joint);
+    assert.strictEqual(previews, restoreInitialName ? 3 : 2);
+    assert(state.probes.length >= 3, 'an accepted modal requires fresh runtime-source validation');
+    assert(state.warnings.some(warning => warning.message.includes('publishing options changed')),
+      'the newly configured runtime source must reject the previously approved combined plan');
+    assert.strictEqual(state.errors.length, 0, 'this is a rejected plan, not an incidental test dependency failure');
+    assert.strictEqual(fs.existsSync(output), false, 'Position must not write into the Split source enabled during preview');
+    assert.strictEqual(state.commits.length, 0, 'a rejected combined plan does not publish templates either');
   }
 
   reset({ cancelFormat: true });
