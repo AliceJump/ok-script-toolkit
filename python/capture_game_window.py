@@ -107,6 +107,10 @@ def _complete_window_config(config, project_dir):
         if probed.get('ok'):
             # Old hosts may have removed the title or the new marker. Its absence
             # must never grant permission to match by executable alone.
+            if config.get('title_resolved') is None and not title and probed.get('title') is not None:
+                title = config['title'] = probed['title']
+                config['title_is_regex'] = probed.get('title_is_regex')
+                config['title_regex_flags'] = probed.get('title_regex_flags')
             if config.get('title_resolved') is None or probed.get('title_resolved') is False:
                 config['title_resolved'] = probed.get('title_resolved')
             if title and probed.get('title') == title:
@@ -675,7 +679,7 @@ def main():
             hwnd_class,
             processor=processor,
             method=args.method,
-            title=title,
+            title=config.get('title'),
             top_hwnd_class=config.get('top_hwnd_class'),
             title_is_regex=config.get('title_is_regex'),
             title_regex_flags=config.get('title_regex_flags'),

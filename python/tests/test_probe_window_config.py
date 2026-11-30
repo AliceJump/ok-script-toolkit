@@ -312,6 +312,7 @@ for declarations, expected in (
     ('FLAGS = re.I\nif runtime_condition():\n    FLAGS = re.M\n', None),
     ('FLAGS = re.I\nFLAGS |= runtime_flags()\n', None),
     ('FLAGS = re.I\nfrom runtime import FLAGS\n', None),
+    ('FLAGS = re.I\nfrom runtime import *\n', None),
 ):
     result = probe('import re\n' + declarations
                    + 'config = {"windows": {"exe": ["game.exe"], "title": re.compile("^game$", FLAGS)}}\n'

@@ -440,6 +440,43 @@ class CaptureTest(unittest.TestCase):
                                 title_resolved=config['title_resolved'])
                 self.assertEqual(window.find_hwnd.call_args.args[:2], (None, ['game.exe']))
 
+    def test_old_hosts_recover_title_before_selecting_same_exe_launcher(self):
+        project = Path(make_tmp_dir('capture-old-host-title'))
+        legacy_config = {'exe': ['game.exe'], 'top_hwnd_class': 'LauncherShell'}
+        def find_candidate(title, exe_names, *_args, **_kwargs):
+            for name, hwnd in [('Launcher', 456), ('Game', 123)]:
+                matches = (title.search(name) if isinstance(title, re.Pattern) else title == name) if title else True
+                if exe_names == ['game.exe'] and matches:
+                    return name, hwnd
+            return None, 0
+
+        self.assertEqual(find_candidate(None, ['game.exe'])[1], 456)
+        for expression in ('"Game"', 're.compile("^game$", FLAGS)'):
+            (project / 'config.py').write_text(
+                'import re\nFLAGS = re.I\nconfig = {"windows": {"exe": ["game.exe"], "title": '
+                + expression + '}}\n', encoding='utf-8')
+            for entrypoint in ('serve', 'cli'):
+                with self.subTest(title=expression, entrypoint=entrypoint), \
+                     patch.object(capture, 'find_hwnd', side_effect=find_candidate) as find, \
+                     patch.object(capture, '_capture_wgc', return_value=Frame()) as frame, \
+                     patch.object(capture, 'load_screenshot_processor', return_value=None), \
+                     patch.object(capture, '_project_sources', return_value={}):
+                    if entrypoint == 'serve':
+                        request = {'id': 1, 'output_path': self.output, 'project_dir': str(project),
+                                   'window_config': legacy_config}
+                        protocol = io.StringIO()
+                        with patch.object(sys, 'stdin', [json.dumps(request) + '\n']), \
+                             patch.object(capture, '_PROTOCOL_STDOUT', protocol):
+                            capture.serve()
+                        self.assertTrue(json.loads(protocol.getvalue())['ok'])
+                    else:
+                        argv = ['capture_game_window.py', self.output, '--config-json', json.dumps(legacy_config),
+                                '--project-dir', str(project)]
+                        with patch.object(sys, 'argv', argv):
+                            capture.main()
+                    self.assertIsNotNone(find.call_args.args[0])
+                    frame.assert_called_once_with(123, 640, 480, timeout=1.5)
+
     def test_processor_failure_without_blur_does_not_save_original_frame(self):
         processor = Mock(side_effect=RuntimeError('privacy processing failed'))
         with patch.object(capture, '_capture_wgc', return_value=Frame()):

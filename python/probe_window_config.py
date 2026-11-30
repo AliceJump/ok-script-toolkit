@@ -222,7 +222,9 @@ def _regex_flag_constants(tree, config_dict):
         ) else None
         # A branch/loop/import may replace an earlier constant. Do not guess its outcome.
         for node in ast.walk(statement):
-            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            if isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names):
+                constants.clear()
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
                 constants.pop(node.id, None)
             elif isinstance(node, ast.alias):
                 constants.pop(node.asname or node.name.split('.')[0], None)
