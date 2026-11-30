@@ -15,6 +15,7 @@ from probe_window_config import (
     _find_config_dict,
     _module_statements,
     _parse_source,
+    _resolve_module_source,
     _static_dict_item,
     _written_names,
 )
@@ -57,15 +58,9 @@ def detect_config_folder(project_dir, config_module=None, *, config_path=None):
         candidates = (os.fspath(config_path),)
     else:
         modules = (config_module,) if config_module else ("src.config", "config")
-        candidates = []
-        for module in modules:
-            module_path = os.path.join(project_dir, *module.split("."))
-            candidate = module_path + ".py"
-            if not os.path.isfile(candidate):
-                candidate = os.path.join(module_path, "__init__.py")
-            candidates.append(candidate)
+        candidates = [_resolve_module_source(project_dir, module) for module in modules]
     for candidate in candidates:
-        if config_path is None and not os.path.isfile(candidate):
+        if candidate is None or (config_path is None and not os.path.isfile(candidate)):
             continue
         tree = _parse_source(candidate)
         config_dict = _find_config_dict(tree)

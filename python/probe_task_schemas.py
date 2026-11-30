@@ -572,7 +572,7 @@ def collect_project_store_groups(config, project_dir, catalog, broken, gui_names
 KNOWN_MULTI_ACCOUNT_GLOBAL_GROUPS = {"Game Hotkey Config", "Zip Line Config"}
 
 # 沙箱根目录由 project_runtime.resolve_run_dir 决定；两个宿主都显式传自己的路径。
-def collect_multi_account(project_dir, tasks, broken, global_groups, config_module=None):
+def collect_multi_account(project_dir, tasks, broken, global_groups, config_module=None, *, config_path=None):
     """探测多账户存储，返回只读概要与「打开数据位置」的路径。
 
     存储位置与执行器一致：沙箱 `<run_dir>/configs/` 优先——执行器
@@ -583,7 +583,7 @@ def collect_multi_account(project_dir, tasks, broken, global_groups, config_modu
     `.vscode/ok-script-toolkit`，JetBrains 宿主会拿到一个根本不存在、也永远不会被
     读写的路径（它的沙箱是 `.idea/ok-script-toolkit`）。
     """
-    config_folder = detect_config_folder(project_dir, config_module)
+    config_folder = detect_config_folder(project_dir, config_module, config_path=config_path)
     sandbox_path = os.path.join(
         resolve_run_dir(project_dir), "configs", "account_scoped_overrides.json"
     )
@@ -718,8 +718,9 @@ def force_headless(cfg):
     return cfg
 
 
-def _import_project_config(project_dir):
-    config_path = _resolve_config_path(project_dir)
+def _import_project_config(project_dir, *, config_path=None):
+    if config_path is None:
+        config_path = _resolve_config_path(project_dir)
     module_name = _config_path_to_module(project_dir, config_path)
     return importlib.import_module(module_name).config, module_name
 
@@ -740,9 +741,24 @@ def main():
     config_path = _resolve_config_path(project_dir)
     config_module_name = _config_path_to_module(project_dir, config_path)
 
+    def selected_source():
+        try:
+            with open(config_path, "rb") as stream:
+                return stream.read()
+        except OSError as error:
+            raise ConfigResolutionError(f"{config_path}: {error}") from error
+
+    config_source = selected_source()
+
+    def ensure_selection_unchanged():
+        current_path = _resolve_config_path(project_dir)
+        if (os.path.normcase(os.path.realpath(current_path)) != os.path.normcase(os.path.realpath(config_path))
+                or selected_source() != config_source):
+            raise ConfigResolutionError("config_changed_during_schema_probe: refresh_to_retry")
+
     temp_dir = tempfile.TemporaryDirectory(prefix="ok-script-toolkit-probe-")
     _ACTIVE_TEMP_DIR = temp_dir
-    source_config_folder = detect_config_folder(project_dir, config_module_name)
+    source_config_folder = detect_config_folder(project_dir, config_module_name, config_path=config_path)
     temp_config_folder = os.path.join(temp_dir.name, "configs")
     source_config_path = (
         source_config_folder
@@ -771,7 +787,9 @@ def main():
     ok_config.get_relative_path = sandboxed_get_relative_path
     Config.config_folder = temp_config_folder
 
-    config, config_module_name = _import_project_config(project_dir)
+    ensure_selection_unchanged()
+    config, config_module_name = _import_project_config(project_dir, config_path=config_path)
+    ensure_selection_unchanged()
 
     from ok import OK
     from task_visibility import install_all_registered_tasks
@@ -879,7 +897,9 @@ def main():
         gui_names = load_gui_group_names(project_dir, cfg)
         global_groups = collect_global_config_groups(ok, catalog, broken, gui_names)
         global_groups.extend(collect_project_store_groups(cfg, project_dir, catalog, broken, gui_names))
-        multi_account = collect_multi_account(project_dir, tasks, broken, global_groups, config_module_name)
+        multi_account = collect_multi_account(project_dir, tasks, broken, global_groups,
+                                              config_module_name, config_path=config_path)
+        ensure_selection_unchanged()
 
         result = json.dumps({
             "ok": True,

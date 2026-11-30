@@ -58,6 +58,13 @@ with make_tmp_tempdir("ok-project-runtime") as root:
     assert detect_config_folder(root, "package_config") == "package-data"
 
 with make_tmp_tempdir("ok-project-runtime") as root:
+    write(os.path.join(root, "app", "__init__.py"), "")
+    write(os.path.join(root, "app", "config.py"), "config = {'config_folder': 'module-data'}\n")
+    write(os.path.join(root, "app", "config", "__init__.py"), "config = {'config_folder': 'package-data'}\n")
+    assert detect_config_folder(root, "app.config") == "package-data"
+    assert detect_config_folder(root, config_path=os.path.join(root, "app", "config.py")) == "module-data"
+
+with make_tmp_tempdir("ok-project-runtime") as root:
     write(os.path.join(root, "config.py"), (
         "CONFIG_DIR = 'settings-data'\n"
         "config = {'config_folder': CONFIG_DIR}\n"

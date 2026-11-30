@@ -375,10 +375,10 @@ class ConfigAstBindingsTest(unittest.TestCase):
                 with self.subTest(source=source), self.assertRaises(probe.ConfigResolutionError):
                     detect_config_folder(tmp, config_path=source)
 
-    def test_schema_success_reports_the_module_actually_imported(self):
+    def test_schema_probe_uses_one_selection_for_tasks_sandbox_and_accounts(self):
         # Stub only the external framework. Entrypoint resolution, real project
         # imports, schema extraction and the CLI JSON envelope execute unchanged.
-        bootstrap = '''import importlib, os, runpy, sys, tempfile, types
+        bootstrap = '''import importlib, json, os, runpy, shutil, sys, tempfile, types
 from pathlib import Path
 script, project, switch = sys.argv[1:]
 modules = {name: types.ModuleType(name) for name in ('ok', 'ok.util', 'ok.util.file', 'ok.util.config', 'task_visibility')}
@@ -390,39 +390,70 @@ modules['task_visibility'].install_all_registered_tasks = lambda locale: None
 class OK:
     def __init__(self, config):
         tasks = [getattr(importlib.import_module(module), name)() for module, name in config['onetime_tasks']]
+        saved = json.loads(Path(config['config_folder'], 'saved.json').read_text(encoding='utf-8'))
+        for task in tasks:
+            task.config = saved
         self.task_executor = types.SimpleNamespace(onetime_tasks=tasks, trigger_tasks=[],
             global_config=types.SimpleNamespace(get_all_visible_configs=lambda: []))
         self.task_manager = types.SimpleNamespace(init_task_errors=[])
+        if switch == 'framework':
+            change_entrypoint()
 modules['ok'].OK = OK
 sys.modules.update(modules)
 sys.modules['PySide6'] = None
-if switch == 'yes':
+def change_entrypoint():
+    if switch == 'source':
+        path = Path(project, 'app', 'old_settings.py')
+        path.write_text(path.read_text(encoding='utf-8').replace("'old-data'", "'new-data'"), encoding='utf-8')
+    else:
+        Path(project, 'main.py').write_text('from app.new_settings import config\\n', encoding='utf-8')
+if switch == 'sandbox':
     original = tempfile.TemporaryDirectory
     class SwitchAtSandboxCreation(original):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
-            Path(project, 'main.py').write_text('from app.new_settings import config\\n', encoding='utf-8')
+            change_entrypoint()
     tempfile.TemporaryDirectory = SwitchAtSandboxCreation
+elif switch in ('copy', 'source'):
+    original_copy = shutil.copytree
+    def switch_after_copy(*args, **kwargs):
+        result = original_copy(*args, **kwargs)
+        change_entrypoint()
+        return result
+    shutil.copytree = switch_after_copy
 sys.argv = [script, project]
 runpy.run_path(script, run_name='__main__')
 '''
-        for switch in (False, True):
+        for switch in ('old', 'new', 'sandbox', 'copy', 'source', 'framework'):
             with self.subTest(switch=switch), make_tmp_tempdir("schema-actual-module") as tmp:
                 project = Path(tmp)
-                self.write(project, {"main.py": "from app.old_settings import config\n", "app/__init__.py": "",
-                    "app/old_settings.py": "config = {'onetime_tasks': [('app.old_task', 'Task')]}\n",
-                    "app/new_settings.py": "config = {'onetime_tasks': [('app.new_task', 'Task')]}\n",
+                selected = 'new' if switch == 'new' else 'old'
+                self.write(project, {"main.py": f"from app.{selected}_settings import config\n", "app/__init__.py": "",
+                    "app/old_settings.py": "config = {'config_folder': 'old-data', 'onetime_tasks': [('app.old_task', 'Task')]}\n",
+                    "app/new_settings.py": "config = {'config_folder': 'new-data', 'onetime_tasks': [('app.new_task', 'Task')]}\n",
                     "app/old_task.py": "class Task:\n    default_config = {'delay': 1}\n",
-                    "app/new_task.py": "class Task:\n    default_config = {'delay': 2}\n"})
+                    "app/new_task.py": "class Task:\n    default_config = {'delay': 2}\n",
+                    "old-data/saved.json": '{"delay": 11}', "new-data/saved.json": '{"delay": 22}',
+                    "old-data/account_scoped_overrides.json": '{"account_registry": {"a": {}}}',
+                    "new-data/account_scoped_overrides.json": '{"account_registry": {"a": {}, "b": {}}}'})
                 completed = subprocess.run([sys.executable, "-c", bootstrap, str(ROOT / "probe_task_schemas.py"),
-                                            str(project), "yes" if switch else "no"],
+                                            str(project), switch],
                                            capture_output=True, text=True, encoding="utf-8", timeout=15)
-                self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
                 result = json.loads(completed.stdout.strip().splitlines()[-1])
-                expected = "new" if switch else "old"
+                if switch in ('sandbox', 'copy', 'source', 'framework'):
+                    self.assertEqual(completed.returncode, 1, result)
+                    self.assertEqual(result.get('error_code'), 'CONFIG_RESOLUTION_FAILED')
+                    self.assertNotIn('schemas', result)
+                    self.assertNotIn('config_module', result)
+                    continue
+                self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+                expected = selected
                 self.assertEqual(result.get("config_module"), f"app.{expected}_settings")
                 self.assertEqual(set(result["schemas"]), {f"app.{expected}_task::Task"})
-                self.assertEqual(result["schemas"][f"app.{expected}_task::Task"]["fields"][0]["default"], 2 if switch else 1)
+                field = result["schemas"][f"app.{expected}_task::Task"]["fields"][0]
+                self.assertEqual(field["default"], 2 if expected == 'new' else 1)
+                self.assertEqual(field["value"], 22 if expected == 'new' else 11)
+                self.assertEqual(result["multiAccount"]["accountCount"], 2 if expected == 'new' else 1)
 
 
 if __name__ == "__main__":
