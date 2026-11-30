@@ -2,6 +2,7 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
+const { EventEmitter } = require('events');
 const { makeTmpDir } = require('./test-tmp');
 
 const projectDir = makeTmpDir('game-connect-contract');
@@ -10,6 +11,7 @@ let selectedProjectDir = projectDir;
 const vscode = {
   workspace: { workspaceFolders: [{ uri: { fsPath: projectDir } }] },
   Disposable: class { constructor(dispose) { this.dispose = dispose; } },
+  window: { createOutputChannel: () => ({ append() {}, appendLine() {}, dispose() {} }) },
 };
 function load(name, mocks) {
   const exports = {};
@@ -21,14 +23,26 @@ function load(name, mocks) {
 }
 const state = load('toolboxState', { vscode });
 const requests = [];
+const overlaySpawns = [];
 let run;
 const { GameConnectService } = load('toolboxConnect', {
   vscode,
+  child_process: {
+    spawn: (python, args, options) => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.killed = false;
+      child.kill = () => { child.killed = true; };
+      overlaySpawns.push({ python, args: Array.from(args), cwd: options.cwd, child });
+      return child;
+    },
+  },
   './localization': { tr: (text, values = {}) => text.replace(/\{(\w+)\}/g, (_, key) => String(values[key])) },
   './toolboxState': state,
   './consolePanel': {
     resolveProjectContext: () => ({ projectDir: selectedProjectDir, pythonPath: 'python' }),
-    pythonScript: () => 'connect_game.py',
+    pythonScript: (_extension, name) => name,
     parseJsonFromStdout: stdout => JSON.parse(stdout.trim().split('\n').at(-1)),
     runPython: async (_python, args, cwd) => {
       requests.push({ args: Array.from(args), cwd });
@@ -117,6 +131,48 @@ const connection = devicesFolder => ({ ok: true, hwnd: 101, pid: 2, title: 'Game
   await unsaved.disconnect();
   assert.deepStrictEqual(requests.at(-1).args, ['connect_game.py', projectDir, '--disconnect', '--devices-folder', laterFolder]);
   unsaved.dispose();
+
+  // A first connection whose IDE write failed has no disk game to fall back to.
+  // Both overlay entry points must follow the same confirmed in-memory state
+  // shown by currentState(), including executor-exit events for another root.
+  state.saveToolboxStateChecked(projectDir, { game: null, overlay: false });
+  const overlayConnection = new GameConnectService({});
+  fs.renameSync = (...args) => {
+    if (String(args[1]).endsWith('ok-script-toolkit-toolbox.json')) throw new Error('simulated toolbox write failure');
+    return originalRename(...args);
+  };
+  try { await overlayConnection.connect(); } finally { fs.renameSync = originalRename; }
+  assert.strictEqual(state.loadToolboxState(projectDir).game, null);
+  assert.strictEqual(overlayConnection.currentState().game.devicesFolder, unsavedFolder);
+  const beforeOverlay = overlaySpawns.length;
+  overlayConnection.setOverlay(true);
+  assert.strictEqual(overlaySpawns.length, beforeOverlay + 1, 'turning on the overlay uses the Python-confirmed connection');
+  assert.deepStrictEqual(overlaySpawns.at(-1).args, ['overlay_host.py', projectDir]);
+  state.notifyExecutorRunning(true, projectDir);
+  assert(overlaySpawns.at(-1).child.killed, 'the executor takes exclusive ownership of the overlay');
+  const anotherProject = path.join(projectDir, 'other-overlay-project');
+  selectedProjectDir = anotherProject;
+  state.saveToolboxStateChecked(anotherProject, { overlay: true, game: null });
+  overlayConnection.setOverlay(true);
+  assert.strictEqual(overlaySpawns.length, beforeOverlay + 1, 'another root cannot inherit the pending connection');
+  state.notifyExecutorRunning(false, projectDir);
+  assert.strictEqual(overlaySpawns.length, beforeOverlay + 2, 'executor exit restores the overlay for its confirmed root');
+  assert.deepStrictEqual(overlaySpawns.at(-1).args, ['overlay_host.py', projectDir]);
+  selectedProjectDir = projectDir;
+  overlayConnection.setOverlay(false);
+  await overlayConnection.disconnect();
+  overlayConnection.dispose();
+
+  const persistedOverlay = new GameConnectService({});
+  state.saveToolboxStateChecked(projectDir, { overlay: false,
+    game: { ...connection(confirmed), connectedAt: 3, devicesFolder: confirmed } });
+  const beforePersisted = overlaySpawns.length;
+  persistedOverlay.setOverlay(true);
+  assert.strictEqual(overlaySpawns.length, beforePersisted + 1, 'ordinary persisted connections still start an overlay');
+  state.notifyExecutorRunning(true, projectDir);
+  state.notifyExecutorRunning(false, projectDir);
+  assert.strictEqual(overlaySpawns.length, beforePersisted + 2, 'ordinary persisted connections still restore after executor exit');
+  persistedOverlay.dispose();
 
   // The released legacy record is recognizable by its connection with no path;
   // explicitly ask Python to clean the old fixed configs directory.

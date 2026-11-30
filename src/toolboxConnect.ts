@@ -75,7 +75,11 @@ export class GameConnectService implements vscode.Disposable {
 
   /** 当前工具箱状态（游戏连接 + 浮层开关），供宿主推送给 webview */
   currentState(): ToolboxState {
-    const projectDir = this.currentProjectDir();
+    return this.stateForProject(this.currentProjectDir());
+  }
+
+  /** Python-confirmed connections stay authoritative until IDE persistence catches up. */
+  private stateForProject(projectDir: string): ToolboxState {
     const state = loadToolboxState(projectDir);
     const confirmed = this.unpersistedConnections.get(projectDir);
     return confirmed ? { ...state, game: confirmed } : state;
@@ -172,7 +176,7 @@ export class GameConnectService implements vscode.Disposable {
       try {
         // Read after earlier Connect operations have completed, so a queued
         // Disconnect receives the store location they actually committed.
-        const game = this.unpersistedConnections.get(projectDir) ?? loadToolboxState(projectDir).game;
+        const game = this.stateForProject(projectDir).game;
         const devicesFolder = game?.devicesFolder;
         const args = [pythonScript(this.extensionUri, 'connect_game.py'), projectDir, '--disconnect'];
         if (typeof devicesFolder === 'string' && devicesFolder.trim()) args.push('--devices-folder', devicesFolder);
@@ -214,7 +218,7 @@ export class GameConnectService implements vscode.Disposable {
     }
     const dir = projectDir || this.currentProjectDir();
     if (!dir) return;
-    const state = loadToolboxState(dir);
+    const state = this.stateForProject(dir);
     if (state.overlay && state.game) {
       this.startOverlayHost(dir);
     }
@@ -292,7 +296,7 @@ export class GameConnectService implements vscode.Disposable {
     saveToolboxState(projectDir, { overlay: enabled });
     this.overlayForwarder?.(enabled);
     // 常驻宿主跟随开关：开着且已连接游戏时保持，关闭即停
-    if (enabled && loadToolboxState(projectDir).game) {
+    if (enabled && this.stateForProject(projectDir).game) {
       this.startOverlayHost(projectDir);
     } else if (!enabled) {
       this.stopOverlayHost();
