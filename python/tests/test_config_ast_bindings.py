@@ -402,7 +402,9 @@ modules['ok'].OK = OK
 sys.modules.update(modules)
 sys.modules['PySide6'] = None
 def change_entrypoint():
-    if switch == 'source':
+    if switch == 'deleted_default':
+        Path(project, 'config.py').unlink()
+    elif switch == 'source':
         path = Path(project, 'app', 'old_settings.py')
         path.write_text(path.read_text(encoding='utf-8').replace("'old-data'", "'new-data'"), encoding='utf-8')
     else:
@@ -414,17 +416,22 @@ if switch == 'sandbox':
             super().__init__(*args, **kwargs)
             change_entrypoint()
     tempfile.TemporaryDirectory = SwitchAtSandboxCreation
-elif switch in ('copy', 'source'):
+elif switch in ('copy', 'source', 'deleted_default'):
     original_copy = shutil.copytree
     def switch_after_copy(*args, **kwargs):
         result = original_copy(*args, **kwargs)
         change_entrypoint()
         return result
     shutil.copytree = switch_after_copy
+elif switch == 'cached_source':
+    stale = types.ModuleType('app.old_settings')
+    stale.__file__ = str(Path(project, 'app', 'new_settings.py'))
+    stale.config = {'config_folder': 'new-data', 'onetime_tasks': [('app.new_task', 'Task')]}
+    sys.modules['app.old_settings'] = stale
 sys.argv = [script, project]
 runpy.run_path(script, run_name='__main__')
 '''
-        for switch in ('old', 'new', 'sandbox', 'copy', 'source', 'framework'):
+        for switch in ('old', 'new', 'sandbox', 'copy', 'source', 'deleted_default', 'cached_source', 'framework'):
             with self.subTest(switch=switch), make_tmp_tempdir("schema-actual-module") as tmp:
                 project = Path(tmp)
                 selected = 'new' if switch == 'new' else 'old'
@@ -436,11 +443,14 @@ runpy.run_path(script, run_name='__main__')
                     "old-data/saved.json": '{"delay": 11}', "new-data/saved.json": '{"delay": 22}',
                     "old-data/account_scoped_overrides.json": '{"account_registry": {"a": {}}}',
                     "new-data/account_scoped_overrides.json": '{"account_registry": {"a": {}, "b": {}}}'})
+                if switch == 'deleted_default':
+                    (project / 'main.py').unlink()
+                    (project / 'app/old_settings.py').rename(project / 'config.py')
                 completed = subprocess.run([sys.executable, "-c", bootstrap, str(ROOT / "probe_task_schemas.py"),
                                             str(project), switch],
                                            capture_output=True, text=True, encoding="utf-8", timeout=15)
                 result = json.loads(completed.stdout.strip().splitlines()[-1])
-                if switch in ('sandbox', 'copy', 'source', 'framework'):
+                if switch in ('sandbox', 'copy', 'source', 'deleted_default', 'cached_source', 'framework'):
                     self.assertEqual(completed.returncode, 1, result)
                     self.assertEqual(result.get('error_code'), 'CONFIG_RESOLUTION_FAILED')
                     self.assertNotIn('schemas', result)

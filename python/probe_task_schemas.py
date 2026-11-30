@@ -722,7 +722,14 @@ def _import_project_config(project_dir, *, config_path=None):
     if config_path is None:
         config_path = _resolve_config_path(project_dir)
     module_name = _config_path_to_module(project_dir, config_path)
-    return importlib.import_module(module_name).config, module_name
+    if not module_name:
+        raise ConfigResolutionError("missing_config_module")
+    module = importlib.import_module(module_name)
+    imported_path = getattr(module, "__file__", None)
+    if (not imported_path
+            or os.path.normcase(os.path.realpath(imported_path)) != os.path.normcase(os.path.realpath(config_path))):
+        raise ConfigResolutionError(f"{module_name}: imported_config_source_mismatch")
+    return module.config, module_name
 
 
 def main():
@@ -740,6 +747,8 @@ def main():
 
     config_path = _resolve_config_path(project_dir)
     config_module_name = _config_path_to_module(project_dir, config_path)
+    if not config_module_name:
+        raise ConfigResolutionError("missing_config_module")
 
     def selected_source():
         try:
@@ -752,7 +761,8 @@ def main():
 
     def ensure_selection_unchanged():
         current_path = _resolve_config_path(project_dir)
-        if (os.path.normcase(os.path.realpath(current_path)) != os.path.normcase(os.path.realpath(config_path))
+        if (not current_path
+                or os.path.normcase(os.path.realpath(current_path)) != os.path.normcase(os.path.realpath(config_path))
                 or selected_source() != config_source):
             raise ConfigResolutionError("config_changed_during_schema_probe: refresh_to_retry")
 
