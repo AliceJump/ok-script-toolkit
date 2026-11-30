@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Configuration AST regressions compared with real Python imports and CLI output."""
+import importlib
 import json
 import os
 from pathlib import Path
@@ -263,6 +264,37 @@ class ConfigAstBindingsTest(unittest.TestCase):
             project = Path(tmp)
             self.write(project, {"main.py": "from uninstalled_review302_settings import config\n", "config.py": "config = {}\n"})
             self.assert_resolution_error(project)
+
+    def test_removed_loaded_project_sources_do_not_become_external(self):
+        for kind in ("module", "package", "namespace"):
+            with self.subTest(kind=kind), make_tmp_tempdir("config-removed-loaded-source") as tmp:
+                project = Path(tmp)
+                top = "removed_review302_source"
+                module = top + ".settings" if kind == "namespace" else top
+                relative = top + ".py" if kind == "module" else top + (
+                    "/settings.py" if kind == "namespace" else "/__init__.py")
+                self.write(project, {"main.py": f"from {module} import config\n",
+                    relative: "config = {'windows': {'title': 'Selected'}}\n",
+                    "config.py": "config = {'windows': {'title': 'Unselected fallback'}}\n"})
+                with patch.object(sys, "path", [str(project), *sys.path]), patch.dict(sys.modules):
+                    importlib.import_module(module)
+                    source = project / (top + ".py" if kind == "module" else top)
+                    source.rename(project / "moved-source")
+                    with self.assertRaises(probe.ConfigResolutionError) as caught:
+                        probe._resolve_config_path(str(project))
+                    self.assertEqual(caught.exception.error_code, "CONFIG_RESOLUTION_FAILED")
+
+    def test_loaded_dependency_in_project_venv_stays_external(self):
+        with make_tmp_tempdir("config-installed-in-project") as tmp:
+            project = Path(tmp)
+            installed = project / ".venv" / "site-packages"
+            top = "installed_review302_dependency"
+            self.write(installed, {top + "/__init__.py": "", top + "/config.py": "setting = True\n"})
+            self.write(project, {"main.py": f"import {top}.config\n",
+                                 "config.py": "config = {'windows': {'title': 'Local'}}\n"})
+            with patch.object(sys, "path", [str(project), str(installed), *sys.path]), patch.dict(sys.modules):
+                importlib.import_module(top + ".config")
+                self.assertEqual(probe._resolve_config_path(str(project)), str(project / "config.py"))
 
     def test_template_sections_use_the_last_binding(self):
         with make_tmp_tempdir("config-last-template-section") as tmp:

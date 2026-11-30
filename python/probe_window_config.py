@@ -253,7 +253,21 @@ def _is_external_module(project_dir, module):
     if os.path.isdir(local) or os.path.isfile(local + ".py"):
         return False
     try:
-        return importlib.util.find_spec(top) is not None
+        spec = importlib.util.find_spec(top)
+        if spec is None:
+            return False
+        # find_spec reuses an already imported module's spec. A removed project
+        # source must stay a broken local declaration, not become "external".
+        # Match its top-level import location rather than the entire project:
+        # installed dependencies may legitimately live in project/.venv/.
+        normalized = lambda value: os.path.normcase(os.path.abspath(value))
+        local = normalized(local)
+        if spec.origin and normalized(spec.origin) in {
+                local + ".py", normalized(os.path.join(local, "__init__.py"))}:
+            return False
+        if any(normalized(location) == local for location in spec.submodule_search_locations or ()):
+            return False
+        return True
     except (ImportError, ValueError, AttributeError):
         return False
 
