@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Python 侧审阅修复回归测试：覆盖参数保存与还原、元组任务解析、坏任务隔离、PO 解析与浮层截图目录隔离。"""
 import importlib.util
+import io
 import json
 import os
 import re
@@ -10,7 +11,7 @@ import textwrap
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from _test_tmp import make_tmp_tempdir
 
@@ -234,6 +235,55 @@ class AuditFixesTest(unittest.TestCase):
         literal = connect._compile_title({"title": "Endfield (64-bit)", "title_is_regex": False})
         self.assertIsInstance(literal, str)
         self.assertEqual(literal, "Endfield (64-bit)")
+
+    def test_connect_rejects_unknown_title_before_selecting_same_exe_launcher(self):
+        import probe_window_config  # Load before replacing stdout for the JSON response.
+
+        connect = _load_module("audit_connect_unresolved", "connect_game.py")
+        devices = type("Devices", (dict,), {})(connect.DEVICES_DEFAULTS)
+        devices.save_file = Mock()
+        config_type = Mock(return_value=devices)
+        find = Mock(return_value=("Launcher", 456, "game.exe", 0, 0, 640, 480, []))
+        config_mod = types.ModuleType("ok.util.config")
+        config_mod.Config = config_type
+        window_mod = types.ModuleType("ok.util.window")
+        window_mod.find_hwnd = find
+        process_mod = types.ModuleType("win32process")
+        process_mod.GetWindowThreadProcessId = Mock(return_value=(1, 2))
+        with make_tmp_tempdir("connect-unresolved-title") as tmp, \
+             patch.dict(sys.modules, {"ok.util.config": config_mod, "ok.util.window": window_mod,
+                                      "win32process": process_mod}), \
+             patch.object(sys, "path", list(sys.path)), patch.object(connect.os, "chdir"):
+            config = Path(tmp) / "config.py"
+            for expression in ('re.compile("^game$", runtime_flags())', 'runtime_title()'):
+                config.write_text(
+                    'config = {"windows": {"exe": ["game.exe"], "title": ' + expression + '}}\n'
+                    'raise AssertionError("project code must not execute")\n', encoding="utf-8")
+                response = io.StringIO()
+                with self.subTest(title=expression), patch.object(sys, "argv", ["connect_game.py", tmp]), \
+                     patch.object(sys, "stdout", response), self.assertRaises(SystemExit) as stopped:
+                    connect.main()
+                self.assertEqual(stopped.exception.code, 1)
+                self.assertEqual(json.loads(response.getvalue()), {"ok": False, "error": "WINDOW_TITLE_UNRESOLVED"})
+                find.assert_not_called()
+                config_type.assert_not_called()
+                devices.save_file.assert_not_called()
+
+            # Disconnect must remain available even when matching configuration is unresolved.
+            with patch.object(sys, "argv", ["connect_game.py", tmp, "--disconnect"]), \
+                 patch.object(sys, "stdout", io.StringIO()):
+                connect.main()
+            devices.save_file.assert_called_once()
+            find.assert_not_called()
+
+            for fields in ('', ', "title": None'):
+                config.write_text('config = {"windows": {"exe": ["game.exe"]' + fields + '}}\n', encoding="utf-8")
+                response = io.StringIO()
+                with self.subTest(fields=fields), patch.object(sys, "argv", ["connect_game.py", tmp]), \
+                     patch.object(sys, "stdout", response):
+                    connect.main()
+                self.assertEqual(find.call_args.args[:2], (None, ["game.exe"]))
+                self.assertEqual(json.loads(response.getvalue())["hwnd"], 456)
 
     def test_selected_package_config_imports_for_overlay_and_schema(self):
         for relative_path, main_text, module_name in (

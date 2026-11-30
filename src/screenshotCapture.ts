@@ -26,6 +26,8 @@ export interface WindowConfig {
   title?: string;
   title_is_regex?: boolean;
   title_regex_flags?: number;
+  /** False when a declared title or its regex flags cannot be read statically. */
+  title_resolved?: boolean;
   hwnd_class?: string;
   top_hwnd_class?: string;
   /**
@@ -53,6 +55,7 @@ interface ProbeWindowConfigResult {
   title?: string;
   title_is_regex?: boolean;
   title_regex_flags?: number;
+  title_resolved?: boolean;
   hwnd_class?: string;
   top_hwnd_class?: string;
   coco_feature_json?: string | null;
@@ -69,6 +72,7 @@ function windowConfigFromProbe(parsed: ProbeWindowConfigResult | undefined): Win
     title: parsed.title,
     title_is_regex: parsed.title_is_regex,
     title_regex_flags: parsed.title_regex_flags,
+    title_resolved: parsed.title_resolved,
     hwnd_class: parsed.hwnd_class,
     top_hwnd_class: parsed.top_hwnd_class,
     cocoFeatureJson: parsed.coco_feature_json ?? undefined,
@@ -176,10 +180,14 @@ export async function captureGameWindow(outputPath: string, methodOverride?: str
     }
     captureLogger(`[capture] probe_ms=${Date.now() - started}`);
   }
+  if (windowConfig?.title_resolved === false) {
+    return { ok: false, reason: 'failed', error: tr('windowTitleUnresolved') };
+  }
 
   let titleRegex: string | undefined;
   let titleIsRegex = false;
   let titleRegexFlags: number | undefined;
+  let titleResolved = windowConfig?.title_resolved;
   let exeNames: string[] | undefined;
   let hwndClass: string | undefined;
   let topHwndClass: string | undefined;
@@ -206,6 +214,7 @@ export async function captureGameWindow(outputPath: string, methodOverride?: str
     if (titleRegex === undefined) return { ok: false, reason: 'cancelled' };
     titleIsRegex = Boolean(titleRegex);
     titleRegexFlags = 0;
+    titleResolved = true;
   }
 
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
@@ -216,6 +225,7 @@ export async function captureGameWindow(outputPath: string, methodOverride?: str
       title: titleRegex,
       title_is_regex: titleRegex ? titleIsRegex : undefined,
       title_regex_flags: titleRegex ? titleRegexFlags : undefined,
+      title_resolved: titleResolved,
       hwnd_class: hwndClass,
       top_hwnd_class: topHwndClass,
     })
@@ -240,7 +250,7 @@ function runCaptureScript(
   const started = Date.now();
   const windowConfig = configJson
     ? JSON.parse(configJson)
-    : { title: titlePattern, title_is_regex: Boolean(titlePattern), title_regex_flags: 0 };
+    : { title: titlePattern, title_is_regex: Boolean(titlePattern), title_regex_flags: 0, title_resolved: true };
   return worker.capture(outputPath, windowConfig, method).then((): CaptureOutcome => {
     captureLogger(`[capture] request_ms=${Date.now() - started}`);
     if (!fs.existsSync(outputPath)) {
@@ -249,6 +259,7 @@ function runCaptureScript(
     return { ok: true };
   }, (error: Error): CaptureOutcome => {
     captureLogger(`[capture] ${error.message}`);
-    return { ok: false, reason: 'failed', error: error.message };
+    return { ok: false, reason: 'failed', error: error.message === 'WINDOW_TITLE_UNRESOLVED'
+      ? tr('windowTitleUnresolved') : error.message };
   });
 }

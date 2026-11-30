@@ -89,8 +89,42 @@ _wgc_session = None
 _log_timing('imports', _SCRIPT_STARTED)
 
 
-def _build_title_matcher(title, title_is_regex=None, *, has_exe_or_class=False, title_regex_flags=None):
+def _require_resolved_title(title_resolved):
+    if title_resolved is False:
+        raise ValueError('WINDOW_TITLE_UNRESOLVED')
+
+
+def _complete_window_config(config, project_dir):
+    """Recover missing protocol fields without dropping an unresolved project title."""
+    config = dict(config)
+    _require_resolved_title(config.get('title_resolved'))
+    title = config.get('title')
+    if project_dir and (config.get('title_resolved') is None or config.get('top_hwnd_class') is None
+                        or (title and (config.get('title_is_regex') is None
+                                      or config.get('title_regex_flags') is None))):
+        from probe_window_config import probe_project_config
+        probed = probe_project_config(project_dir)
+        if probed.get('ok'):
+            # Old hosts may have removed the title or the new marker. Its absence
+            # must never grant permission to match by executable alone.
+            if config.get('title_resolved') is None or probed.get('title_resolved') is False:
+                config['title_resolved'] = probed.get('title_resolved')
+            if title and probed.get('title') == title:
+                for key in ('title_is_regex', 'title_regex_flags'):
+                    if config.get(key) is None:
+                        config[key] = probed.get(key)
+            if config.get('top_hwnd_class') is None and probed.get('top_hwnd_class'):
+                config['top_hwnd_class'] = probed['top_hwnd_class']
+        elif config.get('title_resolved') is None:
+            raise ValueError('WINDOW_TITLE_UNRESOLVED')
+    _require_resolved_title(config.get('title_resolved'))
+    return config
+
+
+def _build_title_matcher(title, title_is_regex=None, *, has_exe_or_class=False, title_regex_flags=None,
+                         title_resolved=None):
     """对齐 ok.util.window.find_hwnd 的 title 参数契约（str 精确相等，Pattern 正则搜索）。"""
+    _require_resolved_title(title_resolved)
     if not title:
         return None
     if isinstance(title, re.Pattern):
@@ -478,6 +512,7 @@ def capture(
     top_hwnd_class=None,
     title_is_regex=None,
     title_regex_flags=None,
+    title_resolved=None,
 ):
     """Find game window and capture a single frame.
 
@@ -492,6 +527,7 @@ def capture(
         title_is_regex,
         has_exe_or_class=bool(exe_names or hwnd_class),
         title_regex_flags=title_regex_flags,
+        title_resolved=title_resolved,
     )
     find_kwargs = {'class_name': hwnd_class}
     if top_hwnd_class is not None:
@@ -588,6 +624,7 @@ def main():
     title = args.title_regex
     title_is_regex = True if args.title_regex else None
     title_regex_flags = 0 if args.title_regex else None
+    title_resolved = True if args.title_regex else None
 
     if args.config_file:
         try:
@@ -596,6 +633,8 @@ def main():
             exe_names = exe_names or cfg.get("exe")
             hwnd_class = hwnd_class or cfg.get("hwnd_class")
             top_hwnd_class = top_hwnd_class or cfg.get("top_hwnd_class")
+            if title_resolved is None:
+                title_resolved = cfg.get("title_resolved")
             if not title and cfg.get("title"):
                 title = cfg.get("title")
                 title_is_regex = cfg.get("title_is_regex")
@@ -608,6 +647,8 @@ def main():
             exe_names = exe_names or cfg.get("exe")
             hwnd_class = hwnd_class or cfg.get("hwnd_class")
             top_hwnd_class = top_hwnd_class or cfg.get("top_hwnd_class")
+            if title_resolved is None:
+                title_resolved = cfg.get("title_resolved")
             if not title and cfg.get("title"):
                 title = cfg.get("title")
                 title_is_regex = cfg.get("title_is_regex")
@@ -615,16 +656,19 @@ def main():
         except json.JSONDecodeError as exc:
             print(f"Invalid config JSON: {exc}", file=sys.stderr)
 
-    # 从项目 config 加载 blur_area / screenshot_processor
-    processor = None
-    if args.project_dir:
-        started = time.perf_counter()
-        processor = load_screenshot_processor(args.project_dir)
-        _log_timing('load_project_config', started)
-
     print(f"Searching: exe={exe_names}, title={title!r}, class={hwnd_class}, top_class={top_hwnd_class}, method={args.method}")
 
     try:
+        config = _complete_window_config({
+            'title': title, 'title_is_regex': title_is_regex, 'title_regex_flags': title_regex_flags,
+            'title_resolved': title_resolved, 'top_hwnd_class': top_hwnd_class,
+        }, args.project_dir)
+        # Check static target constraints before importing project processors.
+        processor = None
+        if args.project_dir:
+            started = time.perf_counter()
+            processor = load_screenshot_processor(args.project_dir)
+            _log_timing('load_project_config', started)
         capture(
             args.output_path,
             exe_names,
@@ -632,9 +676,10 @@ def main():
             processor=processor,
             method=args.method,
             title=title,
-            top_hwnd_class=top_hwnd_class,
-            title_is_regex=title_is_regex,
-            title_regex_flags=title_regex_flags,
+            top_hwnd_class=config.get('top_hwnd_class'),
+            title_is_regex=config.get('title_is_regex'),
+            title_regex_flags=config.get('title_regex_flags'),
+            title_resolved=config.get('title_resolved'),
         )
     except Exception as exc:
         print(f"Capture failed: {exc}", file=sys.stderr)
@@ -677,6 +722,9 @@ def _source_signature(filename):
 
 def warm_capture_session(project_dir, method='auto', load_project=True):
     """提前导入项目及初始化后台 WGC，丢弃首帧；不写文件、不激活窗口。"""
+    from probe_window_config import probe_project_config
+    config = probe_project_config(project_dir)
+    _require_resolved_title(config.get('title_resolved'))
     if load_project:
         load_screenshot_processor(project_dir)
     if method not in ('auto', 'wgc'):
@@ -690,8 +738,6 @@ def warm_capture_session(project_dir, method='auto', load_project=True):
     except Exception as exc:
         print(f"WGC warmup unavailable: {exc}", file=sys.stderr)
         return False
-    from probe_window_config import probe_project_config
-    config = probe_project_config(project_dir)
     # 没有明确目标时，不在后台猜测窗口或弹输入框。
     if not config.get('ok') or not (config.get('exe') or config.get('hwnd_class') or config.get('title')):
         return False
@@ -700,6 +746,7 @@ def warm_capture_session(project_dir, method='auto', load_project=True):
         config.get('title_is_regex'),
         has_exe_or_class=bool(config.get('exe') or config.get('hwnd_class')),
         title_regex_flags=config.get('title_regex_flags'),
+        title_resolved=config.get('title_resolved'),
     )
     find_kwargs = {'class_name': config.get('hwnd_class')}
     if config.get('top_hwnd_class') is not None:
@@ -742,40 +789,20 @@ def serve():
                 project_warmed = True
                 sources = _project_sources(project_dir)
             else:
+                config = _complete_window_config(request.get('window_config') or {}, project_dir)
                 processor = load_screenshot_processor(project_dir) if project_dir else None
                 _log_timing('load_project_config', started)
-                config = request.get('window_config') or {}
-                title = config.get('title')
-                title_is_regex = config.get('title_is_regex')
-                title_regex_flags = config.get('title_regex_flags')
-                top_hwnd_class = config.get('top_hwnd_class')
-                # 兼容未携带 title_is_regex / top_hwnd_class 的旧宿主请求（如子仓 ScreenshotCapture）
-                if project_dir and (
-                    (title and (title_is_regex is None or title_regex_flags is None)) or top_hwnd_class is None
-                ):
-                    try:
-                        from probe_window_config import probe_project_config
-                        probed = probe_project_config(project_dir)
-                        if probed.get('ok'):
-                            if title and probed.get('title') == title:
-                                if title_is_regex is None:
-                                    title_is_regex = probed.get('title_is_regex')
-                                if title_regex_flags is None:
-                                    title_regex_flags = probed.get('title_regex_flags')
-                            if top_hwnd_class is None and probed.get('top_hwnd_class'):
-                                top_hwnd_class = probed.get('top_hwnd_class')
-                    except Exception:
-                        pass
                 capture(
                     request['output_path'],
                     config.get('exe'),
                     config.get('hwnd_class'),
                     processor=processor,
                     method=request.get('method', 'auto'),
-                    title=title,
-                    top_hwnd_class=top_hwnd_class,
-                    title_is_regex=title_is_regex,
-                    title_regex_flags=title_regex_flags,
+                    title=config.get('title'),
+                    top_hwnd_class=config.get('top_hwnd_class'),
+                    title_is_regex=config.get('title_is_regex'),
+                    title_regex_flags=config.get('title_regex_flags'),
+                    title_resolved=config.get('title_resolved'),
                 )
                 if project_dir:
                     sources = _project_sources(project_dir)

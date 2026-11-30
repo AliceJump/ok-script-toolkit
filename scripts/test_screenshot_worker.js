@@ -4,6 +4,92 @@ const path = require('path');
 const { ScreenshotWorker } = require('../out/screenshotWorker');
 const { makeTmpDir } = require('./test-tmp');
 
+async function testUnresolvedTitleContract() {
+  const vm = require('vm');
+  const out = path.resolve(__dirname, '../out');
+  const project = makeTmpDir('capture-title-contract');
+  const output = path.join(project, 'shot.png');
+  const strings = require('../l10n/bundle.l10n.json');
+  const tr = (key, args = {}) => (strings[key] || key).replace(/\{(\w+)\}/g, (_match, name) => String(args[name]));
+  const state = { probe: {}, captures: [], prompts: 0, failure: undefined };
+  const worker = class {
+    async probe() { return state.probe; }
+    async capture(file, config) {
+      state.captures.push(config);
+      if (state.failure) throw new Error(state.failure);
+      fs.writeFileSync(file, 'frame');
+    }
+    dispose() {}
+  };
+  function load(name, mocks) {
+    const exports = {};
+    vm.runInNewContext(fs.readFileSync(path.join(out, `${name}.js`), 'utf8'), {
+      exports, __dirname: out, console, Error,
+      require: key => Object.hasOwn(mocks, key) ? mocks[key] : require(key),
+    }, { filename: `${name}.js` });
+    return exports;
+  }
+  const capture = load('screenshotCapture', {
+    vscode: {
+      workspace: { getConfiguration: () => ({ get: () => undefined }) },
+      window: {
+        showInformationMessage() {},
+        async showInputBox() { state.prompts++; return '^manual$'; },
+      },
+    },
+    './localization': { tr },
+    './projectConfig': { resolveProjectDir: () => project },
+    './screenshotWorker': { ScreenshotWorker: worker },
+    child_process: { execFile(_python, _args, _options, callback) { callback(null, JSON.stringify(state.probe), ''); } },
+  });
+  try {
+    for (const title of [null, '^game$']) {
+      state.probe = { ok: true, exe: ['game.exe'], title, title_is_regex: true, title_resolved: false };
+      assert.strictEqual((await capture.probeWindowConfig(project, 'python')).title_resolved, false);
+      const result = await capture.captureGameWindow(output);
+      assert.strictEqual(result.ok, false);
+      assert.strictEqual(result.error, strings.windowTitleUnresolved);
+      assert.strictEqual(state.captures.length, 0, 'unknown title must not submit an exe-only capture');
+      assert.strictEqual(state.prompts, 0, 'unknown title must not offer an unconstrained fallback');
+      assert.strictEqual(fs.existsSync(output), false);
+    }
+    state.probe = { ok: true, exe: ['game.exe'], title: '^game$', title_is_regex: true,
+      title_regex_flags: 2, title_resolved: true };
+    assert.strictEqual((await capture.captureGameWindow(output)).ok, true);
+    assert.strictEqual(state.captures[0].title_resolved, true);
+    assert.strictEqual(state.captures[0].title_regex_flags, 2);
+    state.failure = 'WINDOW_TITLE_UNRESOLVED';
+    assert.strictEqual((await capture.captureGameWindow(output)).error, strings.windowTitleUnresolved,
+      'worker rejection after a fresh project probe must also be localized');
+    state.failure = undefined;
+    state.probe = { ok: true, exe: ['game.exe'] };
+    await capture.captureGameWindow(output);
+    assert.strictEqual(state.captures.at(-1).title_resolved, undefined, 'old probe results must request Python revalidation');
+    state.probe = { ok: true };
+    await capture.captureGameWindow(output);
+    assert.strictEqual(state.prompts, 1);
+    assert.strictEqual(state.captures.at(-1).title_resolved, true, 'a user-entered regex explicitly supplies the target');
+  } finally { capture.disposeCaptureWorker(); }
+
+  const statuses = [];
+  const { GameConnectService } = load('toolboxConnect', {
+    vscode: {}, './localization': { tr },
+    './consolePanel': {
+      resolveProjectContext: () => ({ projectDir: project, pythonPath: 'python' }),
+      pythonScript: () => 'connect_game.py',
+      runPython: async () => { throw new Error('WINDOW_TITLE_UNRESOLVED'); },
+    },
+    './toolboxState': {
+      onToolboxStateChange: () => ({ dispose() {} }),
+      onExecutorRunningChange: () => ({ dispose() {} }),
+    },
+  });
+  const connect = new GameConnectService({});
+  connect.attachUi(message => statuses.push(message), () => {});
+  await connect.connect();
+  assert(statuses.at(-1).includes(strings.windowTitleUnresolved), 'connection errors must identify the unresolved title');
+}
+
 const tmp = makeTmpDir('capture-worker');
 const script = path.join(tmp, 'worker.js');
 fs.writeFileSync(script, `
@@ -44,6 +130,7 @@ rl.on('line', line => {
 `);
 
 (async () => {
+  await testUnresolvedTitleContract();
   const logs = [];
   const worker = new ScreenshotWorker(process.execPath, script, tmp, line => logs.push(line), 2000);
   try {

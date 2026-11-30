@@ -57,12 +57,11 @@ def _plain(value):
 
 def _compile_title(win: dict):
     """还原 windows.title：若原配置为 re.compile(...)，恢复为正则对象供 find_hwnd 匹配。"""
-    raw_title = _plain(win.get("title")) if isinstance(win.get("title"), str) else None
+    if win.get("title_resolved") is False:
+        raise ValueError("WINDOW_TITLE_UNRESOLVED")
+    raw_title = win.get("title") if isinstance(win.get("title"), str) else None
     if raw_title and bool(win.get("title_is_regex")):
-        try:
-            return re.compile(raw_title, int(win.get("title_regex_flags") or 0))
-        except re.error:
-            return raw_title
+        return re.compile(raw_title, int(win.get("title_regex_flags") or 0))
     return raw_title
 
 
@@ -123,7 +122,12 @@ def main():
     if isinstance(exe, str):
         exe = [exe]
     exe_names = [e for e in (exe or []) if _plain(e)]
-    title = _compile_title(win)
+    title = None
+    if not disconnect:
+        try:
+            title = _compile_title(win)
+        except (ValueError, re.error) as exc:
+            _emit_error(str(exc))
     hwnd_class = _plain(win.get("hwnd_class")) if isinstance(win.get("hwnd_class"), str) else None
     top_hwnd_class = _plain(win.get("top_hwnd_class")) if isinstance(win.get("top_hwnd_class"), str) else None
 

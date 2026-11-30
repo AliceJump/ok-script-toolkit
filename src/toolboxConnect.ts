@@ -126,8 +126,9 @@ export class GameConnectService implements vscode.Disposable {
           this.startOverlayHost(projectDir);
         }
       } catch (e) {
+        const message = e instanceof Error ? e.message : String(e);
         this.reportStatus(tr('Failed to connect game window: {error}', {
-          error: e instanceof Error ? e.message : String(e),
+          error: message === 'WINDOW_TITLE_UNRESOLVED' ? tr('windowTitleUnresolved') : message,
         }));
       }
     });

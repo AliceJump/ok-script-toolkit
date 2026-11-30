@@ -23,7 +23,7 @@
 | ----- | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | --------------------------------------------- | ---------------------------------------------------------------------- |
 | **甲** | **① ② ④**                           | 枚举 3 项 + 模板目录 1 项 + i18n 4 项 + 角色 5 项 + 效果 1 项 + Position 发布路径 2 项                                                                                                        | **16**                 | 能被团队约定，也能被我覆盖；**不碰 `config.py`**              | `projectConfig.ts` 的 `xxxSetting()`；子仓 `OkScriptToolkitSettings.xxx()` |
 | **乙** | **② ③ ④** | `templates.cocoAnnotations` | **1** | 项目约定或 `config.py`；没有个人偏好层 | `cocoFeaturePath.ts` / 子仓 `core/CocoFeaturePath.kt` |
-| **丙** | **③**                               | `windows.{exe, title, title_is_regex, title_regex_flags, hwnd_class, top_hwnd_class, args}`                                                                               | **7**（另有 1 项是死字段，见 §9） | 只有 `config.py` 这一层；探不到时**交互式兜底**（让用户手输窗口标题正则） | `python/probe_window_config.py`                                        |
+| **丙** | **③**                               | `windows.{exe, title, title_is_regex, title_regex_flags, title_resolved, hwnd_class, top_hwnd_class, args}`                                                                               | **8**（另有 1 项是死字段，见 §9） | 只有 `config.py` 这一层；探不到时**交互式兜底**（让用户手输窗口标题正则） | `python/probe_window_config.py`                                        |
 | **丁** | **① ④**                             | `displayLocale` / `enableInlayHints` / `annotationKeybindings` / `copyCoordsSpace` / `enableTemplateGallery` / `okScriptProjectPath` / `okScriptPython` / `captureMethod` | **8**（父仓 7 / 子仓 6）     | 只属于**我这台机器 / 我个人**；**不碰项目文件**                 | `getConfiguration().get()`；子仓直接读 `SettingsState`                       |
 | **戊** | 独立探测链（`okScriptProjectPath` → 自动探测） | 项目根解析                                                                                                                                                 | **2 条**                | "到哪儿去找这个项目"                                   | 父仓 `resolveProjectDir()`；子仓 `core/ProjectDirResolution.kt`             |
 | **己** | **② ④**                             | `executor.startupHooks.{before,after}ConfigImport`                                                                                                    | **2**                  | 约定文件 + 内置兜底；**没有 IDE 设置**，且**只由执行器读**（插件不读）   | `python/run_executor.py`                                               |
@@ -170,7 +170,7 @@
 ## 4. 丙型 · ③：只有 `config.py` 这一层（窗口匹配，6 项）
 
 **层组合 = ③**：**没有 ①（没有 IDE 设置）、没有 ②（约定文件里没有对应字段）**，  
-兜底也不是常量而是**交互式**的 —— 探不到可用配置时，让用户手输窗口标题正则。
+没有配置窗口目标时使用**交互式兜底**，让用户手输窗口标题正则。已声明但无法静态确定的标题或正则 flags 会阻止连接、截图和预热，不退化为仅按进程匹配。
 
 ⚠️ 本节表格输出里，`coco_feature_json` **不是终点**，它是 §3（乙型）那条链的**中间层**；
 `capture_method` 是未接线字段（见 §9）。
@@ -194,7 +194,8 @@
 | `exe`                  | 游戏进程名（可多个），用于**找游戏窗口**              | 父仓 / 子仓截图；`capture_game_window.py`；`connect_game.py`                                                                                                             |
 | `title`                | 窗口标题（字面量或正则文本）                      | 同上                                                                                                                                                               |
 | `title_is_regex`       | 标识 `title` 是否来自 `re.compile(...)`   | `screenshotCapture.ts`、`capture_game_window.py`、`connect_game.py`（还原 `re.Pattern` 以对齐 `find_hwnd` 语义）                                                           |
-| `title_regex_flags` | 静态正则 flags（整数、`re` 标志或按位或） | 两端截图宿主、`capture_game_window.py`、`connect_game.py` 保留大小写等匹配语义 |
+| `title_regex_flags` | 静态正则 flags（整数、`re` 标志、按位或或简单模块常量） | 两端截图宿主、`capture_game_window.py`、`connect_game.py` 保留大小写等匹配语义 |
+| `title_resolved` | 标题及其 flags 是否已静态解析；未声明或显式 `None` 的标题视为已解析 | 两端保留 `false`，Python 在查找窗口前拒绝；旧请求缺少此字段时重新探测 |
 | `hwnd_class`           | 窗口类名                                | 同上                                                                                                                                                               |
 | `top_hwnd_class`       | **顶层**窗口类名（游戏被嵌在别的窗口里时用）            | `screenshotCapture.ts`、`capture_game_window.py`、`connect_game.py`                                                                                                |
 | `args`（`windows.args`） | **游戏启动参数**（如 `-start=xxx_launcher`） | **只有 `connect_game.py`** —— 框架 `start_device()` 拼启动命令时只认全局配置 "Launch with DX11"，**没有读 `windows.args` 的入口**；项目以往靠 `main.py` 里的猴子补丁补这一步，而插件不走 `main.py`，所以必须自己读自己传 |

@@ -11,7 +11,8 @@
 用法: python probe_window_config.py <project_dir>
 输出(最后一行 JSON):
   {"ok": true, "config_path": "...", "exe": [...], "title": "...",
-   "title_is_regex": false, "title_regex_flags": 0, "hwnd_class": "...", "top_hwnd_class": "...",
+   "title_is_regex": false, "title_regex_flags": 0, "title_resolved": true,
+   "hwnd_class": "...", "top_hwnd_class": "...",
    "coco_feature_json": "assets/coco_annotations.json"}
 """
 import ast
@@ -162,6 +163,8 @@ def _is_regex_compile_call(node):
     return (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "re"
         and node.func.attr == "compile"
         and bool(node.args)
         and isinstance(node.args[0], ast.Constant)
@@ -169,48 +172,97 @@ def _is_regex_compile_call(node):
     )
 
 
-def _static_regex_flags(node):
+def _static_regex_flags(node, constants=None):
     """读取静态整数、re 标志和按位或，不执行项目表达式。"""
     if isinstance(node, ast.Constant) and isinstance(node.value, int) and node.value >= 0:
         return node.value
+    if isinstance(node, ast.Name):
+        return (constants or {}).get(node.id)
     if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "re":
         value = getattr(re, node.attr, None)
         if isinstance(value, re.RegexFlag):
             return int(value)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        left, right = _static_regex_flags(node.left), _static_regex_flags(node.right)
+        left = _static_regex_flags(node.left, constants)
+        right = _static_regex_flags(node.right, constants)
         if left is not None and right is not None:
             return left | right
     return None
 
 
-def _regex_compile_flags(node):
+def _regex_flag_constants(tree, config_dict):
+    """Track simple module constants before config; conditional writes invalidate them."""
+    constants = {}
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign) and statement.value is config_dict:
+            return constants
+        value = _static_regex_flags(statement.value, constants) if isinstance(
+            statement, (ast.Assign, ast.AnnAssign)
+        ) else None
+        # A branch/loop/import may replace an earlier constant. Do not guess its outcome.
+        for node in ast.walk(statement):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                constants.pop(node.id, None)
+            elif isinstance(node, ast.alias):
+                constants.pop(node.asname or node.name.split('.')[0], None)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                constants.pop(node.name, None)
+        if value is not None:
+            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    constants[target.id] = value
+    # A config inside a branch has no unambiguous top-level evaluation point.
+    return {}
+
+
+def _regex_compile_flags(node, constants=None):
+    # **kwargs can supply flags too; do not silently treat an unknown mapping as 0.
+    if len(node.args) > 2 or len(node.keywords) > 1 or any(
+        keyword.arg != "flags" for keyword in node.keywords
+    ) or (len(node.args) > 1 and node.keywords):
+        return None
     flag_node = node.args[1] if len(node.args) > 1 else next(
         (keyword.value for keyword in node.keywords if keyword.arg == "flags"), None
     )
-    return 0 if flag_node is None else _static_regex_flags(flag_node)
+    return 0 if flag_node is None else _static_regex_flags(flag_node, constants)
 
 
-def _extract_sub_dict(config_dict, name, allowed_keys):
+def _extract_sub_dict(config_dict, name, allowed_keys, regex_constants=None):
     """从 config dict 里取出 `name` 子字典中 [allowed_keys] 覆盖的那些键。"""
     if not config_dict:
-        return {}
-    for key, value in zip(config_dict.keys, config_dict.values):
+        return {"title_resolved": False} if name == "windows" else {}
+    items = zip(config_dict.keys, config_dict.values)
+    if name == "windows":
+        section = _static_dict_item(config_dict, name)
+        if not isinstance(section, ast.Dict):
+            return {"title_resolved": section is _STATIC_MISSING}
+        items = [(ast.Constant(value=name), section)]
+    for key, value in items:
         if isinstance(key, ast.Constant) and key.value == name and isinstance(value, ast.Dict):
             result = {}
             for sub_key, sub_value in zip(value.keys, value.values):
                 if isinstance(sub_key, ast.Constant) and sub_key.value in allowed_keys:
                     result[sub_key.value] = _extract_value(sub_value)
-                    if name == "windows" and sub_key.value == "title" and isinstance(result.get("title"), str):
-                        result["title_is_regex"] = _is_regex_compile_call(sub_value)
-                        if result["title_is_regex"]:
-                            flags = _regex_compile_flags(sub_value)
-                            if flags is None:
-                                # 未知 flags 与动态 title 一样视为不可静态解析，不悄悄改成无 flags。
-                                result["title"] = None
-                                result.pop("title_is_regex", None)
-                            else:
-                                result["title_regex_flags"] = flags
+            if name == "windows":
+                # Missing/disabled and unresolved are different: dropping an unknown
+                # title would turn a game+exe filter into an unsafe exe-only match.
+                title_node = _static_dict_item(value, "title")
+                result["title_resolved"] = title_node is _STATIC_MISSING or (
+                    isinstance(title_node, ast.Constant)
+                    and (title_node.value is None or isinstance(title_node.value, str))
+                )
+                if _is_regex_compile_call(title_node):
+                    result["title"] = title_node.args[0].value
+                    result["title_is_regex"] = True
+                    flags = _regex_compile_flags(title_node, regex_constants)
+                    result["title_resolved"] = flags is not None
+                    if flags is not None:
+                        result["title_regex_flags"] = flags
+                elif isinstance(title_node, ast.Constant) and isinstance(title_node.value, str):
+                    result["title_is_regex"] = False
+                elif title_node is not _STATIC_MISSING:
+                    result["title"] = None
             return result
     return {}
 
@@ -219,7 +271,9 @@ def _extract_config_dict_keys(config_path):
     """用 AST 解析 config.py，提取 windows 子字典的窗口匹配字段。"""
     with open(config_path, encoding="utf-8") as f:
         tree = ast.parse(f.read(), filename=config_path)
-    return _extract_sub_dict(_find_config_dict(tree), "windows", WINDOWS_SUB_KEYS)
+    config_dict = _find_config_dict(tree)
+    return _extract_sub_dict(config_dict, "windows", WINDOWS_SUB_KEYS,
+                             _regex_flag_constants(tree, config_dict))
 
 
 def _extract_template_matching_keys(config_path):
@@ -363,12 +417,15 @@ def probe_project_config(project_dir):
         }
 
     with open(config_path, encoding="utf-8") as f:
-        config_dict = _find_config_dict(ast.parse(f.read(), filename=config_path))
-    window_config = _extract_sub_dict(config_dict, "windows", WINDOWS_SUB_KEYS)
+        tree = ast.parse(f.read(), filename=config_path)
+    config_dict = _find_config_dict(tree)
+    window_config = _extract_sub_dict(config_dict, "windows", WINDOWS_SUB_KEYS,
+                                      _regex_flag_constants(tree, config_dict))
     template_matching = _extract_sub_dict(config_dict, "template_matching", TEMPLATE_MATCHING_SUB_KEYS)
     template_tab = _extract_sub_dict(config_dict, "template_tab", TEMPLATE_TAB_SUB_KEYS)
 
-    window_config = {k: _clean(v) for k, v in window_config.items()}
+    # Title parsing above already distinguishes source literals from dynamic values.
+    window_config = {k: v if k == "title" else _clean(v) for k, v in window_config.items()}
     if window_config.get("title") is None:
         window_config.pop("title_is_regex", None)
         window_config.pop("title_regex_flags", None)

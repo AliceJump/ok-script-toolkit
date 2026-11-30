@@ -304,8 +304,37 @@ for expression, flags in (
     check(result.get("title_regex_flags") == int(flags), f"静态正则 flags 保留：{expression}")
     check(re.compile(result["title"], result.get("title_regex_flags", 0)).search("GAME") is not None,
           "恢复后的正则仍忽略大小写")
+for declarations, expected in (
+    ('FLAGS = re.I\n', int(re.I)),
+    ('BASE = re.I\nFLAGS: int = BASE | re.M\n', int(re.I | re.M)),
+    ('FLAGS = 0\nFLAGS = re.I\n', int(re.I)),
+    ('FLAGS = runtime_flags()\n', None),
+    ('FLAGS = re.I\nif runtime_condition():\n    FLAGS = re.M\n', None),
+    ('FLAGS = re.I\nFLAGS |= runtime_flags()\n', None),
+    ('FLAGS = re.I\nfrom runtime import FLAGS\n', None),
+):
+    result = probe('import re\n' + declarations
+                   + 'config = {"windows": {"exe": ["game.exe"], "title": re.compile("^game$", FLAGS)}}\n'
+                   + 'raise AssertionError("project code must not execute during probe")\n')
+    check(result.get("title") == "^game$" and result.get("title_is_regex") is True,
+          "已知的正则标题不因未知 flags 被丢弃")
+    check(result.get("title_resolved") is (expected is not None)
+          and result.get("title_regex_flags") == expected,
+          f"静态常量可解析，动态或条件赋值保持未解析：{declarations!r}")
 unknown_flags = probe('config = {"windows": {"title": re.compile("^game$", runtime_flags)}}\n')
-check(unknown_flags.get("title") is None, "动态 flags 不悄悄降级为无 flags 的正则")
+check(unknown_flags.get("title") == "^game$" and unknown_flags.get("title_resolved") is False,
+      "动态 flags 保留标题约束未解析状态，不降级为无标题/无 flags 匹配")
+for expression in ('runtime_title', 'runtime_title()', 're.compile(runtime_title, re.I)',
+                   're.compile("^game$", **runtime_options)', 'custom.compile("^game$")', '42'):
+    result = probe('config = {"windows": {"exe": ["game.exe"], "title": ' + expression + '}}\n')
+    check(result.get("title_resolved") is False, f"动态或非法标题不能退化为纯 exe 匹配：{expression}")
+for fields in ('', ', "title": None', ', "title": ""'):
+    result = probe('config = {"windows": {"exe": ["game.exe"]' + fields + '}}\n')
+    check(result.get("title_resolved") is True and result.get("exe") == ["game.exe"],
+          f"未声明或明确禁用标题允许合法 exe-only：{fields!r}")
+literal_marker = probe('config = {"windows": {"exe": ["game.exe"], "title": "<ref:Game>"}}\n')
+check(literal_marker.get("title") == "<ref:Game>" and literal_marker.get("title_resolved") is True,
+      "真实字面量标题不能被内部动态表达式标记清理逻辑丢弃")
 check(regex_title.get("top_hwnd_class") == "LauncherWnd", "top_hwnd_class 正常提取")
 
 whitelist = probe('config = {"windows": {"exe": ["a.exe"], "unknown_key": 1}}\n')

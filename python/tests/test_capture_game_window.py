@@ -12,6 +12,8 @@ from unittest.mock import Mock, patch
 
 from _test_tmp import make_tmp_dir
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 
 def module(name, **attributes):
     result = types.ModuleType(name)
@@ -352,6 +354,92 @@ class CaptureTest(unittest.TestCase):
         self.assertTrue(json.loads(protocol.getvalue())['ok'])
         self.assertEqual(take.call_args.kwargs['title_regex_flags'], int(re.IGNORECASE | re.MULTILINE))
 
+    def test_unresolved_project_title_never_selects_same_exe_launcher(self):
+        from probe_window_config import probe_project_config
+
+        project = Path(make_tmp_dir('capture-unresolved-title'))
+        config_file = project / 'config.py'
+        # With the title dropped, this realistic candidate is accepted by exe alone.
+        def find_launcher(title, exe_names, *_args, **_kwargs):
+            return ('Launcher', 456) if title is None and exe_names == ['game.exe'] else (None, 0)
+
+        self.assertEqual(find_launcher(None, ['game.exe'])[1], 456)
+        for expression in ('re.compile("^game$", runtime_flags())', 'runtime_title()'):
+            config_file.write_text(
+                'import re\nconfig = {"windows": {"exe": ["game.exe"], "title": ' + expression + '}}\n'
+                'raise AssertionError("must not execute project code")\n', encoding='utf-8')
+            probed = probe_project_config(str(project))
+            self.assertFalse(probed['title_resolved'])
+            variants = [
+                probed,
+                {'exe': ['game.exe'], 'top_hwnd_class': 'LauncherShell'},  # old host dropped title/marker
+                {key: value for key, value in probed.items() if key != 'title_resolved'},
+            ]
+            for config in variants:
+                with self.subTest(expression=expression, config=config), \
+                     patch.object(capture, 'find_hwnd', side_effect=find_launcher) as find, \
+                     patch.object(capture, 'load_screenshot_processor') as load:
+                    protocol = io.StringIO()
+                    request = {'id': 1, 'output_path': self.output, 'project_dir': str(project),
+                               'window_config': config, 'method': 'bitblt'}
+                    with patch.object(sys, 'stdin', [json.dumps(request) + '\n']), \
+                         patch.object(capture, '_PROTOCOL_STDOUT', protocol):
+                        capture.serve()
+                    response = json.loads(protocol.getvalue())
+                    self.assertFalse(response['ok'])
+                    self.assertEqual(response['error'], 'WINDOW_TITLE_UNRESOLVED')
+                    find.assert_not_called()
+                    load.assert_not_called()
+                    cv2.imwrite.assert_not_called()
+
+            with self.subTest(expression=expression, path='direct API'), \
+                 patch.object(capture, 'find_hwnd', side_effect=find_launcher) as find:
+                with self.assertRaisesRegex(ValueError, 'WINDOW_TITLE_UNRESOLVED'):
+                    capture.capture(self.output, exe_names=probed['exe'], title=probed.get('title'),
+                                    title_resolved=probed['title_resolved'])
+                find.assert_not_called()
+
+            with self.subTest(expression=expression, path='warmup'), \
+                 patch.object(capture, 'find_hwnd', side_effect=find_launcher) as find, \
+                 patch.object(capture, 'load_screenshot_processor') as load:
+                with self.assertRaisesRegex(ValueError, 'WINDOW_TITLE_UNRESOLVED'):
+                    capture.warm_capture_session(str(project))
+                find.assert_not_called()
+                load.assert_not_called()
+
+            for config_arg in ('--config-json', '--config-file'):
+                payload = json.dumps({'exe': ['game.exe']})
+                if config_arg == '--config-file':
+                    request_path = project / 'window.json'
+                    request_path.write_text(payload, encoding='utf-8')
+                    payload = str(request_path)
+                argv = ['capture_game_window.py', self.output, config_arg, payload,
+                        '--project-dir', str(project)]
+                with self.subTest(expression=expression, path=config_arg), \
+                     patch.object(sys, 'argv', argv), \
+                     patch.object(capture, 'find_hwnd', side_effect=find_launcher) as find, \
+                     patch.object(capture, 'load_screenshot_processor') as load:
+                    with self.assertRaises(SystemExit) as stopped:
+                        capture.main()
+                    self.assertEqual(stopped.exception.code, 1)
+                    find.assert_not_called()
+                    load.assert_not_called()
+                    cv2.imwrite.assert_not_called()
+
+    def test_explicit_exe_only_configuration_still_captures(self):
+        from probe_window_config import probe_project_config
+
+        project = Path(make_tmp_dir('capture-exe-only'))
+        for fields in ('', ', "title": None'):
+            (project / 'config.py').write_text(
+                'config = {"windows": {"exe": ["game.exe"]' + fields + '}}\n', encoding='utf-8')
+            config = probe_project_config(str(project))
+            FakeWgc.frame = Frame()
+            with self.subTest(fields=fields):
+                capture.capture(self.output, exe_names=config['exe'], title=config.get('title'),
+                                title_resolved=config['title_resolved'])
+                self.assertEqual(window.find_hwnd.call_args.args[:2], (None, ['game.exe']))
+
     def test_processor_failure_without_blur_does_not_save_original_frame(self):
         processor = Mock(side_effect=RuntimeError('privacy processing failed'))
         with patch.object(capture, '_capture_wgc', return_value=Frame()):
@@ -417,11 +505,11 @@ class CaptureTest(unittest.TestCase):
 
     def test_server_reads_each_request_and_restarts_after_source_change(self):
         config = Path(make_tmp_dir('capture-source')) / 'config.py'
-        config.write_text('version = 1', encoding='utf-8')
+        config.write_text('version = 1\nconfig = {}', encoding='utf-8')
         protocol = io.StringIO()
         def requests():
             yield json.dumps({'id': 1, 'output_path': self.output, 'project_dir': str(config.parent)}) + '\n'
-            config.write_text('version = 222', encoding='utf-8')
+            config.write_text('version = 222\nconfig = {}', encoding='utf-8')
             yield json.dumps({'id': 2, 'output_path': self.output, 'project_dir': str(config.parent)}) + '\n'
         with patch.object(sys, 'stdin', requests()), \
              patch.object(capture, '_PROTOCOL_STDOUT', protocol), \
@@ -435,7 +523,8 @@ class CaptureTest(unittest.TestCase):
         self.assertEqual(take.call_count, 1)
 
     def test_server_reloads_processor_for_each_shot(self):
-        requests = [json.dumps({'id': n, 'output_path': self.output, 'project_dir': 'project'}) + '\n'
+        requests = [json.dumps({'id': n, 'output_path': self.output, 'project_dir': 'project',
+                               'window_config': {'title_resolved': True}}) + '\n'
                     for n in (1, 2)]
         protocol = io.StringIO()
         with patch.object(sys, 'stdin', requests), \
@@ -526,7 +615,8 @@ class CaptureTest(unittest.TestCase):
 
     def test_server_warmup_reuses_project_imports_and_failure_does_not_block_capture(self):
         requests = [json.dumps({'id': n, 'op': 'warmup', 'project_dir': 'project'}) + '\n' for n in (1, 2, 3)]
-        requests.append(json.dumps({'id': 4, 'output_path': self.output, 'project_dir': 'project'}) + '\n')
+        requests.append(json.dumps({'id': 4, 'output_path': self.output, 'project_dir': 'project',
+                                    'window_config': {'title_resolved': True}}) + '\n')
         protocol = io.StringIO()
         with patch.object(sys, 'stdin', requests), \
              patch.object(capture, '_PROTOCOL_STDOUT', protocol), \
