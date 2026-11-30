@@ -1,35 +1,13 @@
-import * as fs from 'fs';
-import * as path from 'path';
 import * as vscode from 'vscode';
 import { captureTemplateScreenshotInBackground } from './backgroundScreenshot';
 import { activate as activateCore, deactivate as deactivateCore } from './extension';
 import { GlobalScreenshotHotkey } from './globalScreenshotHotkey';
-import { resolveProjectDir } from './projectConfig';
+import { isSupportedProject, resolveProjectDir } from './projectConfig';
 import { getProjectConfig } from './screenshotCapture';
 import { repaintAllAssetGalleries } from './templateAssetPanel';
 
 const WALKTHROUGH_ID = 'okScriptToolkit.getStarted';
 const PROJECT_READY_CONTEXT = 'okScriptToolkit.projectReady';
-
-function isSupportedProject(projectDir: string): boolean {
-  if (!projectDir) return false;
-  try {
-    if (!fs.statSync(projectDir).isDirectory()) return false;
-  } catch {
-    return false;
-  }
-
-  return [
-    path.join(projectDir, 'config.py'),
-    path.join(projectDir, 'src', 'config.py'),
-  ].some((file) => {
-    try {
-      return fs.statSync(file).isFile();
-    } catch {
-      return false;
-    }
-  });
-}
 
 export function activate(context: vscode.ExtensionContext): void {
   activateCore(context);
@@ -63,6 +41,7 @@ export function activate(context: vscode.ExtensionContext): void {
       watcher,
       watcher.onDidCreate(() => { void updateProjectReady(); }),
       watcher.onDidDelete(() => { void updateProjectReady(); }),
+      watcher.onDidChange(() => { void updateProjectReady(); }),
     );
   };
 
@@ -70,8 +49,9 @@ export function activate(context: vscode.ExtensionContext): void {
     disposeConfigWatchers();
 
     // Workspace globs keep automatic project detection responsive.
-    addConfigWatcher('**/config.py');
-    addConfigWatcher('**/src/config.py');
+    // Entry imports can select any local Python module or package. Creation,
+    // deletion and changes must all refresh the gate, including custom names.
+    addConfigWatcher('**/*.py');
 
     // A configured project may live outside the open workspace. String globs only
     // watch workspace folders, so bind additional RelativePatterns to that directory.
@@ -82,8 +62,7 @@ export function activate(context: vscode.ExtensionContext): void {
     if (configuredPath) {
       const configuredProjectDir = resolveProjectDir();
       if (configuredProjectDir) {
-        addConfigWatcher(new vscode.RelativePattern(configuredProjectDir, 'config.py'));
-        addConfigWatcher(new vscode.RelativePattern(configuredProjectDir, 'src/config.py'));
+        addConfigWatcher(new vscode.RelativePattern(configuredProjectDir, '**/*.py'));
       }
     }
   };
@@ -94,9 +73,6 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('okScriptToolkit.openGettingStarted', () => {
       const walkthrough = `${context.extension.id}#${WALKTHROUGH_ID}`;
       return vscode.commands.executeCommand('workbench.action.openWalkthrough', walkthrough);
-    }),
-    vscode.commands.registerCommand('okScriptToolkit.openResourcePublisher', () => {
-      return vscode.commands.executeCommand('okScriptToolkit.openTemplateAssets');
     }),
     vscode.workspace.onDidChangeWorkspaceFolders(() => {
       bindConfigWatchers();

@@ -12,7 +12,27 @@
  */
 
 const assert = require('assert');
+const fs = require('fs');
 const path = require('path');
+const vm = require('vm');
+
+// Parse every shipped webview script without executing it. A syntax error in an
+// unvisited panel otherwise escapes the DOM tests and prevents that panel loading.
+function checkScripts(directory) {
+  let count = 0;
+  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+    const file = path.join(directory, entry.name);
+    if (entry.isDirectory()) count += checkScripts(file);
+    else if (entry.isFile() && entry.name.endsWith('.js')) {
+      new vm.Script(fs.readFileSync(file, 'utf8'), { filename: file });
+      count++;
+    }
+  }
+  return count;
+}
+const scriptCount = checkScripts(path.join(__dirname, '..', 'media'));
+assert(scriptCount > 0, 'the webview script syntax gate must inspect shipped JavaScript');
+console.log(`Webview JavaScript syntax: ${scriptCount} files passed`);
 
 // 编译产物平铺在 out/ 下（tsc 的 outDir 不带 src/ 前缀），沿用仓库其它测试脚本的加载方式
 const outDir = path.join(__dirname, '..', 'out');
