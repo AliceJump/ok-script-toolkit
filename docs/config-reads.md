@@ -172,7 +172,7 @@
 **层组合 = ③**：**没有 ①（没有 IDE 设置）、没有 ②（约定文件里没有对应字段）**，  
 兜底也不是常量而是**交互式**的 —— 探不到可用配置时，让用户手输窗口标题正则。
 
-⚠️ 本节表格输出里，`coco_feature_json` **不是终点**，它是 §3（乙型）那条链的**中间层**；  
+⚠️ 本节表格输出里，`coco_feature_json` **不是终点**，它是 §3（乙型）那条链的**中间层**；
 `capture_method` 是未接线字段（见 §9）。
 
 **脚本**：`python/probe_window_config.py`（用 AST 安全解析，**不导入项目代码**）  
@@ -218,7 +218,7 @@
 
 **层组合 = ① ④**：只读 IDE 设置，兜底是设置项自己的 `default`。  
 **既没有 ②（约定文件里没有对应字段）、也没有 ③（`config.py` 不管这些）** —— 这是刻意的，理由见"为什么"列。  
-下表 8 项里，`annotationKeybindings` 与 `copyCoordsSpace` 在父仓、`enableTemplateGallery` 在子仓  
+下表 8 项里，`annotationKeybindings` 与 `copyCoordsSpace` 在父仓、`enableTemplateGallery` 在子仓
 （见本节末尾的差异表）。
 
 | IDE 键                   | 这个配置是干什么的                                                                                                                                  | 为什么不该进链                        | 默认                                   |
@@ -322,7 +322,7 @@ characterProjectPath（走取值链）
 | JetBrains | ① `SettingsState` 字段 ② `KEY_*` 常量 ③ `personal(KEY_X)` 消费 ④ `OkScriptToolkitConfigurable` 的 `recordIfChanged` + UI + `reset()` ⑤ `ConventionPersonal` + `conventionSourceRows()` 登记表 ⑥ `OkScriptToolkitBundle*.properties` ×6                                 |
 
 守卫测试：父仓 `scripts/test_convention_sources.js`（对着 `package.json` 核对键名，  
-并反向检查"每个走 `ideSetting`（含双参 `scope`）的键都在登记表里"）、子仓 `OverrideKeyParityTest`  
+并反向检查"每个走 `ideSetting`（含双参 `scope`）的键都在登记表里"）、子仓 `OverrideKeyParityTest`
 （声明集 == 消费集 == 记账集，含键数量断言）。
 
 ---
