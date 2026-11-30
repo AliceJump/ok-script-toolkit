@@ -57,13 +57,15 @@
 
 没有执行真实 IDE 交互、真实游戏截图或业务项目运行验收，也未执行完整 Plugin Verifier API 兼容性检查；构建、结构和自动回归的成功不代替这些验收。
 
-## UI P2 对齐清单（VS Code 已做，JetBrains 待办；本轮不改 JetBrains UI）
+## UI P2 集成对照
 
-| 项 | VS Code（`ui/p2-polish`） | JetBrains 建议做法 | 状态 |
+以下记录本轮正在集成的代码；[JetBrains PR #35](https://github.com/AliceJump/ok-script-toolkit-jetbrains/pull/35) 中的实现仍需各自构建、审阅与合并，不能据此视为已发布。
+
+| 项 | VS Code 本轮实现 | JetBrains 当前进展 | 验证边界 |
 | --- | --- | --- | --- |
-| 图片右键「用标注编辑器打开」 | `explorer/context`，仅 `.png/.jpg/.jpeg/.bmp` | Project View `AnAction`，`update()` 按扩展名显隐 | 待办 |
-| 查找模板引用 | `findTemplateReferences`：`fL.x` / `self.pos.x` / `"x"` → QuickPick 跳转 | `ReferencesSearch` 或 Find Usages 自定义 searcher，复用同一正则 | 待办 |
-| 模板悬停命令链接 | `MarkdownString.isTrusted.enabledCommands` 白名单两条命令 | `DocumentationProvider` 里用 `psi_element://` / 自定义 action 链接 | 待办 |
-| 发布预览 | 写盘前只读列出文件 + 模板新增/覆盖/移除（按名字比较） | 发布对话框前插入只读列表；不改写入语义 | 待办 |
-| 资源视图草稿按模板名列出 | 修正：草稿卡片按标注类别名，与 `fL.<名字>` 对齐 | 资源列表同样按类别名 | 核对 |
-| 激活冒烟测试 | `scripts/test_activation_smoke.js`（模拟 vscode 模块） | 已有 `gradlew test`，可补 action 注册检查 | 可选 |
+| 图片右键「用标注编辑器打开」 | `explorer/context`，仅 `.png/.jpg/.jpeg/.bmp`；打开当前标注管理中的图片 | PR #35 已有按扩展名显隐的标注入口，不包含 WEBP | 子仓构建及真实 IDE 验收分别进行 |
+| 查找模板引用 | 当前配置项目内的别名引用、位置路径和完整字符串键；读取未保存编辑器内容，QuickPick 跳转 | PR #35 已有查找操作，保留完整嵌套路径并在智能模式读取 | 文本候选不是完整 Python 语义分析 |
+| 模板悬停命令链接 | 仅信任定位、引用两条命令；首次打开资源视图也能定位，切回 Template 类型并精确选中 | PR #35 已有按 Template / Rect / Point 路由的资源定位操作 | 子仓悬停链接入口仍须单独核对 |
+| 发布预览 | 按选定 Split / Packed 目标列输出及名字变化；确认后重验，重新配置目标需重新预览 | PR #35 已按格式和实际目标计算，模态确认后重新准备计划 | 两边均保留原预约锁与写前校验 |
+| 资源视图草稿按模板名列出 | 按类别名显示，另用原图及 annotationId 保持重复名字的准确身份 | 子仓资源列表需分别核对类别名与标注身份 | 不凭同名宣称内容已同步 |
+| 激活与回归测试 | 模拟 VS Code 激活，并实际调用引用查找；另有宿主预览、资源定位和 DOM 行为回归 | Kotlin / UI 测试与 Windows 构建单独执行 | 模拟测试不代替真实 IDE 交互验收 |

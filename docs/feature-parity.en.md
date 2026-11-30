@@ -57,13 +57,15 @@ Business projects load published files. The plugin provides current declarations
 
 No actual IDE interaction, game screenshot or business-project runtime acceptance was performed. Full Plugin Verifier API compatibility was not run; build, structure checks and automated regression do not replace those checks.
 
-## UI P2 parity checklist (done in VS Code, pending in JetBrains; no JetBrains UI changes this round)
+## UI P2 integration comparison
 
-| Item | VS Code (`ui/p2-polish`) | Suggested JetBrains approach | Status |
+This table describes code being integrated. Implementations in [JetBrains PR #35](https://github.com/AliceJump/ok-script-toolkit-jetbrains/pull/35) still require their own build, review and merge; this does not identify them as released features.
+
+| Item | VS Code implementation in this round | JetBrains progress | Verification boundary |
 | --- | --- | --- | --- |
-| Image context menu "Open with Annotation Editor" | `explorer/context`, only `.png/.jpg/.jpeg/.bmp` | Project View `AnAction`, visibility by extension in `update()` | Pending |
-| Find template references | `findTemplateReferences`: `fL.x` / `self.pos.x` / `"x"` → QuickPick → jump | `ReferencesSearch` / custom Find Usages searcher with the same regexes | Pending |
-| Command links in template hover | `MarkdownString.isTrusted.enabledCommands` allowlist of two commands | Links in `DocumentationProvider` | Pending |
-| Publish preview | Read-only list of files + template add/overwrite/remove (by name) before writing | Read-only list before the publish dialog; write semantics unchanged | Pending |
-| Resources drafts listed by template name | Fixed: draft cards use the annotation category name, matching `fL.<name>` | Same in the resource list | Check |
-| Activation smoke test | `scripts/test_activation_smoke.js` (mocked vscode module) | `gradlew test` exists; could add an action-registration check | Optional |
+| Image context menu "Open with Annotation Editor" | `explorer/context` for `.png/.jpg/.jpeg/.bmp`; opens an image from current Annotation Management | PR #35 includes an annotation action filtered by extension, excluding WEBP | Child builds and real IDE acceptance remain separate |
+| Find template references | Alias references, position paths and complete string keys in the configured project; current unsaved editor text and QuickPick navigation | PR #35 includes a finder preserving full nested paths and using smart-mode reads | Text candidates are not full Python semantic analysis |
+| Command links in template hover | Only the reveal and reference commands are trusted; first-open reveal selects the exact name in Template mode | PR #35 includes resource navigation routed by Template / Rect / Point kind | The child hover-link entry still needs separate inspection |
+| Publish preview | Lists the selected Split / Packed output and name changes; revalidates after confirmation and previews reconfigured targets again | PR #35 computes changes by format and actual target, then prepares plans again after modal confirmation | Both retain their existing reservations and checks before writing |
+| Resources drafts listed by template name | Displays category names while retaining image and annotationId identity for duplicate names | Child category naming and annotation identity require separate checks | Matching names do not establish synchronized content |
+| Activation and regression tests | Mocked VS Code activation with an actual reference-command invocation, plus host preview, resource reveal and DOM regressions | Kotlin / UI tests and Windows builds run separately | Mocked tests do not replace real IDE interaction acceptance |

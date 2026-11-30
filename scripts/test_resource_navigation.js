@@ -70,6 +70,7 @@ function write(kind, name, bbox, file = 'source.png') {
     const providers = load('providers', {
       vscode, './projectConfig': config, './resourceAuthoring': resources,
       './langData': {},
+      './hoverLinks': require('../out/hoverLinks'),
       './localization': { tr: key => key },
       './pngCrop': { annotatedImageToDataUrlCached: () => { renders++; return 'data:image/png;base64,preview'; } },
     }, '', true);
