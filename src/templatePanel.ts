@@ -14,6 +14,7 @@ import { findAuthoringResource } from './resourceAuthoring';
 import { AnnotationPanel } from './annotationPanel';
 import { TemplateAssetData } from './templateAssetData';
 import { sameAnnotationFile } from './cocoAnnotationData';
+import { cocoFeatureRelPaths, splitFeatureRelPaths } from './cocoFeaturePath';
 
 export type ResourcePreviewMode = 'template' | 'rect' | 'point';
 
@@ -154,7 +155,11 @@ class GalleryController {
     const gen = ++this.generation;
     const mode = this.mode;
     const metas = this.metas(mode);
-    await this.webview.postMessage({ type: 'resources', mode, resources: metas });
+    // 空态列出实际查找的合图与拆分模板来源。
+    const sources = mode === 'template'
+      ? [...cocoFeatureRelPaths(this.features.root), ...splitFeatureRelPaths(this.features.root)]
+      : [];
+    await this.webview.postMessage({ type: 'resources', mode, resources: metas, sources });
     if (gen !== this.generation || this.disposed || mode !== this.mode) return;
 
     const batchSize = 6;
@@ -197,6 +202,9 @@ class GalleryController {
           this.mode = msg.mode;
           await this.update();
         }
+        break;
+      case 'openAnnotationManagement':
+        await vscode.commands.executeCommand('okScriptToolkit.openTemplateAssets');
         break;
       case 'copy':
         if (typeof msg.expression === 'string' && msg.expression) {

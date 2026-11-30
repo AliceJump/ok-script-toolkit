@@ -49,6 +49,7 @@ function harness() {
     templatesCocoAnnotationsSetting: () => undefined,
     effectsFileSetting: () => 'src/data/effects.py',
     i18nLangDirectorySetting: () => 'assets/lang',
+    isSupportedProject: () => false,
   };
   const featurePaths = load('cocoFeaturePath', {
     './projectConfig': projectConfig, './screenshotCapture': capture,
@@ -62,12 +63,17 @@ function harness() {
     fire() {}
     ensure() {}
     dispose() {}
+    executorState() { return { status: 'idle', paused: false, current: '', queued: 0, triggers: 0 }; }
+    onDidChangeExecutorState() { return disposable(); }
+    setCharacterDataAvailable() {}
   }
   const vscode = {
+    StatusBarAlignment: { Left: 1 },
     RelativePattern: class { constructor(base, pattern) { this.base = base; this.pattern = pattern; } },
     workspace: {
       workspaceFolders: [{ uri: { fsPath: rootA } }],
       onDidChangeConfiguration: callback => { onConfiguration = callback; return disposable(); },
+      onDidChangeWorkspaceFolders: disposable,
       createFileSystemWatcher: pattern => {
         const watcher = {
           pattern, disposed: false,
@@ -76,19 +82,20 @@ function harness() {
           onDidCreate: disposable,
           onDidDelete(callback) { this.delete = callback; return disposable(); },
         };
-        watchers.push(watcher);
+        if (typeof pattern !== 'string') watchers.push(watcher);
         return watcher;
       },
     },
     window: {
       createOutputChannel: () => ({ appendLine: noop, dispose: noop }),
       registerWebviewViewProvider: disposable,
+      createStatusBarItem: () => ({ show: noop, hide: noop, dispose: noop }),
     },
     languages: {
       registerInlayHintsProvider: disposable, registerHoverProvider: disposable,
       registerCompletionItemProvider: disposable,
     },
-    commands: { registerCommand: disposable },
+    commands: { registerCommand: disposable, executeCommand: async () => undefined },
   };
   const dependencies = {
     vscode, './cocoFeaturePath': featurePaths, './projectConfig': projectConfig,
@@ -105,7 +112,8 @@ function harness() {
     './providers': { LangCompletionProvider: Stub, LangHoverProvider: Stub, LangInlayHintsProvider: Stub },
     './effectProvider': { EffectCompletionProvider: Stub, EffectHoverProvider: Stub, EffectInlayHintsProvider: Stub },
     './templatePanel': { TemplateGalleryPanel: Stub, TemplateGalleryViewProvider: Stub, repaintAllGalleries: () => { refreshes.galleries++; } },
-    './consolePanel': { ConsoleViewProvider: Stub }, './characterPanel': { CharacterManagerPanel: Stub },
+    './consolePanel': { ConsoleViewProvider: Stub }, './characterPanel': { CharacterManagerPanel: Stub, detectCharacterData: () => false },
+    './annotationPanel': { AnnotationPanel: Stub },
     './toolboxConnect': { GameConnectService: Stub }, './templateAssetData': { TemplateAssetData: Stub },
     './templateAssetPanel': { TemplateAssetViewProvider: Stub, TemplateAssetPanel: Stub, repaintAllAssetGalleries: noop },
     './tempScreenshotStore': { TempScreenshotStore: Stub }, './tempScreenshotPanel': { TempScreenshotViewProvider: Stub },

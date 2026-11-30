@@ -385,8 +385,40 @@ export function formatConsoleOutputLine(line: string, now = new Date()): string 
  * 触发任务；一次性任务以入队方式交给同一个执行器跑一次。
  * 因此本类不再有「当前任务 / 单进程」语义，改为维护执行器会话与启用集合。
  */
+/** 状态横幅里的「下一步」按钮：webview 只回传动作 id，宿主决定怎么做 */
+type StatusAction = 'showLogs' | 'openProjectSetting' | 'openPythonSetting' | 'startExecutor' | 'refresh' | 'stopExecutor';
+
+function statusActionLabel(action: StatusAction): string {
+  switch (action) {
+    case 'showLogs': return tr('Show Logs');
+    case 'openProjectSetting': return tr('Set Project Path');
+    case 'openPythonSetting': return tr('Set Python Path');
+    case 'startExecutor': return tr('Retry');
+    case 'refresh': return tr('Reload Tasks');
+    case 'stopExecutor': return tr('Stop Executor');
+  }
+}
+
+/** 宿主侧执行器状态摘要：供状态栏、视图徽标和 context key 使用 */
+export interface ExecutorStateSummary {
+  status: 'idle' | 'connecting' | 'running';
+  paused: boolean;
+  /** 当前任务显示名（空闲为空） */
+  current: string;
+  /** 一次性任务等待数 */
+  queued: number;
+  /** 已启用的触发任务数 */
+  triggers: number;
+}
+
 export class ConsoleViewProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = 'okScriptToolkit.console';
+
+  /** 是否检测到角色数据（无则隐藏「角色技能管理」入口） */
+  private characterDataAvailable = false;
+  private readonly executorStateEmitter = new vscode.EventEmitter<ExecutorStateSummary>();
+  /** 执行器状态翻转（启动/就绪/暂停/任务切换/退出）时触发 */
+  readonly onDidChangeExecutorState = this.executorStateEmitter.event;
 
   private readonly output: vscode.OutputChannel;
   private configModule = 'src.config';
@@ -479,6 +511,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
           // webview 重建后同步执行器状态，避免切换侧边栏再回来时状态丢失
           this.pushExecutorState(view);
           this.pushGameState();
+          this.pushCapabilities();
           break;
         case 'refresh':
           await this.refreshTasks(view);
@@ -595,6 +628,9 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
           break;
         case 'openCharacterManager':
           this.openCharacterManager?.();
+          break;
+        case 'statusAction':
+          if (typeof msg.action === 'string') await this.runStatusAction(msg.action as StatusAction);
           break;
         case 'openPath':
           // 多账户存储等数据文件的「打开位置」：交给操作系统文件管理器定位
@@ -1057,6 +1093,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
         type: 'status',
         level: 'warn',
         text: tr('No ok-script project was found. Configure okScriptToolkit.okScriptProjectPath or open a folder containing src/config.py.'),
+        actions: this.statusActions(['openProjectSetting']),
       });
       return;
     }
@@ -1066,6 +1103,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
         type: 'status',
         level: 'warn',
         text: tr('Project directory does not exist: {path}', { path: projectDir }),
+        actions: this.statusActions(['openProjectSetting']),
       });
       return;
     }
@@ -1094,6 +1132,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
         type: 'status',
         level: this.knownTasks.length ? 'warn' : 'error',
         text: tr('Failed to load task list: {error}', { error: result.error || tr('Unknown error') }),
+        actions: this.statusActions(['refresh', 'openPythonSetting', 'showLogs']),
       });
       void this.probeSchemasInBackground(view, projectDir, pythonPath, locale, generation);
       return;
@@ -1149,6 +1188,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
         text: tr('Failed to collect task parameter schema (launch is still available): {error}', {
           error: probe.error || tr('Unknown error'),
         }),
+        actions: this.statusActions(['refresh', 'showLogs']),
       });
       return;
     }
@@ -1241,35 +1281,35 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
   }
 
   /** 显式启动执行器（状态条按钮）：环境不满足时会在 UI 提示 */
-  private async startExecutor(view: vscode.WebviewView): Promise<void> {
+  private async startExecutor(view?: vscode.WebviewView): Promise<void> {
     if (!(await this.ensureExecutor(view))) return;
     this.pushExecutorState(view);
   }
 
   /** 一次性任务入队：由常驻执行器执行一次后自动出队 */
-  private async enqueueOnetime(view: vscode.WebviewView, task: TaskInfo): Promise<void> {
+  private async enqueueOnetime(view: vscode.WebviewView | undefined, task: TaskInfo): Promise<void> {
     if (!(await this.ensureExecutor(view))) return;
     this.writeCommand(`onetime_enqueue ${this.taskKey(task)}`);
   }
 
   /** 确保执行器已启动；返回 false 表示环境不满足（已在 UI 提示） */
-  private async ensureExecutor(view: vscode.WebviewView): Promise<boolean> {
+  private async ensureExecutor(view?: vscode.WebviewView): Promise<boolean> {
     const { projectDir, pythonPath } = this.getConfig();
     if (this.executor) {
       if (projectDir === this.executorProjectDir && projectDir === this.currentProjectDir) return true;
-      void vscode.window.showErrorMessage(tr('Stop the running executor before starting another project.'));
+      this.reportError(tr('Stop the running executor before starting another project.'), ['stopExecutor']);
       return false;
     }
     if (!projectDir) {
-      void vscode.window.showErrorMessage(tr('The ok-script project path is not configured.'));
+      this.reportError(tr('The ok-script project path is not configured.'), ['openProjectSetting']);
       return false;
     }
     if (!fs.existsSync(projectDir)) {
-      void vscode.window.showErrorMessage(tr('Project directory does not exist: {path}', { path: projectDir }));
+      this.reportError(tr('Project directory does not exist: {path}', { path: projectDir }), ['openProjectSetting']);
       return false;
     }
     if (!fs.existsSync(pythonPath) && pythonPath !== 'python') {
-      void vscode.window.showErrorMessage(tr('Python interpreter does not exist: {path}', { path: pythonPath }));
+      this.reportError(tr('Python interpreter does not exist: {path}', { path: pythonPath }), ['openPythonSetting']);
       return false;
     }
 
@@ -1311,7 +1351,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
     if (toolbox.game) {
       // 实际复用由 connect_game.py 写入的 configs/devices.json selected_hwnd 驱动，
       // 这里仅记录连接来源，便于确认执行器与工具箱操作的是同一个窗口。
-      this.appendOutputLine(tr('Reusing game connection from toolbox: {title} (PID {pid})', {
+      this.appendOutputLine(tr('Reusing the Console game connection: {title} (PID {pid})', {
         title: toolbox.game.title || String(toolbox.game.hwnd),
         pid: toolbox.game.pid,
       }));
@@ -1348,9 +1388,8 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
       if (this.executor !== child) return;
       this.appendOutputLine('');
       this.appendOutputLine(tr('❌ Failed to start Python process: {error}', { error: err.message }));
-      void vscode.window.showErrorMessage(tr('Failed to launch task: {error}', { error: err.message }));
       this.resetExecutorState();
-      this.setStatus('error', tr('Failed to launch task: {error}', { error: err.message }));
+      this.reportError(tr('Failed to launch task: {error}', { error: err.message }), ['openPythonSetting', 'showLogs']);
     });
     child.on('close', (code) => {
       if (this.executor !== child) return;
@@ -1360,11 +1399,12 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
       this.appendOutputLine(code === 0
         ? tr('✅ Executor closed')
         : tr('❌ Executor exit code: {code}', { code: code ?? 'null' }));
-      this.setStatus(code === 0 ? 'ok' : 'error', code === 0
-        ? tr('✅ Executor closed')
-        : tr('❌ Executor exit code: {code}', { code: code ?? 'null' }));
-      if (!wasStopping && code !== 0) {
-        void vscode.window.showErrorMessage(tr('❌ Executor exit code: {code}', { code: code ?? 'null' }));
+      if (code === 0) {
+        this.setStatus('ok', tr('Executor closed'));
+      } else if (!wasStopping) {
+        this.reportError(tr('Executor exited with code {code}', { code: code ?? 'null' }), ['showLogs', 'startExecutor']);
+      } else {
+        this.setStatus('error', tr('Executor exited with code {code}', { code: code ?? 'null' }), ['showLogs']);
       }
     });
     this.pushExecutorState(view);
@@ -1510,8 +1550,14 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
 
   /** 把执行器状态推给 webview */
   private pushExecutorState(view?: vscode.WebviewView): void {
+    const summary = this.executorState();
+    this.executorStateEmitter.fire(summary);
     const target = view ?? this.view;
     if (!target) return;
+    const active = (summary.current ? 1 : 0) + summary.queued;
+    target.badge = active > 0
+      ? { value: active, tooltip: tr('{count} task(s) running or queued', { count: active }) }
+      : undefined;
     const projectMismatch = this.executor !== null && !this.isCurrentProjectExecutor();
     void target.webview.postMessage({
       type: 'executor',
@@ -1538,8 +1584,139 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
     });
   }
 
-  private setStatus(level: 'ok' | 'warn' | 'error' | 'info', text: string): void {
-    void this.view?.webview.postMessage({ type: 'status', level, text });
+  // ── 命令面板 / 视图标题栏 / 状态栏入口（与 webview 按钮走同一套逻辑）──
+
+  executorState(): ExecutorStateSummary {
+    const own = this.executor !== null && this.isCurrentProjectExecutor();
+    const currentKey = own ? (this.snapshot.current || '') : '';
+    return {
+      status: this.executor ? (this.connecting ? 'connecting' : 'running') : 'idle',
+      paused: own && this.snapshot.paused === true,
+      current: currentKey ? this.taskLabel(currentKey) : '',
+      queued: own ? (this.snapshot.onetimeQueue || []).length : 0,
+      triggers: this.enabledTriggers.size,
+    };
+  }
+
+  private taskLabel(key: string): string {
+    return this.knownTasks.find((task) => this.taskKey(task) === key)?.displayName || key.split('::').pop() || key;
+  }
+
+  async commandStartExecutor(): Promise<void> {
+    await this.startExecutor(this.view ?? undefined);
+  }
+
+  commandPause(): void {
+    if (this.requireOwnExecutor()) this.writeCommand('pause');
+  }
+
+  commandResume(): void {
+    if (this.requireOwnExecutor()) this.writeCommand('resume');
+  }
+
+  commandStopCurrent(): void {
+    if (this.requireOwnExecutor()) this.writeCommand('task_disable');
+  }
+
+  commandStopExecutor(): void {
+    this.stopExecutor();
+  }
+
+  setCharacterDataAvailable(available: boolean): void {
+    if (this.characterDataAvailable === available) return;
+    this.characterDataAvailable = available;
+    this.pushCapabilities();
+  }
+
+  private pushCapabilities(): void {
+    void this.view?.webview.postMessage({ type: 'capabilities', characterData: this.characterDataAvailable });
+  }
+
+  showLogs(): void {
+    this.output.show(true);
+  }
+
+  /** 刷新任务列表；视图尚未打开时先聚焦（视图 ready 时会自行刷新） */
+  async commandRefresh(): Promise<void> {
+    if (this.view) {
+      await this.refreshTasks(this.view);
+      return;
+    }
+    await vscode.commands.executeCommand(`${ConsoleViewProvider.viewType}.focus`);
+  }
+
+  /** 「运行任务…」：从已加载的一次性任务里选一个入队（与卡片「启动」等价，必要时会启动执行器） */
+  async commandRunTask(): Promise<void> {
+    const tasks = this.knownTasks.filter((task) => task.kind !== 'trigger');
+    if (!tasks.length) {
+      await vscode.commands.executeCommand(`${ConsoleViewProvider.viewType}.focus`);
+      void vscode.window.showInformationMessage(tr('No one-time tasks are loaded yet. Open the Console and wait for the task list to load.'));
+      return;
+    }
+    const picked = await vscode.window.showQuickPick(
+      tasks.map((task) => ({ label: task.displayName, description: task.className, detail: task.module, task })),
+      {
+        placeHolder: this.executor
+          ? tr('Select a task to queue')
+          : tr('Select a task to run (the executor will start first)'),
+        matchOnDescription: true,
+      },
+    );
+    if (picked) await this.enqueueOnetime(this.view ?? undefined, picked.task);
+  }
+
+  private requireOwnExecutor(): boolean {
+    if (this.isCurrentProjectExecutor()) return true;
+    void vscode.window.showWarningMessage(tr('The executor is not running.'));
+    return false;
+  }
+
+  private setStatus(level: 'ok' | 'warn' | 'error' | 'info', text: string, actions: StatusAction[] = []): void {
+    void this.view?.webview.postMessage({ type: 'status', level, text, actions: this.statusActions(actions) });
+  }
+
+  private statusActions(actions: StatusAction[]): { action: StatusAction; label: string }[] {
+    return actions.map((action) => ({ action, label: statusActionLabel(action) }));
+  }
+
+  /**
+   * 错误就地显示在控制台横幅（带下一步按钮）；控制台不可见时才退回通知，
+   * 通知同样带这些按钮 —— 避免「一闪而过的通知是唯一线索」。
+   */
+  private reportError(text: string, actions: StatusAction[] = []): void {
+    if (this.view?.visible) {
+      this.setStatus('error', text, actions);
+      return;
+    }
+    const labels = actions.map(statusActionLabel);
+    void vscode.window.showErrorMessage(text, ...labels).then((picked) => {
+      const index = picked ? labels.indexOf(picked) : -1;
+      if (index >= 0) void this.runStatusAction(actions[index]);
+    });
+    this.setStatus('error', text, actions);
+  }
+
+  private async runStatusAction(action: StatusAction): Promise<void> {
+    switch (action) {
+      case 'showLogs':
+        this.output.show(true);
+        break;
+      case 'openProjectSetting':
+        await vscode.commands.executeCommand('workbench.action.openSettings', 'okScriptToolkit.okScriptProjectPath');
+        break;
+      case 'openPythonSetting':
+        await vscode.commands.executeCommand('workbench.action.openSettings', 'okScriptToolkit.okScriptPython');
+        break;
+      case 'startExecutor':
+        await this.startExecutor(this.view ?? undefined);
+        break;
+      case 'refresh':
+        await this.commandRefresh();
+        break;
+      case 'stopExecutor':
+        this.stopExecutor();
+        break;
+    }
   }
 
   /**
@@ -1648,6 +1825,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
     this.toolboxSubscription?.dispose();
     this.toolboxSubscription = undefined;
     this.gameConnect.detachUi();
+    this.executorStateEmitter.dispose();
     this.output.dispose();
   }
 

@@ -364,6 +364,12 @@ class AssetGalleryController {
       names.push(item.name);
       searchIndex.set(key, names);
     }
+    void this.webview.postMessage({
+      type: 'sourceError',
+      text: authoringErrors.length
+        ? tr('The annotation source is invalid. Fix the source file before saving or exporting.')
+        : '',
+    });
     const metas = imageFiles.map((imgPath) => {
       const size = this.imagePixelSize(imgPath);
       const cats = this.data.getCategoriesForImage(imgPath);
@@ -438,6 +444,11 @@ class AssetGalleryController {
             void this.update();
           });
         }
+        break;
+      }
+      case 'openAnnotationSource': {
+        const file = this.data.annotationFile;
+        if (file && fs.existsSync(file)) await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(file));
         break;
       }
       case 'openSource': {
@@ -519,7 +530,7 @@ class AssetGalleryController {
 
   /* ---------- 统一发布 ---------- */
 
-  private async handlePublish(): Promise<void> {
+  async handlePublish(): Promise<void> {
     const folder = vscode.workspace.workspaceFolders?.[0];
     if (!folder) {
       void vscode.window.showWarningMessage(tr('No workspace folder open.'));
@@ -1232,11 +1243,48 @@ class AssetGalleryController {
       void vscode.window.showErrorMessage(tr('Failed to swap annotations.'));
       return;
     }
+    // 从刚保存的数据取同一规范形状；scaleBoxes 的属性顺序与 boxesOf 不同，不能直接 stringify 比较。
+    const swappedSource = this.boxesOf(sourcePath);
+    const swappedTarget = this.boxesOf(targetPath);
+    const swappedSourceId = this.data.getSwapImageEntry(sourcePath)?.id;
+    const swappedTargetId = this.data.getSwapImageEntry(targetPath)?.id;
+    const swappedRoot = this.data.root;
+    const swappedAnnotationFile = this.data.annotationFile;
     await this.update();
     AnnotationPanel.current?.controller.reloadIfShowing([sourcePath, targetPath]);
-    void vscode.window.showInformationMessage(
+    // 等待通知期间允许继续编辑；撤销前重查项目、图片身份、尺寸与框，避免覆盖后续操作。
+    const undo = tr('Undo');
+    const picked = await vscode.window.showInformationMessage(
       tr("Swapped annotations between '{first}' and '{second}'.", { first, second }),
+      undo,
     );
+    if (picked !== undo) return;
+    this.data.load();
+    const undoImages = new Set(this.data.listImages());
+    if (this.data.root !== swappedRoot || this.data.annotationFile !== swappedAnnotationFile
+      || !undoImages.has(sourcePath) || !undoImages.has(targetPath)
+      || this.data.getSwapImageEntry(sourcePath)?.id !== swappedSourceId
+      || this.data.getSwapImageEntry(targetPath)?.id !== swappedTargetId
+      || !isSameSize(this.data.resolveImageSize(sourcePath), sourceSize)
+      || !isSameSize(this.data.resolveImageSize(targetPath), targetSize)
+      || JSON.stringify(this.boxesOf(sourcePath)) !== JSON.stringify(swappedSource)
+      || JSON.stringify(this.boxesOf(targetPath)) !== JSON.stringify(swappedTarget)) {
+      void vscode.window.showWarningMessage(tr('Annotations changed after the swap, so it cannot be undone automatically.'));
+      return;
+    }
+    let restored = false;
+    try {
+      restored = this.data.swapAnnotationsForImages(sourcePath, targetPath, sourceBoxes, targetBoxes, sourceSize, targetSize);
+    } catch {
+      restored = false;
+    }
+    if (!restored) {
+      void vscode.window.showErrorMessage(tr('Failed to undo the swap.'));
+      return;
+    }
+    await this.update();
+    AnnotationPanel.current?.controller.reloadIfShowing([sourcePath, targetPath]);
+    void vscode.window.showInformationMessage(tr("Swap undone: '{first}' and '{second}' have their original annotations again.", { first, second }));
   }
 
   private boxesOf(imagePath: string): SwapBox[] {
@@ -1281,10 +1329,10 @@ class AssetGalleryController {
     }
     const dst = this.data.importImageFile(target.filePath, true);
     if (!dst) {
-      void vscode.window.showErrorMessage(tr('Failed to add to template assets: {error}', { error: target.name }));
+      void vscode.window.showErrorMessage(tr('Failed to add to Annotation Management: {error}', { error: target.name }));
       return;
     }
-    void vscode.window.showInformationMessage(tr('Added to template assets: {name}', { name: path.basename(dst) }));
+    void vscode.window.showInformationMessage(tr('Added to Annotation Management: {name}', { name: path.basename(dst) }));
     await this.update();
   }
 
@@ -1345,7 +1393,7 @@ export class TemplateAssetPanel {
     }
     const panel = vscode.window.createWebviewPanel(
       'okScriptToolkitTemplateAssets',
-      tr('Template Assets'),
+      tr('Annotation Management'),
       vscode.ViewColumn.Beside,
       {
         enableScripts: true,
@@ -1372,6 +1420,17 @@ export class TemplateAssetPanel {
   ): void {
     TemplateAssetPanel.show(data, thumbDir, extensionUri, tempStore);
     void TemplateAssetPanel.current?.controller.handleScreenshot();
+  }
+
+  /** 「发布资源…」命令：打开标注管理（让发布结果可见）并直接进入发布选择流程。 */
+  static async publish(
+    data: TemplateAssetData,
+    thumbDir: string,
+    extensionUri: vscode.Uri,
+    tempStore?: TempScreenshotStore,
+  ): Promise<void> {
+    TemplateAssetPanel.show(data, thumbDir, extensionUri, tempStore);
+    await TemplateAssetPanel.current?.controller.handlePublish();
   }
 
   private constructor(

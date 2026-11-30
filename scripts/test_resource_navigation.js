@@ -111,6 +111,7 @@ function write(kind, name, bbox, file = 'source.png') {
     const gallery = load('templatePanel', {
       vscode, './providers': { featureAliases: () => ['Features'] }, './resourceAuthoring': resources,
       './featureData': templateSources,
+      './cocoFeaturePath': { cocoFeatureRelPaths: () => [], splitFeatureRelPaths: () => [] },
       './splitTemplateFormat': require('../out/splitTemplateFormat'),
       './pythonEditor': {}, './pngCrop': {}, './projectConfig': config, './webviewHtml': {},
       './boxResourceStore': {}, './pointResourceStore': {},
