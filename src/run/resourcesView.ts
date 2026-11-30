@@ -34,6 +34,8 @@ export class ResourcesViewProvider implements vscode.WebviewViewProvider, vscode
   private items = new Map<string, LibraryItem>();
   private disposed = false;
   private contextKey = '';
+  private ready = false;
+  private pendingReveal?: { name: string; root: string };
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -51,6 +53,7 @@ export class ResourcesViewProvider implements vscode.WebviewViewProvider, vscode
 
   resolveWebviewView(view: vscode.WebviewView): void {
     this.view = view;
+    this.ready = false;
     this.updateRoots();
     view.webview.html = this.buildHtml(view.webview);
     this.subs.push(view.onDidChangeVisibility(() => {
@@ -63,7 +66,7 @@ export class ResourcesViewProvider implements vscode.WebviewViewProvider, vscode
     }));
     this.subs.push(view.webview.onDidReceiveMessage(async msg => {
       switch (msg?.type) {
-        case 'ready': await this.refresh(); break;
+        case 'ready': this.ready = true; await this.refresh(); break;
         case 'setMode':
           this.mode = msg.mode === 'published' ? 'published' : 'draft';
           await this.pushLibrary();
@@ -115,11 +118,19 @@ export class ResourcesViewProvider implements vscode.WebviewViewProvider, vscode
       this.contextKey = contextKey;
       this.generation++;
       this.items.clear();
+      if (this.pendingReveal?.root !== this.assets.root) this.pendingReveal = undefined;
     }
     this.updateRoots();
-    if (this.disposed || !this.view?.visible) return;
+    if (this.disposed || !this.ready || !this.view?.visible) return;
     await this.pushInbox();
     await this.pushLibrary();
+  }
+
+  /** 在资源视图里定位某个资源：切到已发布并把搜索框填成名字 */
+  reveal(name: string): void {
+    this.mode = 'published';
+    this.pendingReveal = { name, root: this.assets.root };
+    void this.refresh();
   }
 
   async captureToInbox(): Promise<void> {
@@ -217,8 +228,10 @@ export class ResourcesViewProvider implements vscode.WebviewViewProvider, vscode
       .map(item => ({ ...item, id: `${item.kind}:${item.name}` }));
     const items: LibraryItem[] = [...(this.mode === 'draft' ? drafts : published), ...positions];
     this.items = new Map(items.map(item => [item.id, item]));
-    await webview.postMessage({ type: 'library', mode: this.mode, generation, items, statuses,
-      unpublished: countUnpublished(diffs) });
+    const reveal = this.pendingReveal?.root === this.assets.root ? this.pendingReveal : undefined;
+    const posted = await webview.postMessage({ type: 'library', mode: this.mode, generation, items, statuses,
+      unpublished: countUnpublished(diffs), reveal: reveal?.name });
+    if (posted && generation === this.generation && this.pendingReveal === reveal) this.pendingReveal = undefined;
     for (let offset = 0; offset < items.length; offset += 6) {
       const thumbs: { id: string; url: string }[] = [];
       for (const item of items.slice(offset, offset + 6)) {

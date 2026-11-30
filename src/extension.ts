@@ -15,6 +15,7 @@ import {
   LangCompletionProvider,
   LangHoverProvider,
   LangInlayHintsProvider,
+  featureAliases,
 } from './providers';
 import { EffectCompletionProvider, EffectHoverProvider, EffectInlayHintsProvider } from './effectProvider';
 import {
@@ -32,6 +33,7 @@ import { issuesToDiagnostics } from './run/characterDiagnostics';
 import { loadCharacterManagerData } from './characterData';
 import { insertIntoPythonEditor } from './pythonEditor';
 import { CharacterManagerPanel, currentCharacterDataPaths, detectCharacterData } from './characterPanel';
+import { findReferencesInText } from './templateReferences';
 import { GameConnectService } from './toolboxConnect';
 import { TemplateAssetData } from './templateAssetData';
 import {
@@ -41,7 +43,7 @@ import {
 } from './templateAssetPanel';
 import { TempScreenshotStore } from './tempScreenshotStore';
 import { TempScreenshotPanel } from './tempScreenshotPanel';
-import { notifyAnnotationDataChanged } from './cocoAnnotationData';
+import { notifyAnnotationDataChanged, sameAnnotationFile } from './cocoAnnotationData';
 import { AnnotationPanel } from './annotationPanel';
 
 /** 缩略图缓存 key 版本：内容 hash 化后旧命名（t_/a_）需要清理一次 */
@@ -530,8 +532,51 @@ export function activate(context: vscode.ExtensionContext): void {
       if (text) insertIntoPythonEditor(text);
     }),
     vscode.commands.registerCommand('okScriptToolkit.revealResource', async (name?: string) => {
-      void vscode.commands.executeCommand(`${ResourcesViewProvider.viewType}.focus`);
-      if (name) void vscode.window.showInformationMessage(tr('Locate “{name}” in Resources', { name }));
+      const root = features.root;
+      await vscode.commands.executeCommand(`${ResourcesViewProvider.viewType}.focus`);
+      if (features.root === root && typeof name === 'string' && name) resourcesView.reveal(name);
+    }),
+    vscode.commands.registerCommand('okScriptToolkit.findTemplateReferences', async (name?: string) => {
+      const root = features.root;
+      if (!root) return;
+      const current = () => features.root === root;
+      let target = typeof name === 'string' ? name : '';
+      if (!target) {
+        const picked = await vscode.window.showQuickPick(
+          [...features.all()].map((ft) => ({ label: ft.name, description: `${ft.width}×${ft.height}` })),
+          { placeHolder: tr('Select a template to find references') },
+        );
+        target = picked?.label || '';
+      }
+      if (!target || !current()) return;
+      const files = await vscode.workspace.findFiles(new vscode.RelativePattern(root, '**/*.py'), '**/{.venv,venv,node_modules,.git,__pycache__}/**');
+      if (!current()) return;
+      const openDocuments = new Map(vscode.workspace.textDocuments.filter(document => document.uri.scheme === 'file')
+        .map(document => [document.uri.toString(), document]));
+      const aliases = featureAliases();
+      const items: (vscode.QuickPickItem & { location: vscode.Location })[] = [];
+      for (const uri of files) {
+        if (!current()) return;
+        let text = '';
+        try { text = openDocuments.get(uri.toString())?.getText() ?? Buffer.from(await vscode.workspace.fs.readFile(uri)).toString('utf8'); } catch { continue; }
+        for (const ref of findReferencesInText(text, target, aliases)) {
+          items.push({
+            label: `$(${ref.kind === 'position' ? 'symbol-field' : ref.kind === 'key' ? 'symbol-string' : 'symbol-constant'}) ${ref.preview}`,
+            description: `${vscode.workspace.asRelativePath(uri)}:${ref.line + 1}`,
+            location: new vscode.Location(uri, new vscode.Range(ref.line, ref.column, ref.line, ref.column + ref.length)),
+          });
+        }
+      }
+      if (!current()) return;
+      if (!items.length) {
+        void vscode.window.showInformationMessage(tr('No references to “{name}” found in Python files.', { name: target }));
+        return;
+      }
+      const choice = await vscode.window.showQuickPick(items, {
+        placeHolder: tr('{count} reference(s) to “{name}”', { count: items.length, name: target }),
+        matchOnDescription: true,
+      });
+      if (choice && current()) await vscode.window.showTextDocument(choice.location.uri, { selection: choice.location.range });
     }),
     vscode.commands.registerCommand('okScriptToolkit.pickProject', async () => {
       const picked = await vscode.window.showOpenDialog({
@@ -552,9 +597,10 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('okScriptToolkit.openAnnotationEditor', async (target?: vscode.Uri | string) => {
       // 资源管理器右键 / 带参数调用时直接打开；否则让用户从标注管理的图片里选一张。
       templateAssetData.load();
+      const annotationContext = JSON.stringify([templateAssetData.root, templateAssetData.templatesDir]);
       const images = templateAssetData.listImages();
       const fromArg = typeof target === 'string' ? target : target?.fsPath;
-      let imagePath = fromArg && images.find((image) => path.resolve(image) === path.resolve(fromArg));
+      let imagePath = fromArg && images.find(image => sameAnnotationFile(image, fromArg));
       if (fromArg && !imagePath) {
         void vscode.window.showWarningMessage(tr('This image is not in Annotation Management yet. Add it there first.'));
         return;
@@ -578,6 +624,7 @@ export function activate(context: vscode.ExtensionContext): void {
         imagePath = picked?.image;
       }
       if (!imagePath) return;
+      if (annotationContext !== JSON.stringify([templateAssetData.root, templateAssetData.templatesDir])) return;
       AnnotationPanel.show(context.extensionUri, templateAssetData, thumbDir, imagePath, images, () => {
         repaintAllAssetGalleries();
       });

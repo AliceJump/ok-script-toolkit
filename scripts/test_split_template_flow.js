@@ -141,6 +141,9 @@ function controller() {
     },
     confirmLabelEnumRename: async file => ({ revision: revisionExports.readTemplateFileRevision(file),
       physicalPath: transactionExports.resolveTemplatePhysicalPath(file) }),
+    // This suite exercises the transaction guards after an accepted preview.
+    // Modal cancellation/revalidation is covered by test_publish_preview_host.js.
+    confirmPublishPreview: async () => true,
   });
 }
 const host = controller();

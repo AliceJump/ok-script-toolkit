@@ -190,8 +190,18 @@
       state.unpublished = msg.unpublished || 0;
       state.generation = msg.generation;
       state.thumbs = {};
+      if (typeof msg.reveal === 'string') {
+        state.kind = 'template';
+        state.query = msg.reveal;
+        els.search.value = state.query;
+        setSeg(document.getElementById('kindTabs'), 'data-kind', state.kind);
+      }
       setSeg(document.getElementById('modeTabs'), 'data-mode', state.mode);
       renderGrid();
+      if (typeof msg.reveal === 'string') {
+        const card = Array.from(els.grid.querySelectorAll('.res-card')).find(item => item.dataset.name === msg.reveal);
+        if (card) ThumbnailActions.select(card, true);
+      }
     }
     if (msg.type === 'thumbs') {
       if (msg.generation !== state.generation) return;
