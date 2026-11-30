@@ -478,7 +478,9 @@ def capture(
     find_kwargs = {'class_name': hwnd_class}
     if top_hwnd_class is not None:
         find_kwargs['top_hwnd_class'] = top_hwnd_class
-    result = find_hwnd(title_matcher, exe_names or None, 0, 0, **find_kwargs)
+    # find_hwnd 在 exe_names/title 都为 None 时提前返回；明确的 class-only 目标需要空列表。
+    exe_filter = exe_names or ([] if hwnd_class and title_matcher is None else None)
+    result = find_hwnd(title_matcher, exe_filter, 0, 0, **find_kwargs)
     _log_timing('find_window', started)
     found_title, hwnd = result[0], result[1]
     if not hwnd:
@@ -679,7 +681,8 @@ def warm_capture_session(project_dir, method='auto', load_project=True):
     find_kwargs = {'class_name': config.get('hwnd_class')}
     if config.get('top_hwnd_class') is not None:
         find_kwargs['top_hwnd_class'] = config.get('top_hwnd_class')
-    result = find_hwnd(title_matcher, config.get('exe') or None, 0, 0, **find_kwargs)
+    exe_filter = config.get('exe') or ([] if config.get('hwnd_class') and title_matcher is None else None)
+    result = find_hwnd(title_matcher, exe_filter, 0, 0, **find_kwargs)
     hwnd = result[1]
     if not hwnd or win32gui.IsIconic(hwnd):
         return False

@@ -19,6 +19,11 @@ def module(name, **attributes):
     return result
 
 
+def find_hwnd_with_target_guard(title, exe_names, *_args, **_kwargs):
+    # ok-script returns before checking class_name when both of these are None.
+    return (None, 0) if title is None and exe_names is None else ('game', 123)
+
+
 window = module('ok.util.window', find_hwnd=Mock(return_value=('game', 123)),
                 windows_graphics_available=lambda: True)
 wgc = module('ok.device.capture_methods.windows_graphics')
@@ -216,6 +221,49 @@ class CaptureTest(unittest.TestCase):
         self.assertEqual((first_slice[0].start, first_slice[0].stop), (90, 100))
         self.assertEqual((first_slice[1].start, first_slice[1].stop), (160, 200))
         self.assertEqual(first_val, 0)
+
+    def test_class_only_and_title_only_capture_keep_explicit_targets(self):
+        cases = [
+            ({'hwnd_class': 'UnityWndClass'}, None, []),
+            ({'title': 'Game (64-bit)', 'title_is_regex': False}, 'Game (64-bit)', None),
+        ]
+        FakeWgc.frame = Frame()
+        for options, expected_title, expected_exe in cases:
+            with self.subTest(options=options), \
+                 patch.object(capture, 'find_hwnd', side_effect=find_hwnd_with_target_guard) as find:
+                capture.capture(self.output, **options)
+                args, _ = find.call_args
+                self.assertEqual(args[0], expected_title)
+                self.assertEqual(args[1], expected_exe)
+
+        cv2.imwrite.reset_mock()
+        with patch.object(capture, 'find_hwnd', side_effect=find_hwnd_with_target_guard):
+            with self.assertRaisesRegex(RuntimeError, 'No matching window'):
+                capture.capture(self.output)
+        cv2.imwrite.assert_not_called()
+
+    def test_class_only_and_title_only_warmup_keep_explicit_targets(self):
+        cases = [
+            ({'hwnd_class': 'UnityWndClass'}, None, []),
+            ({'title': 'Game (64-bit)', 'title_is_regex': False}, 'Game (64-bit)', None),
+        ]
+        for options, expected_title, expected_exe in cases:
+            probe = module('probe_window_config', probe_project_config=lambda _: {'ok': True, **options})
+            with self.subTest(options=options), \
+                 patch.dict(sys.modules, {'probe_window_config': probe}), \
+                 patch.object(capture, 'find_hwnd', side_effect=find_hwnd_with_target_guard) as find, \
+                 patch.object(capture, '_capture_wgc', return_value=Frame()):
+                self.assertTrue(capture.warm_capture_session('project', load_project=False))
+                args, _ = find.call_args
+                self.assertEqual(args[0], expected_title)
+                self.assertEqual(args[1], expected_exe)
+
+        probe = module('probe_window_config', probe_project_config=lambda _: {'ok': True})
+        with patch.dict(sys.modules, {'probe_window_config': probe}), \
+             patch.object(capture, 'find_hwnd', side_effect=find_hwnd_with_target_guard) as find:
+            self.assertFalse(capture.warm_capture_session('project', load_project=False))
+            find.assert_not_called()
+        cv2.imwrite.assert_not_called()
 
     def test_blur_area_processor_failure_does_not_save_unmasked_frame(self):
         project = Path(make_tmp_dir('capture-private'))
