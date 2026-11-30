@@ -27,6 +27,7 @@ interface TaskInfo {
 interface TaskListResult {
   ok: boolean;
   error?: string;
+  errorCode?: string;
   tasks?: TaskInfo[];
   /** config 模块路径：`src.config` 或 `config`（取决于 config.py 所在位置） */
   configModule?: string;
@@ -117,6 +118,7 @@ interface TaskConfigStore {
 interface SchemaProbeResult {
   ok: boolean;
   error?: string;
+  errorCode?: string;
   schemas?: Record<string, TaskSchema>;
   /** 参与采集的任务总数 */
   total?: number;
@@ -258,7 +260,7 @@ async function parseConfigTasks(extensionUri: vscode.Uri, projectDir: string, py
     );
     const parsed = parseJsonFromStdout(result.stdout || '');
     if (!parsed || !parsed.ok) {
-      return { ok: false, error: parsed?.error || tr('Failed to parse task list') };
+      return { ok: false, error: parsed?.error || tr('Failed to parse task list'), errorCode: parsed?.error_code };
     }
     const configModule = parsed.config_module || 'src.config';
     const tasks: TaskInfo[] = [
@@ -272,7 +274,7 @@ async function parseConfigTasks(extensionUri: vscode.Uri, projectDir: string, py
     }));
     return { ok: true, tasks, configModule };
   } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    return { ok: false, error: e instanceof Error ? e.message : String(e), errorCode: pythonErrorCode(e) };
   }
 }
 
@@ -313,7 +315,7 @@ async function probeTaskSchemas(
     );
     const parsed = parseJsonFromStdout(result.stdout || '');
     if (!parsed || !parsed.ok) {
-      return { ok: false, error: parsed?.error || tr('Failed to collect task schema') };
+      return { ok: false, error: parsed?.error || tr('Failed to collect task schema'), errorCode: parsed?.error_code };
     }
     return {
       ok: true,
@@ -323,8 +325,14 @@ async function probeTaskSchemas(
       multiAccount: parsed.multiAccount || { available: false },
     };
   } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    return { ok: false, error: e instanceof Error ? e.message : String(e), errorCode: pythonErrorCode(e) };
   }
+}
+
+function pythonErrorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === 'string' ? code : undefined;
 }
 
 /**
@@ -395,6 +403,8 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
   private view: vscode.WebviewView | null = null;
   private currentProjectDir = '';
   private refreshGeneration = 0;
+  /** A known broken declaration stays blocked until this project's AST resolves again. */
+  private readonly configResolutionErrors = new Map<string, string>();
   /** 每任务独立配置（内存缓存 + 持久化到 .vscode/ok-script-toolkit-tasks.json） */
   private taskConfigs: Record<string, TaskConfig> = {};
   private knownTasks: TaskInfo[] = [];
@@ -1048,6 +1058,41 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
     return resolveProjectContext();
   }
 
+  private isCurrentTaskProbe(projectDir: string, generation: number): boolean {
+    return generation === this.refreshGeneration
+      && projectDir === this.currentProjectDir
+      && projectDir === this.getConfig().projectDir;
+  }
+
+  private blockConfigResolution(view: vscode.WebviewView, projectDir: string, error?: string): void {
+    const detail = error || tr('Unknown error');
+    this.configResolutionErrors.set(projectDir, detail);
+    this.knownTasks = [];
+    this.schemas = {};
+    this.globalGroups = [];
+    this.multiAccount = { available: false };
+    this.accountStoreData = null;
+    void view.webview.postMessage({
+      type: 'tasks', tasks: [], schemas: {}, globalGroups: [], globalSnapshots: {},
+      multiAccount: this.multiAccount,
+    });
+    this.pushGlobalGroups();
+    this.pushExecutorState(view);
+    void view.webview.postMessage({
+      type: 'status', level: 'error',
+      text: tr('Failed to load task list: {error}', { error: detail }),
+    });
+  }
+
+  private rejectUnresolvedConfig(view: vscode.WebviewView, projectDir: string): boolean {
+    const error = this.configResolutionErrors.get(projectDir);
+    if (error === undefined) return false;
+    const text = tr('Failed to load task list: {error}', { error });
+    void view.webview.postMessage({ type: 'status', level: 'error', text });
+    void vscode.window.showErrorMessage(text);
+    return true;
+  }
+
   private async refreshTasks(view: vscode.WebviewView): Promise<void> {
     const generation = ++this.refreshGeneration;
     this.knownTasks = [];
@@ -1081,8 +1126,17 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
     // 缓存 schema 也要物化快照：保证启动执行器时注入的是全量接管值
     this.materializeAllSnapshots();
     const result = await parseConfigTasks(this.extensionUri, projectDir, pythonPath);
-    if (generation !== this.refreshGeneration) return;
+    if (!this.isCurrentTaskProbe(projectDir, generation)) return;
+    if (result.errorCode === 'CONFIG_RESOLUTION_FAILED') {
+      this.blockConfigResolution(view, projectDir, result.error);
+      return;
+    }
     if (!result.ok) {
+      const blocked = this.configResolutionErrors.get(projectDir);
+      if (blocked !== undefined) {
+        this.blockConfigResolution(view, projectDir, blocked);
+        return;
+      }
       // 与 JetBrains 的快速首屏一致：AST 失败时保留同项目、同语言的缓存。
       // 全量探针仍会尝试刷新，避免把旧缓存误当作最终扫描结果。
       this.knownTasks = reconcileTaskList([], this.schemas);
@@ -1100,6 +1154,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
       void this.probeSchemasInBackground(view, projectDir, pythonPath, locale, generation);
       return;
     }
+    this.configResolutionErrors.delete(projectDir);
     if (result.configModule) this.configModule = result.configModule;
     const tasks = reconcileCachedTaskList(result.tasks || [], this.schemas);
     this.knownTasks = tasks;
@@ -1111,6 +1166,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
       globalSnapshots: this.globalSnapshots,
       multiAccount: this.multiAccount,
     });
+    if (!this.isCurrentTaskProbe(projectDir, generation) || this.configResolutionErrors.has(projectDir)) return;
     this.pushGlobalGroups();
     this.pushExecutorState(view);
     this.pushGameState();
@@ -1143,7 +1199,14 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
       locale,
       poDirectory,
     );
-    if (generation !== this.refreshGeneration || projectDir !== this.currentProjectDir) return;
+    if (!this.isCurrentTaskProbe(projectDir, generation)) return;
+    if (probe.errorCode === 'CONFIG_RESOLUTION_FAILED') {
+      this.blockConfigResolution(view, projectDir, probe.error);
+      return;
+    }
+    // A schema result cannot establish the config module used to launch. Only
+    // a newer successful AST result may clear a known resolution failure.
+    if (this.configResolutionErrors.has(projectDir)) return;
     if (!probe.ok || !probe.schemas) {
       void view.webview.postMessage({
         type: 'status',
@@ -1232,6 +1295,9 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
    * 执行器已在运行时勾选依然即时生效。
    */
   private async setTriggerEnabled(view: vscode.WebviewView, task: TaskInfo, enabled: boolean): Promise<void> {
+    const { projectDir } = this.getConfig();
+    if (projectDir !== this.currentProjectDir) return;
+    if (enabled && this.rejectUnresolvedConfig(view, projectDir)) return;
     const key = this.taskKey(task);
     if (enabled) this.enabledTriggers.add(key);
     else this.enabledTriggers.delete(key);
@@ -1250,13 +1316,17 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
 
   /** 一次性任务入队：由常驻执行器执行一次后自动出队 */
   private async enqueueOnetime(view: vscode.WebviewView, task: TaskInfo): Promise<void> {
+    const { projectDir } = this.getConfig();
+    const generation = this.refreshGeneration;
     if (!(await this.ensureExecutor(view))) return;
+    if (!this.isCurrentTaskProbe(projectDir, generation) || this.rejectUnresolvedConfig(view, projectDir)) return;
     this.writeCommand(`onetime_enqueue ${this.taskKey(task)}`);
   }
 
   /** 确保执行器已启动；返回 false 表示环境不满足（已在 UI 提示） */
   private async ensureExecutor(view: vscode.WebviewView): Promise<boolean> {
     const { projectDir, pythonPath } = this.getConfig();
+    if (this.rejectUnresolvedConfig(view, projectDir)) return false;
     if (this.executor) {
       if (projectDir === this.executorProjectDir && projectDir === this.currentProjectDir) return true;
       void vscode.window.showErrorMessage(tr('Stop the running executor before starting another project.'));
