@@ -225,10 +225,37 @@ class AuditFixesTest(unittest.TestCase):
         compiled = connect._compile_title({"title": "^Endfield.*", "title_is_regex": True})
         self.assertIsInstance(compiled, re.Pattern)
         self.assertEqual(compiled.pattern, "^Endfield.*")
+        flagged = connect._compile_title({
+            "title": "^game$", "title_is_regex": True,
+            "title_regex_flags": int(re.IGNORECASE | re.MULTILINE),
+        })
+        self.assertIsNotNone(flagged.search("prefix\nGAME"))
 
         literal = connect._compile_title({"title": "Endfield (64-bit)", "title_is_regex": False})
         self.assertIsInstance(literal, str)
         self.assertEqual(literal, "Endfield (64-bit)")
+
+    def test_selected_package_config_imports_for_overlay_and_schema(self):
+        for relative_path, main_text, module_name in (
+            ("src/config/__init__.py", "", "src.config"),
+            ("config/__init__.py", "", "config"),
+            ("audit_settings/custom/__init__.py", "from audit_settings.custom import config\n", "audit_settings.custom"),
+        ):
+            with self.subTest(path=relative_path), make_tmp_tempdir("ok-package-config") as tmp:
+                project = Path(tmp)
+                config_path = project / relative_path
+                config_path.parent.mkdir(parents=True)
+                config_path.write_text('from .values import marker\nconfig = {"marker": marker}\n', encoding="utf-8")
+                config_path.with_name("values.py").write_text('marker = "selected package"\n', encoding="utf-8")
+                if main_text:
+                    (project / "main.py").write_text(main_text, encoding="utf-8")
+                with patch.object(sys, "path", [str(project), *sys.path]), patch.dict(sys.modules):
+                    overlay = _load_module("audit_overlay_package", "overlay_host.py")
+                    probe = _load_module("audit_probe_package", "probe_task_schemas.py")
+                    self.assertEqual(overlay._load_project_config(tmp), {"marker": "selected package"})
+                    loaded, selected_module = probe._import_project_config(tmp)
+                    self.assertEqual(loaded, {"marker": "selected package"})
+                    self.assertEqual(selected_module, module_name)
 
     def _run_overlay_host(self, failure):
         bootstrap = textwrap.dedent('''\

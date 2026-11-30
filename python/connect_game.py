@@ -60,7 +60,7 @@ def _compile_title(win: dict):
     raw_title = _plain(win.get("title")) if isinstance(win.get("title"), str) else None
     if raw_title and bool(win.get("title_is_regex")):
         try:
-            return re.compile(raw_title)
+            return re.compile(raw_title, int(win.get("title_regex_flags") or 0))
         except re.error:
             return raw_title
     return raw_title

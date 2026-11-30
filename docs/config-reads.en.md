@@ -21,7 +21,7 @@
 |---|---|---|---|---|---|
 | **A** | **① ② ④** | Enum 3 + template directory 1 + i18n 4 + characters 5 + effects 1 + Position publication paths 2 | **16** | Team conventions plus personal overrides; no `config.py` in ordinary accessors | `projectConfig.ts` `xxxSetting()`; child `OkScriptToolkitSettings.xxx()` |
 | **B** | **② ③ ④** | `templates.cocoAnnotations` | **1** | Project convention or `config.py`; no personal preferences | `cocoFeaturePath.ts` / child `core/CocoFeaturePath.kt` |
-| **C** | **③** | `windows.{exe, title, title_is_regex, hwnd_class, top_hwnd_class, args}` | **6**, plus 1 unused field (§9) | `config.py` only; interactive title-regex fallback | `python/probe_window_config.py` |
+| **C** | **③** | `windows.{exe, title, title_is_regex, title_regex_flags, hwnd_class, top_hwnd_class, args}` | **7**, plus 1 unused field (§9) | `config.py` only; interactive title-regex fallback | `python/probe_window_config.py` |
 | **D** | **① ④** | `displayLocale` / `enableInlayHints` / `annotationKeybindings` / `copyCoordsSpace` / `enableTemplateGallery` / `okScriptProjectPath` / `okScriptPython` / `captureMethod` | **8** (parent 7, child 6) | Personal/machine preferences; no project files | `getConfiguration().get()`; child `SettingsState` |
 | **E** | Independent discovery (`okScriptProjectPath` → detection) | Project root resolution | **2 paths** | Where to find the project | Parent `resolveProjectDir()`; child `core/ProjectDirResolution.kt` |
 | **F** | **② ④** | `executor.startupHooks.{before,after}ConfigImport` | **2** | Convention + built-in fallback; no IDE setting; executor only | `python/run_executor.py` |
@@ -161,6 +161,7 @@ Window and template matching share a probe because each Python process costs rou
 | `exe` | Game process names for window discovery | Both screenshot hosts; `capture_game_window.py`; `connect_game.py` |
 | `title` | Window title (literal or regex pattern text) | Same |
 | `title_is_regex` | Whether `title` came from `re.compile(...)` | `screenshotCapture.ts`, `capture_game_window.py`, `connect_game.py` (restores `re.Pattern` for `find_hwnd`) |
+| `title_regex_flags` | Static regex flags (integer, `re` flags, or bitwise OR) | Both screenshot hosts, `capture_game_window.py`, and `connect_game.py` retain matching options such as case-insensitivity |
 | `hwnd_class` | Window class | Same |
 | `top_hwnd_class` | Top-level class for embedded windows | `screenshotCapture.ts`, `capture_game_window.py`, `connect_game.py` |
 | `args` (`windows.args`) | Game startup arguments such as `-start=xxx_launcher` | `connect_game.py` only; framework `start_device()` uses Launch with DX11, not `windows.args`. Projects formerly patched this in `main.py`, which the plugin does not execute, so it reads/passes arguments itself |

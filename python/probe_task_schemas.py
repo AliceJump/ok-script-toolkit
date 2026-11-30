@@ -569,7 +569,7 @@ def collect_project_store_groups(config, project_dir, catalog, broken, gui_names
 KNOWN_MULTI_ACCOUNT_GLOBAL_GROUPS = {"Game Hotkey Config", "Zip Line Config"}
 
 # 沙箱根目录由 project_runtime.resolve_run_dir 决定；两个宿主都显式传自己的路径。
-def collect_multi_account(project_dir, tasks, broken, global_groups):
+def collect_multi_account(project_dir, tasks, broken, global_groups, config_module=None):
     """探测多账户存储，返回只读概要与「打开数据位置」的路径。
 
     存储位置与执行器一致：沙箱 `<run_dir>/configs/` 优先——执行器
@@ -580,7 +580,7 @@ def collect_multi_account(project_dir, tasks, broken, global_groups):
     `.vscode/ok-script-toolkit`，JetBrains 宿主会拿到一个根本不存在、也永远不会被
     读写的路径（它的沙箱是 `.idea/ok-script-toolkit`）。
     """
-    config_folder = detect_config_folder(project_dir)
+    config_folder = detect_config_folder(project_dir, config_module)
     sandbox_path = os.path.join(
         resolve_run_dir(project_dir), "configs", "account_scoped_overrides.json"
     )
@@ -876,7 +876,7 @@ def main():
         gui_names = load_gui_group_names(project_dir, cfg)
         global_groups = collect_global_config_groups(ok, catalog, broken, gui_names)
         global_groups.extend(collect_project_store_groups(cfg, project_dir, catalog, broken, gui_names))
-        multi_account = collect_multi_account(project_dir, tasks, broken, global_groups)
+        multi_account = collect_multi_account(project_dir, tasks, broken, global_groups, config_module_name)
 
         result = json.dumps({
             "ok": True,

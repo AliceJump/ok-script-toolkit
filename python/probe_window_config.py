@@ -11,7 +11,7 @@
 用法: python probe_window_config.py <project_dir>
 输出(最后一行 JSON):
   {"ok": true, "config_path": "...", "exe": [...], "title": "...",
-   "title_is_regex": false, "hwnd_class": "...", "top_hwnd_class": "...",
+   "title_is_regex": false, "title_regex_flags": 0, "hwnd_class": "...", "top_hwnd_class": "...",
    "coco_feature_json": "assets/coco_annotations.json"}
 """
 import ast
@@ -75,6 +75,12 @@ def _resolve_config_path_from_main(project_dir):
                 candidate2 = os.path.join(project_dir, *parts) + ".py"
                 if os.path.isfile(candidate2):
                     return candidate2
+                for package_candidate in (
+                    os.path.join(project_dir, *parts, "config", "__init__.py"),
+                    os.path.join(project_dir, *parts, "__init__.py"),
+                ):
+                    if os.path.isfile(package_candidate):
+                        return package_candidate
             # import src.config  /  import config
             if isinstance(node, ast.Import):
                 for alias in (node.names or []):
@@ -88,6 +94,12 @@ def _resolve_config_path_from_main(project_dir):
                     candidate2 = os.path.join(project_dir, *parts) + ".py"
                     if os.path.isfile(candidate2):
                         return candidate2
+                    for package_candidate in (
+                        os.path.join(project_dir, *parts, "config", "__init__.py"),
+                        os.path.join(project_dir, *parts, "__init__.py"),
+                    ):
+                        if os.path.isfile(package_candidate):
+                            return package_candidate
     return None
 
 
@@ -99,6 +111,8 @@ def _resolve_config_path(project_dir):
     for candidate in (
         os.path.join(project_dir, "src", "config.py"),
         os.path.join(project_dir, "config.py"),
+        os.path.join(project_dir, "src", "config", "__init__.py"),
+        os.path.join(project_dir, "config", "__init__.py"),
     ):
         if os.path.isfile(candidate):
             return candidate
@@ -155,6 +169,28 @@ def _is_regex_compile_call(node):
     )
 
 
+def _static_regex_flags(node):
+    """读取静态整数、re 标志和按位或，不执行项目表达式。"""
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and node.value >= 0:
+        return node.value
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "re":
+        value = getattr(re, node.attr, None)
+        if isinstance(value, re.RegexFlag):
+            return int(value)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        left, right = _static_regex_flags(node.left), _static_regex_flags(node.right)
+        if left is not None and right is not None:
+            return left | right
+    return None
+
+
+def _regex_compile_flags(node):
+    flag_node = node.args[1] if len(node.args) > 1 else next(
+        (keyword.value for keyword in node.keywords if keyword.arg == "flags"), None
+    )
+    return 0 if flag_node is None else _static_regex_flags(flag_node)
+
+
 def _extract_sub_dict(config_dict, name, allowed_keys):
     """从 config dict 里取出 `name` 子字典中 [allowed_keys] 覆盖的那些键。"""
     if not config_dict:
@@ -167,6 +203,14 @@ def _extract_sub_dict(config_dict, name, allowed_keys):
                     result[sub_key.value] = _extract_value(sub_value)
                     if name == "windows" and sub_key.value == "title" and isinstance(result.get("title"), str):
                         result["title_is_regex"] = _is_regex_compile_call(sub_value)
+                        if result["title_is_regex"]:
+                            flags = _regex_compile_flags(sub_value)
+                            if flags is None:
+                                # 未知 flags 与动态 title 一样视为不可静态解析，不悄悄改成无 flags。
+                                result["title"] = None
+                                result.pop("title_is_regex", None)
+                            else:
+                                result["title_regex_flags"] = flags
             return result
     return {}
 
@@ -327,6 +371,7 @@ def probe_project_config(project_dir):
     window_config = {k: _clean(v) for k, v in window_config.items()}
     if window_config.get("title") is None:
         window_config.pop("title_is_regex", None)
+        window_config.pop("title_regex_flags", None)
     coco_feature_json = _clean(template_matching.get("coco_feature_json"))
     label_enum_relative_path = _clean(template_tab.get("label_enum_relative_path"))
     template_folder, template_folder_declared, template_folder_resolved = _template_folder_state(config_dict)

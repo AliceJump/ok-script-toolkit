@@ -19,6 +19,7 @@ ok 框架自己也是这么读的（`ok/__init__.py`：`self.config.get('templat
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
@@ -293,6 +294,18 @@ regex_title = probe(
 )
 check(regex_title.get("title") == "^Endfield.*", "re.compile 提取正则文本")
 check(regex_title.get("title_is_regex") is True, "re.compile 标记 title_is_regex=True（避免降级为相等匹配）")
+check(regex_title.get("title_regex_flags") == 0, "无外部 flags 的正则显式传 0")
+for expression, flags in (
+    ('re.compile("^game$", re.IGNORECASE | re.MULTILINE)', re.IGNORECASE | re.MULTILINE),
+    ('re.compile("^game$", flags=re.I | re.M)', re.I | re.M),
+    ('re.compile("^game$", 2)', re.I),
+):
+    result = probe('import re\nconfig = {"windows": {"title": ' + expression + '}}\n')
+    check(result.get("title_regex_flags") == int(flags), f"静态正则 flags 保留：{expression}")
+    check(re.compile(result["title"], result.get("title_regex_flags", 0)).search("GAME") is not None,
+          "恢复后的正则仍忽略大小写")
+unknown_flags = probe('config = {"windows": {"title": re.compile("^game$", runtime_flags)}}\n')
+check(unknown_flags.get("title") is None, "动态 flags 不悄悄降级为无 flags 的正则")
 check(regex_title.get("top_hwnd_class") == "LauncherWnd", "top_hwnd_class 正常提取")
 
 whitelist = probe('config = {"windows": {"exe": ["a.exe"], "unknown_key": 1}}\n')
@@ -317,6 +330,29 @@ check(
     mod._config_path_to_module("/proj", "/proj/src/config.py") == "src.config",
     "标准路径正确反推模块名 src.config",
 )
+for location in ("src/config/__init__.py", "config/__init__.py"):
+    package = probe('config = {"windows": {"title": "package"}}\n', at=location)
+    check(package.get("ok") is True and package.get("title") == "package", f"包形式配置可探测：{location}")
+    expected_module = location.replace("/__init__.py", "").replace("/", ".")
+    package_project = Path(package["config_path"]).parents[len(location.split("/")) - 1]
+    check(mod._config_path_to_module(str(package_project), package["config_path"]) == expected_module,
+          f"包形式配置还原模块名：{expected_module}")
+
+for main_text in ('from app.settings import config\n', 'import app.config\n'):
+    project = Path(make_tmp_dir("ok-probe-package"))
+    module_parts = ("app", "settings" if main_text.startswith("from") else "config")
+    package_path = project.joinpath(*module_parts, "__init__.py")
+    package_path.parent.mkdir(parents=True)
+    package_path.write_text('config = {"windows": {"title": "selected"}}\n', encoding="utf-8")
+    (project / "main.py").write_text(main_text, encoding="utf-8")
+    (project / "config.py").write_text('config = {"windows": {"title": "fallback"}}\n', encoding="utf-8")
+    check(mod._resolve_config_path(str(project)) == str(package_path), "main.py 指定的包配置优先于常规回退")
+
+project = Path(make_tmp_dir("ok-probe-package-priority"))
+(project / "src" / "config").mkdir(parents=True)
+(project / "src" / "config" / "__init__.py").write_text('config = {}\n', encoding="utf-8")
+(project / "config.py").write_text('config = {}\n', encoding="utf-8")
+check(mod._resolve_config_path(str(project)) == str(project / "config.py"), ".py 配置的既有回退优先级保持不变")
 
 print("\n" + ("失败 %d 项" % len(failures) if failures else "全部通过"))
 sys.exit(1 if failures else 0)

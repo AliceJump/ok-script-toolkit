@@ -25,6 +25,7 @@ export interface WindowConfig {
   exe?: string[];
   title?: string;
   title_is_regex?: boolean;
+  title_regex_flags?: number;
   hwnd_class?: string;
   top_hwnd_class?: string;
   /**
@@ -51,6 +52,7 @@ interface ProbeWindowConfigResult {
   exe?: string[];
   title?: string;
   title_is_regex?: boolean;
+  title_regex_flags?: number;
   hwnd_class?: string;
   top_hwnd_class?: string;
   coco_feature_json?: string | null;
@@ -66,6 +68,7 @@ function windowConfigFromProbe(parsed: ProbeWindowConfigResult | undefined): Win
     exe: parsed.exe,
     title: parsed.title,
     title_is_regex: parsed.title_is_regex,
+    title_regex_flags: parsed.title_regex_flags,
     hwnd_class: parsed.hwnd_class,
     top_hwnd_class: parsed.top_hwnd_class,
     cocoFeatureJson: parsed.coco_feature_json ?? undefined,
@@ -176,6 +179,7 @@ export async function captureGameWindow(outputPath: string, methodOverride?: str
 
   let titleRegex: string | undefined;
   let titleIsRegex = false;
+  let titleRegexFlags: number | undefined;
   let exeNames: string[] | undefined;
   let hwndClass: string | undefined;
   let topHwndClass: string | undefined;
@@ -184,6 +188,7 @@ export async function captureGameWindow(outputPath: string, methodOverride?: str
     exeNames = windowConfig.exe;
     titleRegex = windowConfig.title;
     titleIsRegex = windowConfig.title_is_regex === true;
+    titleRegexFlags = windowConfig.title_regex_flags;
     hwndClass = windowConfig.hwnd_class;
     topHwndClass = windowConfig.top_hwnd_class;
     const desc = [
@@ -200,6 +205,7 @@ export async function captureGameWindow(outputPath: string, methodOverride?: str
     });
     if (titleRegex === undefined) return { ok: false, reason: 'cancelled' };
     titleIsRegex = Boolean(titleRegex);
+    titleRegexFlags = 0;
   }
 
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
@@ -209,6 +215,7 @@ export async function captureGameWindow(outputPath: string, methodOverride?: str
       exe: exeNames,
       title: titleRegex,
       title_is_regex: titleRegex ? titleIsRegex : undefined,
+      title_regex_flags: titleRegex ? titleRegexFlags : undefined,
       hwnd_class: hwndClass,
       top_hwnd_class: topHwndClass,
     })
@@ -233,7 +240,7 @@ function runCaptureScript(
   const started = Date.now();
   const windowConfig = configJson
     ? JSON.parse(configJson)
-    : { title: titlePattern, title_is_regex: Boolean(titlePattern) };
+    : { title: titlePattern, title_is_regex: Boolean(titlePattern), title_regex_flags: 0 };
   return worker.capture(outputPath, windowConfig, method).then((): CaptureOutcome => {
     captureLogger(`[capture] request_ms=${Date.now() - started}`);
     if (!fs.existsSync(outputPath)) {

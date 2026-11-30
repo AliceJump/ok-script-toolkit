@@ -89,43 +89,47 @@ _wgc_session = None
 _log_timing('imports', _SCRIPT_STARTED)
 
 
-def _build_title_matcher(title, title_is_regex=None, *, has_exe_or_class=False):
+def _build_title_matcher(title, title_is_regex=None, *, has_exe_or_class=False, title_regex_flags=None):
     """对齐 ok.util.window.find_hwnd 的 title 参数契约（str 精确相等，Pattern 正则搜索）。"""
     if not title:
         return None
     if isinstance(title, re.Pattern):
         return title
     if title_is_regex is True or (title_is_regex is None and not has_exe_or_class):
-        return re.compile(str(title))
+        return re.compile(str(title), int(title_regex_flags or 0))
     return str(title)
 
 
 def _apply_blur_areas(frame, blur_area):
-    """对齐 ok-script TemplateTab.save_template_screenshot 的归一化隐私遮罩（如遮挡右下角 UID）。"""
+    """应用 blur_area(width, height) 返回的像素 Box；兼容本插件的归一化矩形列表。"""
     if frame is None or not blur_area or len(getattr(frame, 'shape', ())) < 2:
         return frame
     height, width = int(frame.shape[0]), int(frame.shape[1])
     if height <= 0 or width <= 0:
         return frame
     out = frame.copy() if hasattr(frame, 'copy') else frame
-    areas = (
-        [blur_area]
-        if (isinstance(blur_area, (list, tuple)) and len(blur_area) == 4
-            and all(isinstance(v, (int, float)) for v in blur_area))
-        else blur_area
-    )
-    if not isinstance(areas, (list, tuple)):
+    areas = blur_area(width, height) if callable(blur_area) else blur_area
+    if areas is None:
         return out
+    if (all(hasattr(areas, key) for key in ('x', 'y', 'width', 'height'))
+            or (isinstance(areas, (list, tuple)) and len(areas) == 4
+                and all(isinstance(v, (int, float)) for v in areas))):
+        areas = [areas]
+    if not isinstance(areas, (list, tuple)):
+        raise TypeError('blur_area must return a Box or a list of Boxes')
     for rect in areas:
-        if not isinstance(rect, (list, tuple)) or len(rect) < 4:
-            continue
-        try:
+        if all(hasattr(rect, key) for key in ('x', 'y', 'width', 'height')):
+            x1 = max(0, min(width, int(rect.x)))
+            y1 = max(0, min(height, int(rect.y)))
+            x2 = max(0, min(width, int(rect.x + rect.width)))
+            y2 = max(0, min(height, int(rect.y + rect.height)))
+        elif isinstance(rect, (list, tuple)) and len(rect) == 4:
             x1 = max(0, min(width, int(round(float(rect[0]) * width))))
             y1 = max(0, min(height, int(round(float(rect[1]) * height))))
             x2 = max(0, min(width, int(round(float(rect[2]) * width))))
             y2 = max(0, min(height, int(round(float(rect[3]) * height))))
-        except (TypeError, ValueError):
-            continue
+        else:
+            raise TypeError('blur_area contains an invalid Box')
         if x2 > x1 and y2 > y1:
             out[y1:y2, x1:x2] = 0
     return out
@@ -170,9 +174,11 @@ def load_screenshot_processor(project_dir):
 
     返回 callable 或 None；配置导入失败时中止截图，避免跳过隐私处理后保存原图。
     """
+    module_name = 'project_config'
     try:
-        from probe_window_config import _resolve_config_path
+        from probe_window_config import _config_path_to_module, _resolve_config_path
         config_path = _resolve_config_path(project_dir)
+        module_name = _config_path_to_module(project_dir, config_path) or module_name
     except ImportError:
         # fallback: 直接尝试常见路径
         for candidate in (
@@ -191,9 +197,18 @@ def load_screenshot_processor(project_dir):
     try:
         if project_dir not in sys.path:
             sys.path.insert(0, project_dir)
-        spec = importlib.util.spec_from_file_location('project_config', config_path)
+        spec = importlib.util.spec_from_file_location(module_name, config_path)
         mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        previous = sys.modules.get(module_name)
+        sys.modules[module_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            if previous is None:
+                sys.modules.pop(module_name, None)
+            else:
+                sys.modules[module_name] = previous
+            raise
         cfg_dict = getattr(mod, 'config', {})
         if not isinstance(cfg_dict, dict):
             return None
@@ -462,6 +477,7 @@ def capture(
     title=None,
     top_hwnd_class=None,
     title_is_regex=None,
+    title_regex_flags=None,
 ):
     """Find game window and capture a single frame.
 
@@ -475,6 +491,7 @@ def capture(
         title,
         title_is_regex,
         has_exe_or_class=bool(exe_names or hwnd_class),
+        title_regex_flags=title_regex_flags,
     )
     find_kwargs = {'class_name': hwnd_class}
     if top_hwnd_class is not None:
@@ -570,6 +587,7 @@ def main():
     top_hwnd_class = args.top_hwnd_class
     title = args.title_regex
     title_is_regex = True if args.title_regex else None
+    title_regex_flags = 0 if args.title_regex else None
 
     if args.config_file:
         try:
@@ -581,6 +599,7 @@ def main():
             if not title and cfg.get("title"):
                 title = cfg.get("title")
                 title_is_regex = cfg.get("title_is_regex")
+                title_regex_flags = cfg.get("title_regex_flags")
         except Exception as exc:
             print(f"Invalid config file: {exc}", file=sys.stderr)
     elif args.config_json:
@@ -592,6 +611,7 @@ def main():
             if not title and cfg.get("title"):
                 title = cfg.get("title")
                 title_is_regex = cfg.get("title_is_regex")
+                title_regex_flags = cfg.get("title_regex_flags")
         except json.JSONDecodeError as exc:
             print(f"Invalid config JSON: {exc}", file=sys.stderr)
 
@@ -614,6 +634,7 @@ def main():
             title=title,
             top_hwnd_class=top_hwnd_class,
             title_is_regex=title_is_regex,
+            title_regex_flags=title_regex_flags,
         )
     except Exception as exc:
         print(f"Capture failed: {exc}", file=sys.stderr)
@@ -678,6 +699,7 @@ def warm_capture_session(project_dir, method='auto', load_project=True):
         config.get('title'),
         config.get('title_is_regex'),
         has_exe_or_class=bool(config.get('exe') or config.get('hwnd_class')),
+        title_regex_flags=config.get('title_regex_flags'),
     )
     find_kwargs = {'class_name': config.get('hwnd_class')}
     if config.get('top_hwnd_class') is not None:
@@ -725,17 +747,21 @@ def serve():
                 config = request.get('window_config') or {}
                 title = config.get('title')
                 title_is_regex = config.get('title_is_regex')
+                title_regex_flags = config.get('title_regex_flags')
                 top_hwnd_class = config.get('top_hwnd_class')
                 # 兼容未携带 title_is_regex / top_hwnd_class 的旧宿主请求（如子仓 ScreenshotCapture）
                 if project_dir and (
-                    (title and title_is_regex is None) or top_hwnd_class is None
+                    (title and (title_is_regex is None or title_regex_flags is None)) or top_hwnd_class is None
                 ):
                     try:
                         from probe_window_config import probe_project_config
                         probed = probe_project_config(project_dir)
                         if probed.get('ok'):
-                            if title and title_is_regex is None and probed.get('title') == title:
-                                title_is_regex = probed.get('title_is_regex')
+                            if title and probed.get('title') == title:
+                                if title_is_regex is None:
+                                    title_is_regex = probed.get('title_is_regex')
+                                if title_regex_flags is None:
+                                    title_regex_flags = probed.get('title_regex_flags')
                             if top_hwnd_class is None and probed.get('top_hwnd_class'):
                                 top_hwnd_class = probed.get('top_hwnd_class')
                     except Exception:
@@ -749,6 +775,7 @@ def serve():
                     title=title,
                     top_hwnd_class=top_hwnd_class,
                     title_is_regex=title_is_regex,
+                    title_regex_flags=title_regex_flags,
                 )
                 if project_dir:
                     sources = _project_sources(project_dir)

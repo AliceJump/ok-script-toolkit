@@ -194,10 +194,12 @@ class CaptureTest(unittest.TestCase):
             top_hwnd_class='LauncherShell',
             title='^Endfield.*',
             title_is_regex=True,
+            title_regex_flags=int(re.IGNORECASE | re.MULTILINE),
         )
         args, kwargs = window.find_hwnd.call_args
         self.assertIsInstance(args[0], re.Pattern)
         self.assertEqual(args[0].pattern, '^Endfield.*')
+        self.assertIsNotNone(args[0].search('prefix\nENDFIELD'))
         self.assertIsNone(args[1])
         self.assertEqual(kwargs.get('class_name'), 'UnityWndClass')
         self.assertEqual(kwargs.get('top_hwnd_class'), 'LauncherShell')
@@ -222,10 +224,25 @@ class CaptureTest(unittest.TestCase):
         self.assertEqual((first_slice[1].start, first_slice[1].stop), (160, 200))
         self.assertEqual(first_val, 0)
 
+    def test_blur_callback_receives_dimensions_and_masks_pixel_boxes(self):
+        first = types.SimpleNamespace(x=160, y=90, width=50, height=20)
+        second = types.SimpleNamespace(x=-5, y=-2, width=25, height=12)
+        for boxes, expected in ((first, [(90, 100, 160, 200)]),
+                                ([first, second], [(90, 100, 160, 200), (0, 10, 0, 20)])):
+            with self.subTest(boxes=boxes):
+                callback = Mock(return_value=boxes)
+                masked = capture._apply_blur_areas(MutableFrame(height=100, width=200), callback)
+                callback.assert_called_once_with(200, 100)
+                actual = [(region[0].start, region[0].stop, region[1].start, region[1].stop)
+                          for region, value in masked.zeroed_slices if value == 0]
+                self.assertEqual(actual, expected)
+
     def test_class_only_and_title_only_capture_keep_explicit_targets(self):
         cases = [
             ({'hwnd_class': 'UnityWndClass'}, None, []),
             ({'title': 'Game (64-bit)', 'title_is_regex': False}, 'Game (64-bit)', None),
+            ({'title': '^game$', 'title_is_regex': True, 'title_regex_flags': int(re.IGNORECASE)},
+             re.compile('^game$', re.IGNORECASE), None),
         ]
         FakeWgc.frame = Frame()
         for options, expected_title, expected_exe in cases:
@@ -246,6 +263,8 @@ class CaptureTest(unittest.TestCase):
         cases = [
             ({'hwnd_class': 'UnityWndClass'}, None, []),
             ({'title': 'Game (64-bit)', 'title_is_regex': False}, 'Game (64-bit)', None),
+            ({'title': '^game$', 'title_is_regex': True, 'title_regex_flags': int(re.IGNORECASE)},
+             re.compile('^game$', re.IGNORECASE), None),
         ]
         for options, expected_title, expected_exe in cases:
             probe = module('probe_window_config', probe_project_config=lambda _: {'ok': True, **options})
@@ -268,9 +287,12 @@ class CaptureTest(unittest.TestCase):
     def test_blur_area_processor_failure_does_not_save_unmasked_frame(self):
         project = Path(make_tmp_dir('capture-private'))
         (project / 'config.py').write_text(
+            'from types import SimpleNamespace\n'
+            'def areas(width, height):\n'
+            '    return SimpleNamespace(x=0, y=0, width=width // 2, height=height // 2)\n'
             'def process(frame):\n'
             '    raise RuntimeError("custom privacy processor failed")\n'
-            'config = {"blur_area": [0, 0, 0.5, 0.5], "screenshot_processor": process}\n',
+            'config = {"blur_area": areas, "screenshot_processor": process}\n',
             encoding='utf-8',
         )
         frame = MutableFrame()
@@ -281,6 +303,54 @@ class CaptureTest(unittest.TestCase):
                 capture.capture(self.output, processor=processor)
         cv2.imwrite.assert_not_called()
         self.assertEqual(frame.zeroed_slices, [], 'processing must not mutate the source frame')
+
+    def test_blur_callback_failure_or_invalid_box_prevents_saving(self):
+        for callback in (Mock(side_effect=RuntimeError('mask unavailable')), Mock(return_value=object())):
+            with self.subTest(callback=callback), \
+                 patch.object(capture, '_capture_wgc', return_value=MutableFrame()):
+                processor = lambda frame: capture._apply_blur_areas(frame, callback)
+                with self.assertRaisesRegex(RuntimeError, 'screenshot was not saved'):
+                    capture.capture(self.output, processor=processor)
+                cv2.imwrite.assert_not_called()
+
+    def test_package_processing_config_supports_relative_imports(self):
+        project = Path(make_tmp_dir('capture-package'))
+        config_package = project / 'capture_settings'
+        config_package.mkdir()
+        (project / 'main.py').write_text('from capture_settings import config\n', encoding='utf-8')
+        (config_package / '__init__.py').write_text(
+            'from .privacy import areas\nconfig = {"blur_area": areas}\n', encoding='utf-8',
+        )
+        (config_package / 'privacy.py').write_text(
+            'from types import SimpleNamespace\n'
+            'def areas(width, height):\n'
+            '    return SimpleNamespace(x=0, y=0, width=width // 2, height=height // 2)\n',
+            encoding='utf-8',
+        )
+        with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[1]), *sys.path]), \
+             patch.dict(sys.modules):
+            processor = capture.load_screenshot_processor(str(project))
+            with patch.object(capture, '_capture_wgc', return_value=MutableFrame()):
+                capture.capture(self.output, processor=processor)
+        self.assertEqual(len(cv2.imwrite.call_args.args[1].zeroed_slices), 1)
+
+    def test_server_recovers_regex_flags_for_older_hosts(self):
+        request = {'id': 1, 'output_path': self.output, 'project_dir': 'project',
+                   'window_config': {'title': '^game$', 'title_is_regex': True}}
+        probe = module('probe_window_config', probe_project_config=lambda _: {
+            'ok': True, 'title': '^game$', 'title_is_regex': True,
+            'title_regex_flags': int(re.IGNORECASE | re.MULTILINE),
+        })
+        protocol = io.StringIO()
+        with patch.dict(sys.modules, {'probe_window_config': probe}), \
+             patch.object(sys, 'stdin', [json.dumps(request) + '\n']), \
+             patch.object(capture, '_PROTOCOL_STDOUT', protocol), \
+             patch.object(capture, 'load_screenshot_processor', return_value=None), \
+             patch.object(capture, '_project_sources', return_value={}), \
+             patch.object(capture, 'capture') as take:
+            capture.serve()
+        self.assertTrue(json.loads(protocol.getvalue())['ok'])
+        self.assertEqual(take.call_args.kwargs['title_regex_flags'], int(re.IGNORECASE | re.MULTILINE))
 
     def test_processor_failure_without_blur_does_not_save_original_frame(self):
         processor = Mock(side_effect=RuntimeError('privacy processing failed'))
