@@ -499,7 +499,8 @@
       actions.appendChild(buildConfigButton(task));
       for (const button of buildSnapshotButtons(key)) actions.appendChild(button);
     }
-    actions.appendChild(kind === 'trigger' ? buildTriggerToggle(task) : buildLaunchButton(task));
+    if (kind === 'trigger') actions.appendChild(buildTriggerToggle(task));
+    else if (!task.disableOnly) actions.appendChild(buildLaunchButton(task));
     header.append(identity, actions);
 
     // 参数表单仍随卡片构建（保持 DOM 契约与测试兼容），但不再就地展开 ——
@@ -583,7 +584,7 @@
         toggle.disabled = card.dataset.disableOnly === 'true' && !enabled;
       }
       const launch = card.querySelector('[data-role="launch"]');
-      if (launch) launch.disabled = state.executor.projectMismatch || status === 'queued' || status === 'running';
+      if (launch) launch.disabled = card.dataset.disableOnly === 'true' || state.executor.projectMismatch || status === 'queued' || status === 'running';
       // 参数覆盖徽标：全量接管语义——快照值 ≠ 出厂值（或存在孤儿键）时高亮
       const configBtn = card.querySelector('[data-role="config-toggle"]');
       if (configBtn) {

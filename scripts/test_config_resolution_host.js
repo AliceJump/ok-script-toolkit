@@ -28,13 +28,14 @@ const plain = value => JSON.parse(JSON.stringify(value));
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const delayed = () => ({ deferred: true, resolve: undefined });
 
-function fixture() {
-  const workspace = makeTmpDir('config-resolution-host');
+function fixture(options = {}) {
+  const workspace = options.workspace || makeTmpDir('config-resolution-host');
   const projects = ['first', 'second'].map(name => path.join(workspace, name));
-  for (const project of projects) fs.mkdirSync(project);
-  fs.mkdirSync(path.join(workspace, '.vscode'));
-  fs.writeFileSync(path.join(workspace, '.vscode/ok-script-toolkit-tasks.json'), JSON.stringify({ projects:
-    Object.fromEntries(projects.map(project => [project, { tasks: { [taskKey]: { params: { retries: 7 } } }, enabledTriggers: [] }])) }));
+  for (const project of projects) fs.mkdirSync(project, { recursive: true });
+  fs.mkdirSync(path.join(workspace, '.vscode'), { recursive: true });
+  if (!options.workspace) fs.writeFileSync(path.join(workspace, '.vscode/ok-script-toolkit-tasks.json'), JSON.stringify({ projects:
+    Object.fromEntries(projects.map(project => [project, { config_module: 'working.settings',
+      tasks: { [taskKey]: { params: { retries: 7 } } }, enabledTriggers: [] }])) }));
   const state = { projectDir: projects[0], messages: [], notices: [], spawned: [], requests: [],
     responses: { ast: [], schema: [] } };
   function cache(project, cachedSchemas = schemas, globalConfigGroups = [], configModule = 'working.settings') {
@@ -43,7 +44,7 @@ function fixture() {
       globalConfigGroups, multiAccount: { available: false },
     }));
   }
-  cache(state.projectDir);
+  if (!options.workspace) cache(state.projectDir);
   const exports = {};
   const timers = new Set();
   const vscode = {
@@ -78,6 +79,7 @@ function fixture() {
           state.requests.push({ type, projectDir: options.cwd });
           const response = state.responses[type].shift() || ordinaryError;
           if (response.deferred) response.resolve = value => callback(null, JSON.stringify(value), '');
+          else if (response.timeout) queueMicrotask(() => callback(Object.assign(new Error('fixture: AST timed out'), { killed: true }), '', ''));
           else queueMicrotask(() => callback(null, JSON.stringify(response), ''));
         },
         spawn(python, args, options) {
@@ -116,7 +118,7 @@ function fixture() {
   const host = new exports.ConsoleViewProvider({ fsPath: root }, { attachUi() {}, detachUi() {} });
   host.buildHtml = () => '';
   host.resolveWebviewView(view);
-  return { state, host, view, projects, cache, boundary: exports.testBoundary,
+  return { state, host, view, projects, workspace, cache, boundary: exports.testBoundary,
     storePath: path.join(workspace, '.vscode/ok-script-toolkit-tasks.json'),
     dispatch: message => state.handler(plain(message)),
     runTimers() {
@@ -365,8 +367,8 @@ async function review302Regressions() {
   await check('returning to A during AST probing never saves B settings into A', async f => {
     const [first, second] = f.projects;
     const stores = {
-      [first]: { tasks: { [taskKey]: { params: { retries: 11 } } }, globalConfigs: { Global: { owner: 'A' } }, enabledTriggers: [] },
-      [second]: { tasks: { [taskKey]: { params: { retries: 22 } } }, globalConfigs: { Global: { owner: 'B' } }, enabledTriggers: [] },
+      [first]: { config_module: 'src.config', tasks: { [taskKey]: { params: { retries: 11 } } }, globalConfigs: { Global: { owner: 'A' } }, enabledTriggers: [] },
+      [second]: { config_module: 'second.settings', tasks: { [taskKey]: { params: { retries: 22 } } }, globalConfigs: { Global: { owner: 'B' } }, enabledTriggers: [] },
     };
     fs.writeFileSync(f.storePath, JSON.stringify({ projects: stores }));
     await f.refresh(astSuccess('src.config'));
@@ -503,6 +505,160 @@ async function review302Regressions() {
   if (failures.length) throw new AggregateError(failures.map(item => item.error), `${failures.length} review 302 regressions failed`);
 }
 
+async function review8ceRegressions() {
+  const failures = [];
+  async function check(name, run) {
+    const f = fixture();
+    try { await run(f); console.log(`PASS ${name}`); }
+    catch (error) { failures.push({ name, error }); console.error(`FAIL ${name}: ${error.message}`); }
+    finally { f.close(); }
+  }
+  const readEntry = f => JSON.parse(fs.readFileSync(f.storePath, 'utf8')).projects[f.state.projectDir];
+  const schemaFor = (module, taskValue, globalValue) => ({ ...schemaSuccess, config_module: module,
+    schemas: { ...schemas, [taskKey]: { ...schemas[taskKey], fields: [{ key: 'retries', value: taskValue, default: taskValue }] } },
+    globalConfigGroups: [{ name: 'Global', fields: [{ key: 'retries', value: globalValue, default: globalValue }] }],
+  });
+  const freshStore = f => fs.writeFileSync(f.storePath, JSON.stringify({ projects: {
+    [f.state.projectDir]: { tasks: {}, enabledTriggers: [], uiState: { expanded: true } },
+  } }));
+  const assertInjected = (spawned, taskValue, globalValue) => {
+    assert.equal(JSON.parse(spawned.options.env.OK_LANG_HINTS_INJECT)[taskKey].retries, taskValue);
+    assert.equal(JSON.parse(spawned.options.env.OK_TOOLKIT_GCONFIG).Global.retries, globalValue);
+  };
+
+  await check('switching config modules cannot inject previously materialized task or global snapshots', async f => {
+    freshStore(f);
+    await f.refresh(astSuccess('old.settings'), schemaFor('old.settings', 7, 8));
+    assert.equal(readEntry(f).tasks[taskKey].params.retries, 7);
+    assert.equal(readEntry(f).globalConfigs.Global.retries, 8);
+    await f.refresh(astSuccess('fixed.settings'), schemaFor('fixed.settings', 1, 2));
+    assert.equal(await f.host.ensureExecutor(f.view), true);
+    assertInjected(f.state.spawned.at(-1), 1, 2);
+    const current = readEntry(f);
+    assert.equal(current.config_module, 'fixed.settings');
+    assert.equal(current.tasks[taskKey].params.retries, 1);
+    assert.equal(current.globalConfigs.Global.retries, 2);
+    assert.deepEqual(current.uiState, { expanded: true });
+  });
+
+  for (const storedModule of [undefined, null, 9, 'different.settings']) {
+    await check(`snapshot source ${String(storedModule)} cannot be adopted by the current module`, async f => {
+      fs.writeFileSync(f.storePath, JSON.stringify({ projects: { [f.state.projectDir]: {
+        config_module: storedModule, tasks: { [taskKey]: { params: { retries: 91 }, extraArgs: '--legacy' } },
+        globalConfigs: { Global: { retries: 92 } }, enabledTriggers: [triggerKey], uiState: { expanded: true },
+      } } }));
+      await f.refresh(astSuccess('fixed.settings'), schemaFor('fixed.settings', 1, 2));
+      assert.equal(await f.host.ensureExecutor(f.view), true);
+      assertInjected(f.state.spawned.at(-1), 1, 2);
+      assert.equal(readEntry(f).config_module, 'fixed.settings');
+      assert.deepEqual(readEntry(f).enabledTriggers, [triggerKey], 'project startup intent remains independent of parameter provenance');
+      assert.equal(readEntry(f).tasks[taskKey].extraArgs, '--legacy');
+    });
+  }
+
+  await check('same-module host reopen and executor restart restore saved task and global values', async f => {
+    freshStore(f);
+    await f.refresh(astSuccess('working.settings'), schemaFor('working.settings', 1, 2));
+    await f.dispatch({ type: 'saveConfig', task: currentTask(f, taskKey), config: { params: { retries: 31 } } });
+    await f.dispatch({ type: 'setGlobalValue', group: 'Global', key: 'retries', value: 32 });
+    assert.equal(readEntry(f).config_module, 'working.settings');
+    const reopened = fixture({ workspace: f.workspace });
+    try {
+      await reopened.refresh(astSuccess('working.settings'), schemaFor('working.settings', 1, 2));
+      assert.equal(await reopened.host.ensureExecutor(reopened.view), true);
+      assertInjected(reopened.state.spawned.at(-1), 31, 32);
+      reopened.close();
+      assert.equal(await reopened.host.ensureExecutor(reopened.view), true);
+      assertInjected(reopened.state.spawned.at(-1), 31, 32);
+    } finally { reopened.close(); }
+  });
+
+  for (const failure of [ordinaryError, { timeout: true }]) {
+    await check(`${failure.timeout ? 'timed out' : 'ordinary failed'} AST refresh keeps old cache read-only until current source is confirmed`, async f => {
+      freshStore(f);
+      await f.refresh(astSuccess('old.settings'), schemaFor('old.settings', 7, 8));
+      assert.equal(await f.host.ensureExecutor(f.view), true);
+      f.close();
+      const oldTask = currentTask(f, taskKey);
+      const oldTrigger = currentTask(f, triggerKey);
+      const before = fs.readFileSync(f.storePath, 'utf8');
+      await f.refresh(failure, schemaFor('fixed.settings', 1, 2));
+      assert(f.host.knownTasks.length > 0, 'the previous confirmed module cache remains visible');
+      assert.equal(await f.host.ensureExecutor(f.view), false, 'only a success from this refresh may authorize a new launch');
+      await f.dispatch({ type: 'enqueue', task: oldTask });
+      await f.dispatch({ type: 'triggerSet', task: oldTrigger, enabled: true });
+      await f.dispatch({ type: 'saveConfig', task: oldTask, config: { params: { retries: 99 } } });
+      await f.dispatch({ type: 'setGlobalValue', group: 'Global', key: 'retries', value: 99 });
+      await f.dispatch({ type: 'resetDefault', target: 'task', name: taskKey });
+      assert.equal(f.state.spawned.length, 1);
+      assert.equal(fs.readFileSync(f.storePath, 'utf8'), before, 'read-only cache actions cannot save parameters or arm triggers');
+      const ui = mountWebview(f);
+      try {
+        const card = ui.card(taskKey);
+        assert(card, 'cached task title is still shown');
+        assert.equal(card.querySelector('[data-role="config-toggle"]'), null);
+        const launch = card.querySelector('[data-role="launch"]');
+        assert(!launch || launch.disabled, 'a cached card must not present an active launch control');
+      } finally { f.state.deliver = undefined; ui.dom.window.close(); }
+      await f.refresh(ordinaryError);
+      assert(f.host.knownTasks.length > 0, 'repeated failures still retain the read-only cache');
+      assert.equal(await f.host.ensureExecutor(f.view), false);
+      await f.refresh(astSuccess('fixed.settings'), schemaFor('fixed.settings', 1, 2));
+      assert.equal(await f.host.ensureExecutor(f.view), true);
+      assert.equal(f.state.spawned.at(-1).args.at(-1), 'fixed.settings');
+      assertInjected(f.state.spawned.at(-1), 1, 2);
+    });
+  }
+
+  await check('refresh revokes parameter authority before awaiting AST while running disable and stop remain available', async f => {
+    freshStore(f);
+    await f.refresh(astSuccess('old.settings'), schemaFor('old.settings', 7, 8));
+    assert.equal(await f.host.ensureExecutor(f.view), true);
+    const running = f.state.spawned[0];
+    const oldTask = currentTask(f, taskKey);
+    const oldTrigger = currentTask(f, triggerKey);
+    await f.dispatch({ type: 'triggerSet', task: oldTrigger, enabled: true });
+    running.writes.length = 0;
+    f.host.scheduleParamsPush();
+    f.host.scheduleGParamsPush();
+    const pending = delayed();
+    f.state.responses.ast.push(pending);
+    const refreshing = f.host.refreshTasks(f.view);
+    await flush();
+    f.runTimers();
+    const before = readEntry(f);
+    assert.deepEqual(running.writes, [], 'parameter timers must recheck the current refresh authority');
+    assert.equal(await f.host.ensureExecutor(f.view), false, 'active executor reuse also needs the current AST confirmation');
+    await f.dispatch({ type: 'triggerSet', task: oldTrigger, enabled: false });
+    await f.dispatch({ type: 'saveUiState', key: 'expanded', value: false });
+    const during = readEntry(f);
+    assert.equal(during.config_module, before.config_module);
+    assert.deepEqual(during.tasks, before.tasks);
+    assert.deepEqual(during.globalConfigs, before.globalConfigs);
+    assert.deepEqual(during.enabledTriggers, []);
+    assert.equal(during.uiState.expanded, false);
+    pending.resolve(ordinaryError);
+    await refreshing;
+    await flush();
+    const lateRuntimeKey = 'tasks.runtime::LateTrigger';
+    running.child.stdout.emit('data', Buffer.from(`OK_TOOLKIT_STATE:${JSON.stringify({
+      triggers: [{ key: lateRuntimeKey, enabled: true }],
+    })}\n`));
+    const ui = mountWebview(f);
+    try {
+      const toggle = ui.card(lateRuntimeKey)?.querySelector('[data-role="trigger-toggle"]');
+      assert(toggle?.checked && !toggle.disabled, 'a late running trigger still has its actual disable control after ordinary AST failure');
+      toggle.click();
+      await Promise.all(ui.requests);
+    } finally { f.state.deliver = undefined; ui.dom.window.close(); }
+    await f.dispatch({ type: 'enqueue', task: oldTask });
+    await f.dispatch({ type: 'triggerSet', task: oldTrigger, enabled: true });
+    await f.dispatch({ type: 'stopExecutor' });
+    assert.deepEqual(running.writes, [`trigger_disable ${triggerKey}\n`, `trigger_disable ${lateRuntimeKey}\n`, 'stop\n']);
+  });
+  if (failures.length) throw new AggregateError(failures.map(item => item.error), `${failures.length} review 8ce regressions failed`);
+}
+
 function assertCleared(f) {
   assert.deepEqual(plain(f.host.knownTasks), [], 'an explicit configuration failure must remove cached task membership');
   const last = f.state.messages.filter(message => message.type === 'tasks').at(-1);
@@ -514,6 +670,7 @@ function assertCleared(f) {
 }
 
 (async () => {
+  await review8ceRegressions();
   await review302Regressions();
   await identityRegressions();
   const f = fixture();
@@ -543,8 +700,8 @@ function assertCleared(f) {
   await ordinary.refresh(astSuccess('working.settings'));
   await ordinary.refresh(ordinaryError);
   assert(ordinary.host.knownTasks.length > 0, 'ordinary schema/AST failures still use the matching disk cache');
-  assert.equal(await ordinary.host.ensureExecutor(ordinary.view), true);
-  assert.equal(ordinary.state.spawned[0].args.at(-1), 'working.settings');
+  assert.equal(await ordinary.host.ensureExecutor(ordinary.view), false, 'cached names do not confirm the source for this refresh');
+  assert.equal(ordinary.state.spawned.length, 0);
   ordinary.close();
 
   const dynamic = fixture();
