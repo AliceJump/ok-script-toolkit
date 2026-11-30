@@ -380,11 +380,13 @@ class AuditFixesTest(unittest.TestCase):
                 config_type.assert_not_called()
                 devices.save_file.assert_not_called()
 
-            # Disconnect must remain available even when matching configuration is unresolved.
-            with patch.object(sys, "argv", ["connect_game.py", tmp, "--disconnect"]), \
+            # A confirmed connection remains disconnectable when matching configuration is unresolved.
+            connected_folder = str(Path(tmp) / "confirmed-state")
+            with patch.object(sys, "argv", ["connect_game.py", tmp, "--disconnect", "--devices-folder", connected_folder]), \
                  patch.object(sys, "stdout", io.StringIO()):
                 connect.main()
             devices.save_file.assert_called_once()
+            self.assertEqual(config_type.call_args.kwargs["folder"], os.path.realpath(connected_folder))
             find.assert_not_called()
 
             for fields in ('', ', "title": None'):
