@@ -431,6 +431,7 @@ class AnnotationController {
       filename: path.basename(imagePath),
       focusName,
       focusAnnotationId,
+      imageNames: this._imageList.map((p) => path.basename(p)),
     });
   }
 

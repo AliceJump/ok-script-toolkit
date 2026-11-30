@@ -338,5 +338,18 @@
   "Reusing the Console game connection: {title} (PID {pid})": "複用控制台的遊戲連線：{title}（PID {pid}）",
   "ok-script: paused": "ok-script：已暫停",
   "Retry": "重試",
-  "ok-script: ready": "ok-script：就緒"
+  "ok-script: ready": "ok-script：就緒",
+  "Running / queued tasks": "執行中 / 排隊任務",
+  "Inbox screenshots": "收件匣截圖",
+  "Screenshot failed": "截圖失敗",
+  "Failed to add screenshot to drafts: {error}": "無法把截圖加入草稿：{error}",
+  "Open Parameters": "開啟參數",
+  "paramsSandboxHint": "僅寫入沙箱 · 執行器執行中時會推送",
+  "Resource expression (e.g. fL.btn_claim)": "資源運算式（例如 fL.btn_claim）",
+  "Locate “{name}” in Resources": "在「資源」中定位 “{name}”",
+  "Use as ok-script project": "用作 ok-script 專案",
+  "Screenshot inbox is not ready.": "截圖收件匣尚未就緒。",
+  "Screenshot saved to inbox: {name}": "截圖已儲存到收件匣: {name}",
+  "Unable to read image": "無法讀取圖片",
+  "Temporary Screenshots": "暫存截圖"
 }

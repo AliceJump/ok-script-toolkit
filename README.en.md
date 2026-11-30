@@ -8,7 +8,7 @@
 
 **Bring ok-script's language keys, OCR fixes, templates, skills and task data straight into your VS Code workflow.**
 
-Language key completion · OCR fix hints · Resource preview & annotation · Console · Character skill management
+Language key completion · OCR fix hints · Run / Parameters / Resources (inbox→draft→published) · Character skill management
 
 [![VS Code Marketplace](https://img.shields.io/badge/VS%20Code%20Marketplace-ok--script%20Toolkit-007ACC?logo=visualstudiocode&logoColor=white)](https://marketplace.visualstudio.com/items?itemName=AliceJump.ok-script-toolkit)
 [![JetBrains Marketplace](https://img.shields.io/badge/JetBrains%20Marketplace-ok--script%20Toolkit-000000?logo=jetbrains&logoColor=white)](https://plugins.jetbrains.com/plugin/34091-ok-script-toolkit)
@@ -23,7 +23,7 @@ Language key completion · OCR fix hints · Resource preview & annotation · Con
 
 ---
 
-A VS Code extension that brings ok-script language keys, OCR fixes, templates, skill effects, and task data directly into your Python development workflow. It also includes built-in Resource Preview, Annotation Management, Console, and Character & Skill Manager panels.
+A VS Code extension that brings ok-script language keys, OCR fixes, templates, skill effects, and task data directly into your Python development workflow. It also includes a **Run** tree, **Parameters** inspector, unified **Resources** workbench (inbox / draft / published), and Character & Skill Manager.
 
 > [!TIP]
 > The demo images at the beginning of each feature section below are clickable — if the GIFs don't load, click the links to view them.
@@ -52,8 +52,8 @@ See [feature and documentation parity](docs/feature-parity.en.md) for current ho
 |---|---|
 | [Code development assistance](#code-development-assistance) | Complete and explain `self.lang`, OCR regex, and skill effect IDs in the editor |
 | [Template management](#template-management) | Browse templates in a grid, click to insert `fL.<name>`, with thumbnail preview |
-| [Temp screenshots](#temp-screenshots) | 10-slot scratch area in the activity bar — box-select to copy normalized coordinates |
-| [Console](#console-task-running) | Auto-generate parameter forms from `config.py` and run tasks, without writing to the target project's config |
+| [Resources](#resources-inbox--draft--published) | A shared inbox with up to 10 screenshots, authoring drafts, and published templates |
+| [Run](#run-task-tree) | Auto-generate parameter forms from `config.py` and run tasks, without writing to the target project's config |
 | [Character skill management](#character-skill-management) | Visual management and diagnostics for characters / skills / effects / enhancement groups |
 | [Multi-language support](#multi-language-support) | UI supports 6 languages; data hints follow the target project |
 
@@ -99,13 +99,18 @@ Hover over `fL.give_gift` to see the cropped template image; type `fL.` to selec
 
 Box resource management reuses source annotation images and the COCO editor. Edit boxes, generate enclosing boxes from templates, and explicitly publish normalized position tables. The box gallery provides cropped previews, source navigation, and insertion/copy/completion/Hover for `self.pos` references. Working and runtime files are separate; business projects own game loading. See [Box Resource Design](docs/box-resources.en.md).
 
-### Temp Screenshots
+### Resources (Inbox → Draft → Published)
 
 <p align="center">
   <a href="screenshots/temp-shots.gif"><img src="screenshots/temp-shots.gif" alt="Temp screenshots: carousel and box-select to copy normalized coordinates" width="900"></a>
 </p>
 
-**ok-script Temp Shots** is an **independent container** in the activity bar (with its own icon), providing a scratch area of up to 10 screenshots (the oldest is automatically evicted when full) for quick material capture:
+The single **ok-script** activity bar container includes a **Resources** view with an **Inbox** at the top (up to 10 screenshots, evicting the oldest when full) and a **Draft / Published** template library below.
+
+- `Ctrl+Alt+S` (`Cmd+Alt+S` on macOS) captures into the inbox. The Windows global hotkey uses the same inbox. Double-click an inbox image to start annotating it.
+- Template drafts are listed by annotation name; unannotated source images remain editable. Rect / Point show current authoring resources. Published Templates retain exact source navigation for Split and COCO output; press `E` to edit the original annotation.
+- Name indicators identify new or existing runtime names; they do not establish that image content is synchronized. Publish again after changing a draft. **Manage images…** opens the complete import, swap, delete, and publish interface.
+- **Open scratchpad…** opens the full temporary screenshot workspace in the editor area:
 
 | Capability | Description |
 |---|---|
@@ -122,7 +127,7 @@ Details:
 - Note: Cross-Webview drag-and-drop is not available in VS Code (each webview is an iframe with a different origin, `dataTransfer` is blocked), so the **Add to Annotation Management** button is the reliable entry point for import.
 - The **annotation editor** also supports this mode: click "Coords (C)" in the toolbar or press `C` to enter box-select mode, copying the same `x,y,tox,toy` normalized coordinates without creating an annotation box or modifying COCO. The resulting box also has handles for fine-tuning, with coordinates re-copied after each adjustment; clicking outside the box in non-interactive areas clears it. Override with `copyCoords` in `okScriptToolkit.annotationKeybindings`.
 
-### Console (Task Running)
+### Run (Task Tree)
 
 <p align="center">
   <a href="screenshots/task-launcher.gif"><img src="screenshots/task-launcher.gif" alt="Console: parameter form and run log" width="900"></a>
@@ -140,7 +145,8 @@ Details:
 - **No target-project config pollution**: While the executor runs, all ok-framework reads/writes to `configs/` and screenshots are redirected into the workspace sandbox `.vscode/ok-script-toolkit/`, so **the target project's config files and screenshots stay untouched** (`devices.json` is bridged by copy so the game connection is reused). Tweak parameters freely while debugging without dirtying the project.
 - The executor can be paused/resumed at any time (globally suspending polling and tasks), and you can "stop the current task" without closing the executor. Run logs are output to a dedicated output channel.
 - **Global config takeover**: the target project's global config groups (visible groups of the ok framework's GlobalConfig) are parsed by the probe as well and shown as parameter snapshots in the console's "Config" segment — edits save instantly and can be reset to defaults; changes are pushed live to the running executor via `gparams`, and the full snapshot is injected as `OK_TOOLKIT_GCONFIG` at executor launch. Still sandbox-only — the target project's config is never touched.
-- **Console view**: task running and the game connection live together in the **Console** with four segments (Tasks / Game / Config / Accounts); a health bar in the header reflects executor state in real time, and when idle the detail panel shows the run center (current task / execution queue / trigger polling). Task rows reveal a read-only summary on hover. In a narrow sidebar the segment navigation collapses to an icon rail (≤640px) or a top segmented bar (≤480px).
+- **Run view**: a native tree shows the game connection, executor, trigger checkboxes, grouped one-time tasks, global configuration, and accounts. Select a task or global group to edit its typed configuration in **Parameters**.
+- **Complete Console**: the same activity bar keeps a collapsed-by-default **Console** with four segments (Tasks / Game / Config / Accounts), preserving account overrides and debug-overlay controls. A health bar reflects executor state; task rows expose a summary on hover and navigation adapts to a narrow sidebar.
 - **Status bar and commands**: the status bar shows the executor state (idle / starting / running task + queued count / paused) and opens the Console on click. The Console view title bar and the Command Palette offer Run Task… / Start / Pause / Resume / Stop Current Task / Stop Executor / Show Logs / Connect Game, shown or hidden by executor state. The number of running + queued tasks appears as the view badge.
 - **Errors in place**: a missing project path, a missing Python interpreter or an executor crash is shown in the Console banner with next-step buttons (Set Project Path / Set Python Path / Show Logs / Retry). Only when the Console is hidden does it fall back to a notification (with the same buttons).
 - The **Character & Skill Manager** entry lives in the Config segment. It is hidden, together with its Command Palette command, when no character data is detected (neither `characterMasterFile` nor `characterSkillsDirectory` exists).
@@ -163,7 +169,7 @@ Run the command **ok-script Toolkit: Open Character & Skill Manager** to open th
 ### Multi-language Support
 
 - The extension UI (notifications, output channel, hover, Resource Preview, Annotation Management, Console, and the Character & Skill Manager) supports Simplified Chinese, Traditional Chinese, English, Japanese, Korean, and Spanish, defaulting to the VS Code display language.
-- The sidebar is split into three independent activity bar containers: **ok-script Tools** (Console), **ok-script Resources** (Resource Preview + Annotation Management), and **ok-script Temp Shots**. UI icons use VS Code codicons throughout.
+- One **ok-script** activity bar container holds **Run** (tree), **Parameters** (inspector), **Resources** (inbox and draft/published library), and the collapsed-by-default complete **Console**. UI icons use VS Code codicons throughout.
 - Language data in code hints always uses the target project's own locale and original protocol values, unaffected by the plugin UI language.
 
 > [!NOTE]
@@ -311,7 +317,8 @@ Command categories display as "ok-script 工具箱" / "ok-script Toolkit" depend
 | Command | Shortcut | Description |
 |---|---|---|
 | `ok-script Toolkit: Getting Started` | — | Open the interactive walkthrough (load project → create visual resources → publish resources → run and debug) |
-| `ok-script Toolkit: Open Resource Preview` | `Ctrl+Alt+T` (macOS `Cmd+Alt+T`, requires Python editor focus) | Focus the Resource Preview view in the activity bar |
+| `ok-script Toolkit: Capture to Inbox` | `Ctrl+Alt+S` (macOS `Cmd+Alt+S`) | Save a game screenshot to the Resources inbox |
+| `ok-script Toolkit: Open Resource Preview` | `Ctrl+Alt+T` (macOS `Cmd+Alt+T`, requires Python editor focus) | Focus the Resources view in the activity bar |
 | `ok-script Toolkit: Open Resource Preview in Editor` | — | Open a large grid view in the editor area |
 | `ok-script Toolkit: Open Console` | — | Focus the Console view in the activity bar |
 | `ok-script Toolkit: Console: Run Task…` | — | Pick a loaded one-time task and queue it (starts the executor first if needed) |
@@ -321,7 +328,7 @@ Command categories display as "ok-script 工具箱" / "ok-script Toolkit" depend
 | `ok-script Toolkit: Open Annotation Management` | — | Open Annotation Management in the editor area |
 | `ok-script Toolkit: Open Annotation Editor…` | — | Pick an image from Annotation Management (with annotation counts) and open the COCO annotation editor directly |
 | `ok-script Toolkit: Publish Resources…` | — | Open Annotation Management and go straight into publishing: choose Template / Rect / Point, then publish |
-| `ok-script Toolkit: Open Temp Screenshots` | — | Focus the temp screenshots view in the activity bar |
+| `ok-script Toolkit: Open Temp Screenshots` | — | Open the complete screenshot scratchpad in the editor area |
 | `ok-script Toolkit: Screenshot to Annotation Management` | `Ctrl+Alt+S` (macOS `Cmd+Alt+S`) | Open Annotation Management and take a screenshot immediately. Reuses the panel's own screenshot action; the shot is registered into COCO. Rebindable in Keyboard Shortcuts |
 | `ok-script Toolkit: Project Convention vs My Settings` | — | List all 16 settings that take part in the precedence chain and show **which layer each effective value comes from** (my settings / project convention / built-in default). Overridden rows carry a Revert button to drop your override and return to the project convention |
 
