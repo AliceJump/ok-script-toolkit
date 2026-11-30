@@ -762,7 +762,7 @@ class CaptureTest(unittest.TestCase):
               'local_processor': module('local_processor', __file__=str(local)),
               'dependency': module('dependency', __file__=str(dependency))}):
             sources = capture._project_sources(str(root))
-        self.assertIn(str(config), sources)
+        self.assertIn(capture.os.path.normcase(str(config)), sources)
         self.assertIn(capture.os.path.normcase(str(local)), sources)
         self.assertNotIn(capture.os.path.normcase(str(dependency)), sources)
 
