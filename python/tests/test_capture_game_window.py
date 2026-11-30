@@ -1014,6 +1014,89 @@ class CaptureTest(unittest.TestCase):
         self.assertTrue(replies[1]['restart'])
         cv2.imwrite.assert_called_once()
 
+    def test_source_change_during_lazy_import_preserves_restart_signal(self):
+        project = Path(make_tmp_dir('capture-lazy-read-race'))
+        package = project / 'capture_read_race'
+        package.mkdir()
+        (package / '__init__.py').write_text('', encoding='utf-8')
+        helper = package / 'privacy.py'
+        helper.write_text('VALUE = 1\n', encoding='utf-8')
+        (project / 'main.py').write_text('from capture_read_race.settings import config\n', encoding='utf-8')
+        (package / 'settings.py').write_text(
+            'def process(frame):\n    from . import privacy\n    return frame\n'
+            'config = {"windows": {"title": "Game"}, "screenshot_processor": process}\n', encoding='utf-8')
+        Path(self.output).write_bytes(b'previous screenshot')
+        request = {'id': 1, 'project_dir': str(project), 'output_path': self.output,
+                   'window_config': {'target_source': 'project'}}
+        original_read = capture._RecordedSourceLoader.get_data
+        edited = []
+        def read_then_edit(loader, filename):
+            contents = original_read(loader, filename)
+            if Path(filename) == helper and not edited:
+                helper.write_text('VALUE = 222\n', encoding='utf-8')
+                edited.append(True)
+            return contents
+        with patch.object(sys, 'path', list(sys.path)), patch.dict(sys.modules), \
+             patch.object(capture._RecordedSourceLoader, 'get_data', read_then_edit), \
+             patch.object(capture, '_capture_wgc', return_value=Frame()):
+            reply = self._serve_requests([json.dumps(request) + '\n'])[0]
+        self.assertTrue(edited, 'the actual filesystem loader must encounter the edit')
+        self.assertFalse(reply['ok'])
+        self.assertTrue(reply.get('restart'), reply)
+        self.assertEqual(Path(self.output).read_bytes(), b'previous screenshot')
+        cv2.imwrite.assert_not_called()
+
+    def test_newly_selected_config_during_encoding_requires_restart_before_publish(self):
+        for existing in (False, True):
+            for prior in (None, b'previous screenshot'):
+                with self.subTest(existing=existing, prior=prior):
+                    project = Path(make_tmp_dir('capture-new-config'))
+                    if existing:
+                        (project / 'config.py').write_text('config = {}\n', encoding='utf-8')
+                    created = project / ('src/config.py' if existing else 'config.py')
+                    output = project / 'shot.png'
+                    if prior is not None:
+                        output.write_bytes(prior)
+                    request = {'id': 1, 'project_dir': str(project), 'output_path': str(output),
+                               'window_config': {'title': 'Game', 'title_is_regex': True,
+                                                 'target_source': 'manual'}}
+                    frames = []
+                    def encode(filename, frame):
+                        frames.append(frame)
+                        Path(filename).write_bytes(b'masked screenshot' if frame.zeroed_slices else b'raw screenshot')
+                        if len(frames) == 1:
+                            created.parent.mkdir(parents=True, exist_ok=True)
+                            created.write_text('config = {"blur_area": [0, 0, 0.5, 0.5]}\n', encoding='utf-8')
+                        return True
+                    with patch.object(sys, 'path', list(sys.path)), patch.dict(sys.modules), \
+                         patch.object(capture, '_capture_wgc', return_value=MutableFrame()), \
+                         patch.object(cv2, 'imwrite', side_effect=encode):
+                        reply = self._serve_requests([json.dumps(request) + '\n'])[0]
+                        self.assertFalse(reply['ok'], reply)
+                        self.assertTrue(reply.get('restart'), reply)
+                        self.assertEqual(output.read_bytes() if output.exists() else None, prior)
+                        self.assertEqual(list(project.glob('.ok-capture-*')), [])
+                        retry = self._serve_requests([json.dumps(dict(request, id=2)) + '\n'])[0]
+                    self.assertTrue(retry['ok'], retry)
+                    self.assertEqual(len(frames[1].zeroed_slices), 1)
+                    self.assertEqual(output.read_bytes(), b'masked screenshot')
+                    self.assertEqual(list(project.glob('.ok-capture-*')), [])
+
+    def test_manual_capture_without_config_still_publishes(self):
+        project = Path(make_tmp_dir('capture-no-config'))
+        output = project / 'shot.png'
+        request = {'id': 1, 'project_dir': str(project), 'output_path': str(output),
+                   'window_config': {'title': 'Game', 'title_is_regex': True, 'target_source': 'manual'}}
+        def encode(filename, frame):
+            Path(filename).write_bytes(b'manual screenshot')
+            return True
+        with patch.object(sys, 'path', list(sys.path)), patch.dict(sys.modules), \
+             patch.object(capture, '_capture_wgc', return_value=Frame()), \
+             patch.object(cv2, 'imwrite', side_effect=encode):
+            reply = self._serve_requests([json.dumps(request) + '\n'])[0]
+        self.assertTrue(reply['ok'], reply)
+        self.assertEqual(output.read_bytes(), b'manual screenshot')
+
 
 if __name__ == '__main__':
     unittest.main()

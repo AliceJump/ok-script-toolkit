@@ -707,6 +707,8 @@ def capture(
         started = time.perf_counter()
         try:
             frame = processor(frame.copy())
+        except _ProjectSourcesChanged:
+            raise
         except Exception as e:
             raise RuntimeError(f"Screenshot processing failed; screenshot was not saved: {e}") from e
         finally:
@@ -858,6 +860,26 @@ def _prepare_capture(config, project_dir, sources=None):
     return config, processor, sources
 
 
+def _validate_capture_sources(project_dir, config_path, sources):
+    from probe_window_config import _resolve_config_path
+    _assert_sources_unchanged(sources)
+    try:
+        current_path = _resolve_config_path(project_dir)
+    except Exception as exc:
+        if getattr(exc, 'error_code', None) == 'CONFIG_RESOLUTION_FAILED':
+            raise _ProjectSourcesChanged(
+                'Screenshot configuration selection changed; screenshot was not saved') from exc
+        raise
+    # A missing configuration can appear, or a higher-priority fallback can
+    # replace the selected file, without editing any previously loaded source.
+    expected = os.path.normcase(os.path.abspath(config_path)) if config_path else None
+    current = os.path.normcase(os.path.abspath(current_path)) if current_path else None
+    if current != expected:
+        raise _ProjectSourcesChanged(
+            'Screenshot configuration selection changed; screenshot was not saved')
+    _assert_sources_unchanged(sources)
+
+
 def _capture_prepared(output_path, config, processor, method, project_dir, sources):
     # Processors can import privacy helpers lazily on their first frame. Record
     # those reads too, before validating and publishing the temporary image.
@@ -869,7 +891,8 @@ def _capture_prepared(output_path, config, processor, method, project_dir, sourc
             title_is_regex=config.get('title_is_regex'),
             title_regex_flags=config.get('title_regex_flags'),
             title_resolved=config.get('title_resolved'),
-            validate_sources=(lambda: _assert_sources_unchanged(sources)) if project_dir else None,
+            validate_sources=(lambda: _validate_capture_sources(
+                project_dir, config.get('config_path'), sources)) if project_dir else None,
         )
 
 
