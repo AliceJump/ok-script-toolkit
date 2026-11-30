@@ -45,6 +45,27 @@ _STATIC_PATH_TYPES = {
 }
 
 
+def _resolve_module_source(project_dir, module):
+    """Locate an exact local import without importing or executing project code."""
+    parts = module.split(".")
+    directory = project_dir
+    for index, part in enumerate(parts):
+        stem = os.path.join(directory, part)
+        package = os.path.join(stem, "__init__.py")
+        last = index == len(parts) - 1
+        # Python prefers a regular package to a same-name .py module. A directory
+        # without __init__.py is only a namespace package and loses to that module.
+        if os.path.isfile(package):
+            if last:
+                return package
+        elif os.path.isfile(stem + ".py"):
+            return stem + ".py" if last else None
+        elif not os.path.isdir(stem):
+            return None
+        directory = stem
+    return None
+
+
 def _resolve_config_path_from_main(project_dir):
     """解析 main.py，找到 config 模块的导入路径，转为文件系统路径。"""
     for main_name in ("main.py", "run.py", "run_task.py"):
@@ -67,40 +88,40 @@ def _resolve_config_path_from_main(project_dir):
                 )
                 if not has_config:
                     continue
-                # 把模块路径转为文件路径
-                parts = mod.split(".")
-                candidate = os.path.join(project_dir, *parts, "config.py")
-                if os.path.isfile(candidate):
+                source = _resolve_module_source(project_dir, mod)
+                if source:
+                    if os.path.basename(source) != "__init__.py":
+                        return source
+                    try:
+                        with open(source, encoding="utf-8") as f:
+                            package_tree = ast.parse(f.read(), filename=source)
+                    except (OSError, SyntaxError):
+                        return source
+                    # A literal module-level config dict takes priority over a
+                    # config submodule. Ignore function/class-local dictionaries:
+                    # `from app import config` can still load app.config then.
+                    if any(
+                        isinstance(statement, ast.Assign)
+                        and isinstance(statement.value, ast.Dict)
+                        and any(isinstance(target, ast.Name) and target.id == "config"
+                                for target in statement.targets)
+                        for statement in package_tree.body
+                    ):
+                        return source
+                candidate = _resolve_module_source(project_dir, mod + ".config")
+                if candidate:
                     return candidate
-                # 模块本身可能就是 config（from config import config）
-                candidate2 = os.path.join(project_dir, *parts) + ".py"
-                if os.path.isfile(candidate2):
-                    return candidate2
-                for package_candidate in (
-                    os.path.join(project_dir, *parts, "config", "__init__.py"),
-                    os.path.join(project_dir, *parts, "__init__.py"),
-                ):
-                    if os.path.isfile(package_candidate):
-                        return package_candidate
+                if source:
+                    return source
             # import src.config  /  import config
             if isinstance(node, ast.Import):
                 for alias in (node.names or []):
                     name = alias.name if isinstance(alias, ast.alias) else alias
                     if not name.endswith(".config") and name != "config":
                         continue
-                    parts = name.split(".")
-                    candidate = os.path.join(project_dir, *parts, "config.py")
-                    if os.path.isfile(candidate):
-                        return candidate
-                    candidate2 = os.path.join(project_dir, *parts) + ".py"
-                    if os.path.isfile(candidate2):
-                        return candidate2
-                    for package_candidate in (
-                        os.path.join(project_dir, *parts, "config", "__init__.py"),
-                        os.path.join(project_dir, *parts, "__init__.py"),
-                    ):
-                        if os.path.isfile(package_candidate):
-                            return package_candidate
+                    source = _resolve_module_source(project_dir, name)
+                    if source:
+                        return source
     return None
 
 

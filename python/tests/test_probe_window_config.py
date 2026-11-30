@@ -383,5 +383,108 @@ project = Path(make_tmp_dir("ok-probe-package-priority"))
 (project / "config.py").write_text('config = {}\n', encoding="utf-8")
 check(mod._resolve_config_path(str(project)) == str(project / "config.py"), ".py 配置的既有回退优先级保持不变")
 
+# Compare the probe with Python's actual import result in a fresh process for
+# each fixture. Only these generated fixtures are imported, never user code.
+print("\n入口定位与真实 Python 导入一致")
+
+
+def config_source(title):
+    return f'config = {{"windows": {{"title": {title!r}}}}}\n'
+
+
+def check_import_resolution(label, statement, files, module_expr, config_expr, entrypoint="main.py"):
+    project = Path(make_tmp_dir("ok-probe-import"))
+    for relative, content in files.items():
+        destination = project / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(content, encoding="utf-8")
+    (project / entrypoint).write_text(statement + "\n", encoding="utf-8")
+    (project / "config.py").write_text(config_source("fallback"), encoding="utf-8")
+    imported = subprocess.run(
+        [sys.executable, "-c",
+         "import json, sys\n" + statement + "\n"
+         + f"selected_module = {module_expr}\nselected_config = {config_expr}\n"
+         + 'print(json.dumps({"config_path": selected_module.__file__, '
+         '"module": selected_module.__name__, "title": selected_config["windows"]["title"]}))'],
+        cwd=project, capture_output=True, text=True, encoding="utf-8", check=True,
+    )
+    actual_import = json.loads(imported.stdout.splitlines()[-1])
+    probed = subprocess.run(
+        [sys.executable, str(SCRIPT), str(project)],
+        capture_output=True, text=True, encoding="utf-8", check=True,
+    )
+    result = json.loads(probed.stdout.splitlines()[-1])
+    check(result.get("ok") is True and result.get("title") == actual_import["title"],
+          f"{label}：探针标题与真实导入一致")
+    check(Path(result.get("config_path", "")).resolve() == Path(actual_import["config_path"]).resolve(),
+          f"{label}：定位真实导入的源文件")
+    check(mod._config_path_to_module(str(project), result.get("config_path")) == actual_import["module"],
+          f"{label}：源文件还原真实模块名")
+
+
+package_files = {
+    "app/__init__.py": "",
+    "app/config.py": config_source("same-name-module"),
+    "app/config/__init__.py": config_source("exact-package"),
+    "app/config/config.py": config_source("nested-module"),
+    "app/config/config/__init__.py": config_source("nested-package"),
+}
+check_import_resolution(
+    "直接 import 的命名包优先嵌套 config 包", "import app.config",
+    {key: value for key, value in package_files.items() if key.endswith("__init__.py")},
+    "app.config", "app.config.config",
+)
+check_import_resolution(
+    "直接 import 选择命名包，不追加 config", "import app.config", package_files,
+    "app.config", "app.config.config",
+)
+check_import_resolution(
+    "run.py 的带别名 import 选择同一命名包", "import app.config as selected", package_files,
+    "selected", "selected.config", entrypoint="run.py",
+)
+check_import_resolution(
+    "from 父包导入 config 子包，包优先同名模块", "from app import config", package_files,
+    "config", "config.config",
+)
+check_import_resolution(
+    "from 配置包读取其字典，不进入更深的 config", "from app.config import config", package_files,
+    'sys.modules["app.config"]', "config",
+)
+check_import_resolution(
+    "父包自己导出的 config 字典优先子模块", "from app import config",
+    {**package_files, "app/__init__.py": config_source("parent-export")},
+    'sys.modules["app"]', "config",
+)
+check_import_resolution(
+    "父包函数内的 config 字典不遮蔽子模块", "from app import config",
+    {**package_files, "app/__init__.py": "def unused():\n    " + config_source("function-local")},
+    "config", "config.config",
+)
+
+module_files = {key: value for key, value in package_files.items() if key != "app/config/__init__.py"}
+check_import_resolution(
+    "直接 import 的 .py 优先同名 namespace 目录", "import app.config", module_files,
+    "app.config", "app.config.config", entrypoint="run_task.py",
+)
+check_import_resolution(
+    "from 父包导入 config.py，不进入 namespace 目录", "from app import config", module_files,
+    "config", "config.config",
+)
+check_import_resolution(
+    "父模块 .py 优先同名 namespace 目录", "from app import config",
+    {"app.py": config_source("parent-module"), "app/config.py": config_source("unreachable-child")},
+    'sys.modules["app"]', "config",
+)
+check_import_resolution(
+    "自定义 settings.py 优先同名 namespace 目录", "from app.settings import config",
+    {"app/__init__.py": "", "app/settings.py": config_source("custom-module"),
+     "app/settings/config.py": config_source("unreachable-child")},
+    'sys.modules["app.settings"]', "config",
+)
+check_import_resolution(
+    "namespace 父包仍可导入 config 子模块", "from app import config",
+    {"app/config.py": config_source("namespace-child")}, "config", "config.config",
+)
+
 print("\n" + ("失败 %d 项" % len(failures) if failures else "全部通过"))
 sys.exit(1 if failures else 0)
