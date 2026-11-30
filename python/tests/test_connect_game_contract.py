@@ -142,6 +142,25 @@ class ConnectGameContractTest(unittest.TestCase):
             self.assertFalse((project / "unexpected/devices.json").exists())
             self.assertFalse((project / "configs/devices.json").exists())
 
+    def test_legacy_disconnect_does_not_guess_after_default_config_is_deleted(self):
+        with make_tmp_tempdir("connect-deleted-default-config") as tmp:
+            project = Path(tmp)
+            install_framework_fixture(project)
+            config = write(project, "config.py", 'config = {"windows": {"title": "Game"}, "config_folder": "old-state"}\n')
+            code, response = run_cli(project)
+            self.assertEqual(code, 0, response)
+            device_file = project / "old-state/devices.json"
+            before = device_file.read_bytes()
+            config.unlink()
+            code, response = run_cli(project, "--disconnect")
+            self.assertEqual(code, 1, response)
+            self.assertIn("devices_folder", response["error"])
+            self.assertEqual(device_file.read_bytes(), before)
+            self.assertFalse((project / "configs/devices.json").exists())
+            code, response = run_cli(project, "--disconnect", "--devices-folder", str(device_file.parent))
+            self.assertEqual(code, 0, response)
+            self.assertEqual(json.loads(device_file.read_text(encoding="utf-8"))["selected_hwnd"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

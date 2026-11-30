@@ -133,6 +133,8 @@ def main():
         )
 
         config_path = _resolve_config_path(project_dir)
+        if disconnect and config_path is None:
+            raise ValueError("no saved devices_folder and no current configuration file; device selection was not cleared")
         config_module = _config_path_to_module(project_dir, config_path)
         config_folder = detect_config_folder(project_dir, config_module, config_path=config_path)
         devices_folder = os.path.realpath(
