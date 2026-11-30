@@ -20,6 +20,7 @@ import json
 import os
 import re
 import sys
+import tokenize
 from pathlib import PurePath, PurePosixPath, PureWindowsPath
 
 sys.stdout.reconfigure(encoding="utf-8")
@@ -80,13 +81,31 @@ def _module_scope_nodes(node):
         yield from _module_scope_nodes(child)
 
 
+def _literal_truth(node):
+    """Fold only literal conditions, without resolving names or executing code."""
+    return bool(node.value) if isinstance(node, ast.Constant) else None
+
+
 def _module_statements(statements):
     for statement in statements:
-        if (isinstance(statement, ast.If) and isinstance(statement.test, ast.Constant)
-                and isinstance(statement.test.value, bool)):
-            yield from _module_statements(statement.body if statement.test.value else statement.orelse)
+        truth = _literal_truth(statement.test) if isinstance(statement, ast.If) else None
+        if truth is not None:
+            yield from _module_statements(statement.body if truth else statement.orelse)
         else:
             yield statement
+
+
+def _reachable_nodes(node):
+    """Keep possible delayed imports, excluding literal unreachable if branches."""
+    yield node
+    if isinstance(node, ast.If):
+        truth = _literal_truth(node.test)
+        if truth is not None:
+            for child in (node.test, *(node.body if truth else node.orelse)):
+                yield from _reachable_nodes(child)
+            return
+    for child in ast.iter_child_nodes(node):
+        yield from _reachable_nodes(child)
 
 
 def _target_root(node):
@@ -147,9 +166,9 @@ def _module_binding(tree, name):
 
 def _parse_source(source):
     try:
-        with open(source, encoding="utf-8") as file:
+        with tokenize.open(source) as file:
             return ast.parse(file.read(), filename=source)
-    except (OSError, SyntaxError) as error:
+    except (OSError, SyntaxError, UnicodeError, LookupError) as error:
         raise ConfigResolutionError(f"{source}: {error}") from error
 
 
@@ -186,7 +205,7 @@ def _import_from_module(statement, module, source):
     return ".".join(parts)
 
 
-def _resolve_imported_config(project_dir, module, visited=()):
+def _resolve_imported_config(project_dir, module, visited=(), allow_submodule=True):
     """Respect a module's exported config before considering a config submodule."""
     if module in visited:
         raise ConfigResolutionError(f"{module}: circular_config_reexport")
@@ -202,7 +221,7 @@ def _resolve_imported_config(project_dir, module, visited=()):
                 imported = alias.name if alias.asname else alias.name.split(".")[0]
                 candidate = _resolve_module_source(project_dir, imported)
                 if candidate:
-                    return candidate
+                    return _resolve_imported_config(project_dir, imported, (*visited, module), allow_submodule=False)
             elif alias.name == "config":
                 imported = _import_from_module(statement, module, source)
                 # `from . import config` in __init__.py imports its child module.
@@ -212,18 +231,17 @@ def _resolve_imported_config(project_dir, module, visited=()):
                         raise ConfigResolutionError(f"{module}: unresolved_self_config_reexport")
                     candidate = _resolve_module_source(project_dir, module + ".config")
                     if candidate:
-                        return candidate
+                        return _resolve_imported_config(project_dir, module + ".config", (*visited, module), allow_submodule=False)
                 else:
                     return _resolve_imported_config(project_dir, imported, (*visited, module))
             raise ConfigResolutionError(f"{module}: unresolved_config_reexport")
         if binding is not _STATIC_MISSING or _module_binding(tree, "__getattr__") is not _STATIC_MISSING:
             raise ConfigResolutionError(f"{module}: unresolved_config_binding")
-        if os.path.basename(source) != "__init__.py":
+        if not allow_submodule or os.path.basename(source) != "__init__.py":
             raise ConfigResolutionError(f"{module}: missing_config_binding")
     # An unbound regular or namespace package may expose its config submodule.
-    candidate = _resolve_module_source(project_dir, module + ".config")
-    if candidate:
-        return candidate
+    if allow_submodule and _resolve_module_source(project_dir, module + ".config"):
+        return _resolve_imported_config(project_dir, module + ".config", (*visited, module), allow_submodule=False)
     raise ConfigResolutionError(f"{module}: missing_config_module")
 
 
@@ -237,7 +255,7 @@ def _resolve_config_path_from_main(project_dir):
         selected = None
         # A deferred import is still an explicit declaration; ignoring it could
         # turn a broken config into an apparently configuration-free project.
-        for node in ast.walk(tree):
+        for node in _reachable_nodes(tree):
             source = None
             if isinstance(node, ast.ImportFrom) and any(alias.name == "config" for alias in node.names):
                 # Entrypoints run as scripts and have no relative package context.
@@ -249,9 +267,7 @@ def _resolve_config_path_from_main(project_dir):
                     name = alias.name
                     if not name.endswith(".config") and name != "config":
                         continue
-                    source = _resolve_module_source(project_dir, name)
-                    if not source:
-                        raise ConfigResolutionError(f"{name}: missing_config_module")
+                    source = _resolve_imported_config(project_dir, name, allow_submodule=False)
                     if selected and source != selected:
                         raise ConfigResolutionError(f"{main_path}: ambiguous_config_imports")
                     selected = source
@@ -422,8 +438,7 @@ def _extract_sub_dict(config_dict, name, allowed_keys, regex_constants=None):
 
 def _extract_config_dict_keys(config_path):
     """用 AST 解析 config.py，提取 windows 子字典的窗口匹配字段。"""
-    with open(config_path, encoding="utf-8") as f:
-        tree = ast.parse(f.read(), filename=config_path)
+    tree = _parse_source(config_path)
     config_dict = _find_config_dict(tree)
     return _extract_sub_dict(config_dict, "windows", WINDOWS_SUB_KEYS,
                              _regex_flag_constants(tree, config_dict))
@@ -431,15 +446,13 @@ def _extract_config_dict_keys(config_path):
 
 def _extract_template_matching_keys(config_path):
     """用 AST 解析 config.py，提取 template_matching 子字典的键（运行时模板库路径）。"""
-    with open(config_path, encoding="utf-8") as f:
-        tree = ast.parse(f.read(), filename=config_path)
+    tree = _parse_source(config_path)
     return _extract_sub_dict(_find_config_dict(tree), "template_matching", TEMPLATE_MATCHING_SUB_KEYS)
 
 
 def _extract_template_tab_keys(config_path):
     """Read the enum module path used by the project's own template tab."""
-    with open(config_path, encoding="utf-8") as f:
-        tree = ast.parse(f.read(), filename=config_path)
+    tree = _parse_source(config_path)
     return _extract_sub_dict(_find_config_dict(tree), "template_tab", TEMPLATE_TAB_SUB_KEYS)
 
 

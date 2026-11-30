@@ -573,17 +573,17 @@ for source in (
 ):
     check_resolution_error("未知父包绑定不得选择同名子模块", {**reexport_files,
         "app/__init__.py": source, "config.py": config_source("wrong-fallback")},
-        actual="assert isinstance(config, dict)")
+        actual="if not isinstance(config, dict): raise AssertionError('binding')")
 check_resolution_error("重导出循环必须中止且不回落", {
     **{name: source for name, source in reexport_files.items() if name != "app/config.py"},
     "app/settings.py": "from app import config\n", "config.py": config_source("wrong-fallback")},
     import_failure=True)
 check_resolution_error("循环中的同名子模块不能被当作确定的重导出", {**reexport_files,
     "app/settings.py": "from app import config\n"},
-    actual='assert config.config["windows"]["title"] == "wrong-child"')
+    actual='if config.config["windows"]["title"] != "wrong-child": raise AssertionError("binding")')
 check_resolution_error("自身重导出不能覆盖父包已有字典", {**reexport_files,
     "app/__init__.py": config_source("parent") + "from . import config\n"},
-    actual='assert isinstance(config, dict) and config["windows"]["title"] == "parent"')
+    actual='if not (isinstance(config, dict) and config["windows"]["title"] == "parent"): raise AssertionError("binding")')
 check_resolution_error("入口延迟导入仍是显式声明", {"app/__init__.py": ""},
     statement="def load():\n    from app.settings import config\n    return config")
 missing = mod.probe_project_config(make_tmp_dir("ok-probe-no-declaration"))
@@ -639,6 +639,7 @@ for expression in ('re.compile(pattern="^game$", flags=re.I)',
                    're.compile(pattern="^game$")', 're.compile("^game$", flags=re.I)'):
     actual = eval(expression, {"re": re})
     result = probe('import re\nconfig = {"windows": {"title": ' + expression + '}}\n')
+    check(result.get("title_is_regex") is True, f"关键字参数形式仍被标记为正则标题：{expression}")
     restored = re.compile(result.get("title") or "", result.get("title_regex_flags", 0))
     check(result.get("title_resolved") is True and restored.pattern == actual.pattern
           and restored.flags == actual.flags and bool(restored.search("GAME")) == bool(actual.search("GAME")),

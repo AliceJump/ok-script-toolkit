@@ -19,37 +19,33 @@ sys.stderr.reconfigure(encoding="utf-8")
 
 
 def extract_tasks(src_path):
-    with open(src_path, encoding="utf-8") as f:
-        tree = ast.parse(f.read(), filename=src_path)
+    from probe_window_config import ConfigResolutionError, _find_config_dict, _parse_source, _static_dict_item
+
+    config = _find_config_dict(_parse_source(src_path))
+    if config is None:
+        raise ConfigResolutionError(f"{src_path}: unresolved_config_binding")
     onetime = []
     trigger = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Dict):
+    for key in ("onetime_tasks", "trigger_tasks"):
+        value = _static_dict_item(config, key)
+        if not isinstance(value, (ast.List, ast.Tuple)):
             continue
-        for k, v in zip(node.keys, node.values):
-            if not (k and isinstance(k, ast.Constant)):
-                continue
-            key = k.value
-            if key not in ("onetime_tasks", "trigger_tasks"):
-                continue
-            if not isinstance(v, (ast.List, ast.Tuple)):
-                continue
-            for el in v.elts:
-                if isinstance(el, (ast.List, ast.Tuple)) and len(el.elts) >= 2:
-                    mod = (
-                        el.elts[0].value
-                        if isinstance(el.elts[0], ast.Constant) and isinstance(el.elts[0].value, str)
-                        else None
-                    )
-                    cls = (
-                        el.elts[1].value
-                        if isinstance(el.elts[1], ast.Constant) and isinstance(el.elts[1].value, str)
-                        else None
-                    )
-                    if mod and cls:
-                        kind = "onetime" if key == "onetime_tasks" else "trigger"
-                        (onetime if kind == "onetime" else trigger).append(
-                            {"module": mod, "class": cls, "kind": kind})
+        for el in value.elts:
+            if isinstance(el, (ast.List, ast.Tuple)) and len(el.elts) >= 2:
+                mod = (
+                    el.elts[0].value
+                    if isinstance(el.elts[0], ast.Constant) and isinstance(el.elts[0].value, str)
+                    else None
+                )
+                cls = (
+                    el.elts[1].value
+                    if isinstance(el.elts[1], ast.Constant) and isinstance(el.elts[1].value, str)
+                    else None
+                )
+                if mod and cls:
+                    kind = "onetime" if key == "onetime_tasks" else "trigger"
+                    (onetime if kind == "onetime" else trigger).append(
+                        {"module": mod, "class": cls, "kind": kind})
     return onetime, trigger
 
 
@@ -62,6 +58,7 @@ def main():
 
     try:
         candidate = _resolve_config_path(project_dir)
+        onetime, trigger = extract_tasks(candidate) if candidate else (None, None)
     except ConfigResolutionError as exc:
         print(json.dumps({
             "ok": False,
@@ -69,8 +66,7 @@ def main():
             "error_code": exc.error_code,
         }, ensure_ascii=False))
         sys.exit(1)
-    if candidate and os.path.exists(candidate):
-        onetime, trigger = extract_tasks(candidate)
+    if candidate:
         config_module = _config_path_to_module(project_dir, candidate)
         print(json.dumps({
             "ok": True,

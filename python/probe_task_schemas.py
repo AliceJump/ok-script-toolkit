@@ -68,7 +68,10 @@ def load_po_catalog(project_dir, locale, po_directory="i18n", domain="ok"):
     def flush():
         nonlocal msgid, msgstr, section, is_fuzzy
         if msgid:
-            catalog[msgid] = (msgstr or msgid) if not is_fuzzy else msgid
+            if is_fuzzy:
+                catalog.setdefault(msgid, msgid)
+            else:
+                catalog[msgid] = msgstr or msgid
         msgid = None
         msgstr = None
         section = None
