@@ -240,6 +240,8 @@
 
   function highlightCard(id) {
     for (const [cardId, card] of cards) card.classList.toggle('active', cardId === id);
+    const selected = cards.get(id);
+    if (selected) ThumbnailActions.select(selected, false);
   }
 
   function updateStageEmpty() {

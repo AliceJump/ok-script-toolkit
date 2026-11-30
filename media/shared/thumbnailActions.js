@@ -1,4 +1,5 @@
 (function () {
+  const selectionHandlers = new WeakMap();
   /**
    * 缩略图卡片的统一交互（资源预览 / 标注管理 / 临时截图三处共用）：
    *
@@ -69,6 +70,7 @@
      * handlers: { label, onPrimary, onEdit?, onCopy?, onDelete?, onSelect? }
      */
     bindCard(card, handlers) {
+      selectionHandlers.set(card, handlers.onSelect);
       card.setAttribute('role', 'option');
       card.setAttribute('aria-selected', 'false');
       if (handlers.label) card.setAttribute('aria-label', handlers.label);
@@ -119,6 +121,7 @@
           event.preventDefault();
           if (next !== index || key === 'Home' || key === 'End') {
             select(cards[next], true);
+            selectionHandlers.get(cards[next])?.();
             cards[next].scrollIntoView?.({ block: 'nearest' });
           }
         }

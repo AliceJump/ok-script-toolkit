@@ -168,6 +168,16 @@ function mouse(type, target, x, y, button = 0) {
   const frameEls = [...document.getElementById('stageInner').querySelectorAll('img')];
   assert(frameEls.length === 3, 'one stage frame per temp screenshot');
   assert(frameEls[2].classList.contains('active'), 'last temp must be selected by default');
+  assert(cards[2].getAttribute('aria-selected') === 'true' && cards[2].tabIndex === 0,
+    'the initial preview must also be the accessible selected card');
+
+  const key = (card, value) => card.dispatchEvent(new window.KeyboardEvent('keydown', { key: value, bubbles: true }));
+  cards[0].click();
+  key(cards[0], 'ArrowRight');
+  assert(frameEls[1].classList.contains('active') && cards[1].classList.contains('is-selected'),
+    'arrow selection must preview the newly selected screenshot');
+  key(cards[1], 'End');
+  assert(frameEls[2].classList.contains('active'), 'End must preview the last screenshot');
 
   /* ---------- 2. 0.1s 轮播 ---------- */
   carouselBtn.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
@@ -180,9 +190,17 @@ function mouse(type, target, x, y, button = 0) {
   assert(activeIndex() === (before + 1) % 3, 'carousel must advance to the next frame');
   capturedIntervalFn();
   assert(activeIndex() === (before + 2) % 3, 'carousel must keep advancing');
+  assert(cards[activeIndex()].getAttribute('aria-selected') === 'true'
+    && cards.filter(card => card.classList.contains('is-selected')).length === 1,
+  'carousel playback keeps a single selected card matching the preview');
 
   carouselBtn.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
   assert(!carouselBtn.classList.contains('active'), 'clicking again must stop the carousel');
+
+  carouselBtn.click();
+  key(cards[activeIndex()], 'Home');
+  assert(activeIndex() === 0 && !carouselBtn.classList.contains('active'),
+    'keyboard selection stops playback before previewing the chosen screenshot');
 
   /* ---------- 3. 框选复制归一化坐标 ---------- */
   cards[0].dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
