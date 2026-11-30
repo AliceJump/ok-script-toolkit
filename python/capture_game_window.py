@@ -200,9 +200,10 @@ def load_screenshot_processor(project_dir):
         processor = cfg_dict.get('screenshot_processor')
         if not callable(processor):
             processor = None
+        processor_name = getattr(processor, '__name__', type(processor).__name__)
         blur_area = cfg_dict.get('blur_area')
         if processor is not None and not blur_area:
-            print(f"Loaded screenshot_processor: {processor.__name__}")
+            print(f"Loaded screenshot_processor: {processor_name}")
             return processor
         if blur_area:
             def _combined_processor(frame):
@@ -211,7 +212,7 @@ def load_screenshot_processor(project_dir):
                     out = processor(out.copy() if hasattr(out, 'copy') else out)
                 return out
 
-            print("Loaded blur_area" + (f" + {processor.__name__}" if processor else ""))
+            print("Loaded blur_area" + (f" + {processor_name}" if processor else ""))
             return _combined_processor
     except Exception as e:
         raise RuntimeError(f"Failed to load screenshot processing configuration: {e}") from e

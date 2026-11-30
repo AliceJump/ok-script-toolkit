@@ -299,6 +299,31 @@ class CaptureTest(unittest.TestCase):
                 capture.load_screenshot_processor(str(project))
         cv2.imwrite.assert_not_called()
 
+    def test_processing_accepts_partial_and_callable_objects_with_optional_masks(self):
+        for processor_expression in ('partial(process, tag="partial")', 'Processor()'):
+            for blur_area in (None, [0, 0, 0.5, 0.5]):
+                with self.subTest(processor=processor_expression, blur_area=blur_area):
+                    project = Path(make_tmp_dir('capture-callable'))
+                    (project / 'config.py').write_text(
+                        'from functools import partial\n'
+                        'def process(frame, tag):\n'
+                        '    frame.processed = tag\n'
+                        '    return frame\n'
+                        'class Processor:\n'
+                        '    def __call__(self, frame):\n'
+                        '        return process(frame, "object")\n'
+                        'config = {"screenshot_processor": ' + processor_expression
+                        + ', "blur_area": ' + repr(blur_area) + '}\n', encoding='utf-8',
+                    )
+                    with patch.object(sys, 'path', list(sys.path)):
+                        processor = capture.load_screenshot_processor(str(project))
+                    cv2.imwrite.reset_mock()
+                    with patch.object(capture, '_capture_wgc', return_value=MutableFrame()):
+                        capture.capture(self.output, processor=processor)
+                    saved = cv2.imwrite.call_args.args[1]
+                    self.assertIn(saved.processed, ('partial', 'object'))
+                    self.assertEqual(len(saved.zeroed_slices), 1 if blur_area else 0)
+
     def test_explicit_wgc_keeps_a_larger_budget_and_never_falls_back(self):
         with patch.object(capture, '_capture_wgc', return_value=None) as first, \
              patch.object(capture, '_capture_bitblt') as fallback:
