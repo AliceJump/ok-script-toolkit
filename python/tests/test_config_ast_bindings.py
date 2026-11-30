@@ -248,6 +248,148 @@ class ConfigAstBindingsTest(unittest.TestCase):
                 self.assertEqual(result["title"], "Local")
                 self.assertFalse(marker.exists(), "Static discovery must not import an installed parent package")
 
+    def test_project_namespace_directory_does_not_shadow_a_regular_external_package(self):
+        for statement in ("import logging.config", "from logging import config"):
+            for local_child in (False, True):
+                with self.subTest(statement=statement, local_child=local_child), make_tmp_tempdir("config-namespace-priority") as tmp:
+                    project = Path(tmp)
+                    self.write(project, {"main.py": statement + "\n", "logging/placeholder.txt": "namespace only",
+                                         "config.py": "config = {'windows': {'title': 'Project'}}\n"})
+                    if local_child:
+                        self.write(project, {"logging/config.py": "config = {'windows': {'title': 'Wrong namespace'}}\n"})
+                    actual = self.actual(project, "import main\nimport logging.config", "logging.config.__file__")
+                    self.assertFalse(Path(actual).is_relative_to(project))
+                    for script in ("probe_window_config.py", "parse_config_tasks.py"):
+                        code, result = self.cli(project, script)
+                        self.assertEqual(code, 0, result)
+                        if script == "probe_window_config.py":
+                            self.assertEqual(Path(result["config_path"]), project / "config.py")
+                        else:
+                            self.assertEqual(result["config_module"], "config")
+
+    def test_missing_full_external_import_does_not_fall_back_to_project_config(self):
+        for statement in ("import logging.removed.config", "from logging.removed import config",
+                          "from pathlib import config", "from json import config"):
+            with self.subTest(statement=statement), make_tmp_tempdir("config-missing-external-child") as tmp:
+                project = Path(tmp)
+                self.write(project, {"main.py": statement + "\n", "config.py": "config = {}\n",
+                                     "logging/removed/config.py": "config = {'windows': {'title': 'Wrong namespace'}}\n"})
+                actual = subprocess.run([sys.executable, "-c", "import main"], cwd=project,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(actual.returncode, 0)
+                self.assertRegex(actual.stderr, "ModuleNotFoundError|ImportError")
+                self.assert_resolution_error(project)
+
+    def test_full_external_import_lookup_never_executes_parent_packages(self):
+        for statement, namespace_child in (
+                (statement, namespace_child)
+                for statement in ("import installed_review8ce.deep.config", "from installed_review8ce.deep import config")
+                for namespace_child in (False, True)):
+            with self.subTest(statement=statement, namespace_child=namespace_child), make_tmp_tempdir("config-external-deep") as tmp:
+                root = Path(tmp)
+                project, installed = root / "project", root / "installed"
+                markers = [root / "parent-imported"]
+                files = {
+                    "installed_review8ce/__init__.py": f"from pathlib import Path\nPath({str(markers[0])!r}).touch()\n",
+                    "installed_review8ce/deep/config.py": "setting = True\n",
+                }
+                if not namespace_child:
+                    markers.append(root / "child-imported")
+                    files["installed_review8ce/deep/__init__.py"] = f"from pathlib import Path\nPath({str(markers[1])!r}).touch()\n"
+                self.write(installed, files)
+                self.write(project, {"main.py": statement + "\n", "config.py": "config = {'windows': {'title': 'Local'}}\n"})
+                env = {**os.environ, "PYTHONPATH": str(installed)}
+                self.assertTrue(self.actual(project, "import main", "True", env=env))
+                self.assertTrue(all(marker.exists() for marker in markers))
+                for marker in markers:
+                    marker.unlink()
+                code, result = self.cli(project, env=env)
+                self.assertEqual(code, 0, result)
+                self.assertEqual(result["title"], "Local")
+                self.assertFalse(any(marker.exists() for marker in markers))
+
+    def test_external_from_config_requires_a_confirmed_export_or_child(self):
+        cases = (
+            ("config = {'enabled': True}\n", "main.config", True),
+            ("from .settings import config\n", "main.config", True),
+            ("def config():\n    return {'enabled': True}\n", "main.config()", True),
+            ("async def config():\n    return {'enabled': True}\n", "__import__('asyncio').run(main.config())", True),
+            ("class config:\n    enabled = True\n", "{'enabled': main.config.enabled}", True),
+            ("if condition:\n    config = {'enabled': True}\n", "main.config", False),
+            ("def __getattr__(name):\n    return {'enabled': True}\n", "main.config", False),
+        )
+        for declaration, expression, confirmed in cases:
+            with self.subTest(declaration=declaration), make_tmp_tempdir("config-external-export") as tmp:
+                root = Path(tmp)
+                project, installed = root / "project", root / "installed"
+                marker = root / "imported"
+                self.write(installed, {
+                    "external_review8ce/__init__.py": f"from pathlib import Path\nPath({str(marker)!r}).touch()\ncondition = True\n" + declaration,
+                    "external_review8ce/settings.py": "config = {'enabled': True}\n",
+                    "external_review8ce/config.py": "setting = 'not the exported config'\n",
+                })
+                self.write(project, {"main.py": "from external_review8ce import config\n", "config.py": "config = {}\n"})
+                env = {**os.environ, "PYTHONPATH": str(installed)}
+                self.assertEqual(self.actual(project, "import main", expression, env=env), {"enabled": True})
+                marker.unlink()
+                code, result = self.cli(project, env=env)
+                self.assertEqual(code, 0 if confirmed else 1, result)
+                if not confirmed:
+                    self.assertEqual(result.get("error_code"), "CONFIG_RESOLUTION_FAILED")
+                self.assertFalse(marker.exists())
+
+    def test_unknown_final_window_filters_are_structured_failures(self):
+        for field, value in (("exe", ["current.exe"]), ("hwnd_class", "CurrentClass")):
+            for suffix in ("**overrides", "key: chosen", f"{field!r}: chosen"):
+                with self.subTest(field=field, suffix=suffix), make_tmp_tempdir("config-final-window-filter") as tmp:
+                    project = Path(tmp)
+                    source = (f"chosen = {value!r}\nkey = {field!r}\noverrides = {{key: chosen}}\n"
+                              "config = {'windows': {'exe': ['old.exe'], 'hwnd_class': 'OldClass', "
+                              + suffix + ", 'title': 'Game'}}\n")
+                    self.write(project, {"config.py": source})
+                    self.assertEqual(self.actual(project, "import config", f"config.config['windows'][{field!r}]"), value)
+                    for script in ("probe_window_config.py", "connect_game.py"):
+                        code, result = self.cli(project, script)
+                        self.assertEqual(code, 1, result)
+                        self.assertEqual(result.get("error_code"), "CONFIG_RESOLUTION_FAILED", result)
+                    with self.assertRaises(probe.ConfigResolutionError):
+                        probe._extract_config_dict_keys(str(project / "config.py"))
+
+    def test_final_static_window_filters_restore_after_unknown_writes(self):
+        for final in ("'exe': ['current.exe'], 'hwnd_class': 'CurrentClass'",
+                      "'exe': None, 'hwnd_class': None"):
+            with self.subTest(final=final), make_tmp_tempdir("config-restored-window-filter") as tmp:
+                project = Path(tmp)
+                self.write(project, {"config.py": "overrides = {'exe': ['wrong.exe'], 'hwnd_class': 'WrongClass'}\n"
+                    "config = {'windows': {'exe': ['old.exe'], 'hwnd_class': 'OldClass', **overrides, "
+                    + final + ", 'title': 'Game'}}\n"})
+                actual = self.actual(project, "import config", "config.config['windows']")
+                code, result = self.cli(project)
+                self.assertEqual(code, 0, result)
+                self.assertTrue(result["title_resolved"])
+                for key in ("exe", "hwnd_class", "title"):
+                    self.assertEqual(result[key], actual[key])
+
+    def test_default_config_candidates_use_python_same_module_package_priority(self):
+        cases = (
+            (("config.py", "config/__init__.py"), "config", "config/__init__.py"),
+            (("src/config.py", "src/config/__init__.py", "config.py"), "src.config", "src/config/__init__.py"),
+            (("src/config/__init__.py", "config.py"), "config", "config.py"),
+            (("src/config.py", "config/__init__.py"), "src.config", "src/config.py"),
+            (("src/config/__init__.py",), "src.config", "src/config/__init__.py"),
+        )
+        for paths, module, expected in cases:
+            with self.subTest(paths=paths), make_tmp_tempdir("config-default-package-priority") as tmp:
+                project = Path(tmp)
+                self.write(project, {item: f"config = {{'windows': {{'title': {item!r}}}}}\n" for item in paths})
+                actual = self.actual(project, f"import importlib\nselected = importlib.import_module({module!r})",
+                                     "{'path': selected.__file__, 'title': selected.config['windows']['title']}")
+                code, result = self.cli(project)
+                self.assertEqual(code, 0, result)
+                self.assertEqual(Path(result["config_path"]), project / expected)
+                self.assertEqual(Path(result["config_path"]), Path(actual["path"]))
+                self.assertEqual(result["title"], actual["title"])
+
     def test_local_or_missing_config_imports_still_fail_closed(self):
         for statement in ("import logging.config", "from logging import config"):
             with self.subTest(statement=statement), make_tmp_tempdir("config-local-shadow") as tmp:

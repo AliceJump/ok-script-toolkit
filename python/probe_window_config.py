@@ -16,7 +16,7 @@
    "coco_feature_json": "assets/coco_annotations.json"}
 """
 import ast
-import importlib.util
+import importlib.machinery
 import json
 import os
 import re
@@ -159,6 +159,8 @@ def _module_binding(tree, name):
             for alias in statement.names:
                 if (alias.asname or alias.name.split(".")[0]) == name:
                     binding = _ImportedBinding(statement, alias, previous)
+        elif isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and statement.name == name:
+            binding = statement
         elif isinstance(statement, ast.Delete) and any(
                 isinstance(target, ast.Name) and target.id == name for target in statement.targets):
             binding = _STATIC_MISSING
@@ -246,30 +248,82 @@ def _resolve_imported_config(project_dir, module, visited=(), allow_submodule=Tr
     raise ConfigResolutionError(f"{module}: missing_config_module")
 
 
-def _is_external_module(project_dir, module):
-    """Locate installed top-level modules without importing their package code."""
+def _is_project_spec(spec, project_dir, module):
+    if spec is None:
+        return False
+    normalized = lambda value: os.path.normcase(os.path.abspath(value))
+    local = normalized(os.path.join(project_dir, *module.split(".")))
+    if spec.origin and normalized(spec.origin) in {
+            local + ".py", normalized(os.path.join(local, "__init__.py"))}:
+        return True
+    return any(normalized(location) == local for location in spec.submodule_search_locations or ())
+
+
+def _find_import_spec(project_dir, module):
+    """Follow explicit search paths without importing any parent package."""
+    search = [os.path.abspath(project_dir), *sys.path]
+    spec = None
+    for index, part in enumerate(module.split(".")):
+        if index:
+            if spec.submodule_search_locations is None:
+                raise ConfigResolutionError(f"{module}: import_parent_is_not_package")
+            search = list(spec.submodule_search_locations)
+        # Resolve one component within the preceding package's locations. A
+        # namespace spec then does not require its unexecuted parent in sys.modules.
+        spec = importlib.machinery.PathFinder.find_spec(part, search)
+        if spec is None and not index:
+            spec = (importlib.machinery.BuiltinImporter.find_spec(part)
+                    or importlib.machinery.FrozenImporter.find_spec(part))
+        if spec is None:
+            raise ConfigResolutionError(f"{module}: missing_import_module")
+    return spec
+
+
+def _is_external_module(project_dir, module, from_config=False, visited=()):
+    """Skip only confirmed external imports, preserving Python package priority."""
+    if module in visited:
+        raise ConfigResolutionError(f"{module}: circular_external_config_reexport")
     top = module.split(".")[0]
     local = os.path.join(project_dir, top)
-    if os.path.isdir(local) or os.path.isfile(local + ".py"):
+    if os.path.isfile(os.path.join(local, "__init__.py")) or os.path.isfile(local + ".py"):
+        return False
+    # A loaded local module whose file was removed is still a broken local
+    # declaration. Dependencies in project/.venv remain external.
+    cached_spec = getattr(sys.modules.get(top), "__spec__", None)
+    if _is_project_spec(cached_spec, project_dir, top):
         return False
     try:
-        spec = importlib.util.find_spec(top)
-        if spec is None:
-            return False
-        # find_spec reuses an already imported module's spec. A removed project
-        # source must stay a broken local declaration, not become "external".
-        # Match its top-level import location rather than the entire project:
-        # installed dependencies may legitimately live in project/.venv/.
-        normalized = lambda value: os.path.normcase(os.path.abspath(value))
-        local = normalized(local)
-        if spec.origin and normalized(spec.origin) in {
-                local + ".py", normalized(os.path.join(local, "__init__.py"))}:
-            return False
-        if any(normalized(location) == local for location in spec.submodule_search_locations or ()):
-            return False
-        return True
-    except (ImportError, ValueError, AttributeError):
-        return False
+        spec = _find_import_spec(project_dir, module)
+        local_source = _is_project_spec(spec, project_dir, module)
+        if not from_config or (local_source and spec.origin):
+            return not local_source
+        if spec.origin and spec.origin.endswith(".py"):
+            tree = _parse_source(spec.origin)
+            binding = _module_binding(tree, "config")
+            if isinstance(binding, _ImportedBinding):
+                statement, alias = binding.statement, binding.alias
+                if isinstance(statement, ast.Import):
+                    target = alias.name if alias.asname else alias.name.split(".")[0]
+                    return _is_external_module(project_dir, target, visited=(*visited, module))
+                if alias.name == "config":
+                    target = _import_from_module(statement, module, spec.origin)
+                    if target != module:
+                        return _is_external_module(project_dir, target, True, (*visited, module))
+                    if binding.previous is _STATIC_MISSING:
+                        binding = _STATIC_MISSING
+            # An unconditional assignment proves the exported name exists.
+            if isinstance(binding, ast.AST):
+                return True
+            if binding is not _STATIC_MISSING or _module_binding(tree, "__getattr__") is not _STATIC_MISSING:
+                raise ConfigResolutionError(f"{module}: unresolved_external_config_binding")
+        elif spec.loader is not None:
+            raise ConfigResolutionError(f"{module}: unresolved_external_config_binding")
+        child = _find_import_spec(project_dir, module + ".config")
+        return not _is_project_spec(child, project_dir, module + ".config")
+    except (ImportError, ValueError, AttributeError, KeyError) as error:
+        if isinstance(error, ConfigResolutionError):
+            raise
+        raise ConfigResolutionError(f"{module}: {error}") from error
 
 
 def _resolve_config_path_from_main(project_dir):
@@ -288,7 +342,7 @@ def _resolve_config_path_from_main(project_dir):
                 # Entrypoints run as scripts and have no relative package context.
                 if node.level or not node.module:
                     raise ConfigResolutionError(f"{main_path}: unresolved_relative_config_import")
-                if _is_external_module(project_dir, node.module):
+                if _is_external_module(project_dir, node.module, from_config=True):
                     continue
                 source = _resolve_imported_config(project_dir, node.module)
             elif isinstance(node, ast.Import):
@@ -316,14 +370,19 @@ def _resolve_config_path(project_dir):
     found = _resolve_config_path_from_main(project_dir)
     if found:
         return found
-    for candidate in (
-        os.path.join(project_dir, "src", "config.py"),
-        os.path.join(project_dir, "config.py"),
-        os.path.join(project_dir, "src", "config", "__init__.py"),
-        os.path.join(project_dir, "config", "__init__.py"),
+    for module, candidate in (
+        ("src.config", os.path.join(project_dir, "src", "config.py")),
+        ("config", os.path.join(project_dir, "config.py")),
+        ("src.config", os.path.join(project_dir, "src", "config", "__init__.py")),
+        ("config", os.path.join(project_dir, "config", "__init__.py")),
     ):
         if os.path.isfile(candidate):
-            return candidate
+            # Preserve the established src/root candidate order, but select the
+            # same-name package before its .py module, just as Python imports do.
+            source = _resolve_module_source(project_dir, module)
+            if source:
+                return source
+            raise ConfigResolutionError(f"{module}: missing_config_module")
     return None
 
 
@@ -428,6 +487,20 @@ def _regex_compile_flags(node, constants=None):
     return 0 if flag_node is None else _static_regex_flags(flag_node, constants)
 
 
+def _window_filter_value(node, name):
+    """Unknown primary filters must not silently become broader matching rules."""
+    if isinstance(node, ast.Constant) and (node.value is None or isinstance(node.value, str)):
+        return node.value
+    if name == "exe" and isinstance(node, (ast.List, ast.Tuple)):
+        values = [_window_filter_value(item, name) for item in node.elts]
+        if all(isinstance(value, str) for value in values):
+            return values
+    value = _extract_value(node)
+    if isinstance(value, str) and not value.startswith("<"):
+        return value
+    raise ConfigResolutionError(f"windows.{name}: unresolved_window_filter")
+
+
 def _extract_sub_dict(config_dict, name, allowed_keys, regex_constants=None):
     """从 config dict 里取出 `name` 子字典中 [allowed_keys] 覆盖的那些键。"""
     if not config_dict:
@@ -436,9 +509,12 @@ def _extract_sub_dict(config_dict, name, allowed_keys, regex_constants=None):
     if not isinstance(section, ast.Dict):
         return {"title_resolved": section is _STATIC_MISSING} if name == "windows" else {}
     result = {}
-    for sub_key, sub_value in zip(section.keys, section.values):
-        if isinstance(sub_key, ast.Constant) and sub_key.value in allowed_keys:
-            result[sub_key.value] = _extract_value(sub_value)
+    for key in allowed_keys:
+        value = _static_dict_item(section, key)
+        if value is _STATIC_MISSING:
+            continue
+        result[key] = (_window_filter_value(value, key) if name == "windows" and key in ("exe", "hwnd_class")
+                       else _extract_value(value))
     if name == "windows":
         # Missing/disabled and unresolved are different: dropping an unknown
         # title would turn a game+exe filter into an unsafe exe-only match.
@@ -607,13 +683,16 @@ def probe_project_config(project_dir):
         }
 
     config_dict = _find_config_dict(tree)
-    window_config = _extract_sub_dict(config_dict, "windows", WINDOWS_SUB_KEYS,
-                                      _regex_flag_constants(tree, config_dict))
+    try:
+        window_config = _extract_sub_dict(config_dict, "windows", WINDOWS_SUB_KEYS,
+                                          _regex_flag_constants(tree, config_dict))
+    except ConfigResolutionError as error:
+        return {"ok": False, "error_code": error.error_code, "error": str(error)}
     template_matching = _extract_sub_dict(config_dict, "template_matching", TEMPLATE_MATCHING_SUB_KEYS)
     template_tab = _extract_sub_dict(config_dict, "template_tab", TEMPLATE_TAB_SUB_KEYS)
 
     # Title parsing above already distinguishes source literals from dynamic values.
-    window_config = {k: v if k == "title" else _clean(v) for k, v in window_config.items()}
+    window_config = {k: v if k in ("title", "exe", "hwnd_class") else _clean(v) for k, v in window_config.items()}
     if window_config.get("title") is None:
         window_config.pop("title_is_regex", None)
         window_config.pop("title_regex_flags", None)
