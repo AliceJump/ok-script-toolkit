@@ -194,7 +194,7 @@
 | `title`                | 窗口标题（字面量或正则文本）                      | 同上                                                                                                                                                               |
 | `title_is_regex`       | 标识 `title` 是否来自 `re.compile(...)`   | `screenshotCapture.ts`、`capture_game_window.py`、`connect_game.py`（还原 `re.Pattern` 以对齐 `find_hwnd` 语义）                                                           |
 | `title_regex_flags` | 静态正则 flags（整数、`re` 标志、按位或或简单模块常量） | 两端截图宿主、`capture_game_window.py`、`connect_game.py` 保留大小写等匹配语义 |
-| `title_resolved` | 已声明的标题及 flags 是否静态解析成功；省略或显式 `None` 标题视为已解析 | 两端保留 `false`，Python 在查找窗口前拒绝；提供 `project_dir` 时，每次截图请求都会重新核实当前项目目标，包括解释器重启后的重试 |
+| `title_resolved` | 已声明的标题及 flags 是否静态解析成功；省略或显式 `None` 标题视为已解析 | 两端保留 `false`，Python 在查找窗口前拒绝；提供 `project_dir` 时，每次截图请求都会重新核实当前项目目标，包括解释器重启后的重试。不提供 `project_dir` 且省略此字段时，刻意保留旧接口直接采用调用方目标的语义；显式 `false` 仍会被拒绝 |
 | `hwnd_class` | 主窗口类名，可单独作为主窗口目标 | 两端截图宿主、`capture_game_window.py`、`connect_game.py` |
 | `top_hwnd_class` | 嵌入窗口的辅助顶层类名，须同时提供主窗口的 exe、title 或 `hwnd_class` | 两端转发给 Python；上游在选定主窗口后使用它查找辅助窗口，不能单独作为自动目标 |
 | `args`（`windows.args`） | **游戏启动参数**（如 `-start=xxx_launcher`） | **只有 `connect_game.py`** —— 框架 `start_device()` 拼启动命令时只认全局配置 "Launch with DX11"，**没有读 `windows.args` 的入口**；项目以往靠 `main.py` 里的猴子补丁补这一步，而插件不走 `main.py`，所以必须自己读自己传 |
