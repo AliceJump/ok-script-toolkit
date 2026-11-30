@@ -17,12 +17,14 @@ pc_full_path 记录的游戏（与 StartController.start_device 同源），然�
 用法:
     python connect_game.py <project_dir>               # 连接（未运行则自动启动）
     python connect_game.py <project_dir> --disconnect --devices-folder <connected_folder>
+    python connect_game.py <project_dir> --disconnect --legacy-devices  # 已识别的旧宿主记录
 
 输出(最后一行 JSON):
     {"ok": true, "hwnd": N, "pid": N, "title": "...", "exe": "...", "windows": N, "started": bool, "devices_folder": "..."}
     {"ok": true, "disconnected": true}
     {"ok": false, "error": "..."}
 """
+import errno
 import json
 import os
 import re
@@ -104,10 +106,24 @@ def _saved_devices_folder(arguments):
     return os.path.normpath(arguments[index])
 
 
+def _validated_devices_folder(folder):
+    """Never let Config's directory helper replace a user file with a directory."""
+    candidate = os.fspath(folder)
+    current = candidate
+    while not os.path.lexists(current):
+        parent = os.path.dirname(current)
+        if not parent or parent == current:
+            break
+        current = parent
+    if os.path.lexists(current) and not os.path.isdir(current):
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), current)
+    return os.path.realpath(candidate)
+
+
 def _disconnect(devices_folder):
     from ok.util.config import Config
 
-    devices = Config("devices", DEVICES_DEFAULTS, folder=devices_folder)
+    devices = Config("devices", DEVICES_DEFAULTS, folder=_validated_devices_folder(devices_folder))
     devices["selected_hwnd"] = 0
     devices["selected_exe"] = ""
     devices.save_file()
@@ -120,10 +136,15 @@ def main():
     project_dir = os.path.abspath(sys.argv[1])
     disconnect = "--disconnect" in sys.argv[2:]
 
-    # 宿主保存的是连接成功时实际写入的目录。断开不重新猜测当前配置，
-    # 因而配置被删除/改坏后仍可清除原选择；旧宿主没有该字段时才按配置解析。
+    # 旧发布版始终写 configs；只有宿主确认是旧连接记录才使用该迁移路径。
+    # 未提供连接来源的调用不能用当前 config_folder 推断历史写入位置。
     devices_folder = _saved_devices_folder(sys.argv[2:]) if disconnect else None
-    if devices_folder is None:
+    if disconnect:
+        if devices_folder is None:
+            if "--legacy-devices" not in sys.argv[2:]:
+                raise ValueError("no saved devices_folder or recognized legacy connection; device selection was not cleared")
+            devices_folder = os.path.join(project_dir, "configs")
+    else:
         # 在把项目放进 sys.path 前导入工具自身的解析器。
         from project_runtime import detect_config_folder
         from probe_window_config import (
@@ -133,13 +154,11 @@ def main():
         )
 
         config_path = _resolve_config_path(project_dir)
-        if disconnect and config_path is None:
-            raise ValueError("no saved devices_folder and no current configuration file; device selection was not cleared")
         config_module = _config_path_to_module(project_dir, config_path)
         config_folder = detect_config_folder(project_dir, config_module, config_path=config_path)
-        devices_folder = os.path.realpath(
-            config_folder if os.path.isabs(config_folder) else os.path.join(project_dir, config_folder)
-        )
+        devices_folder = config_folder if os.path.isabs(config_folder) else os.path.join(project_dir, config_folder)
+
+    devices_folder = _validated_devices_folder(devices_folder)
 
     sys.path.insert(0, project_dir)
     os.chdir(project_dir)

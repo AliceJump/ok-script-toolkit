@@ -45,6 +45,8 @@ export class GameConnectService implements vscode.Disposable {
   private connectionTail: Promise<void> = Promise.resolve();
   /** 两个 Connect 入口同时点击时共用一次连接；Disconnect 会结束这次合并窗口。 */
   private pendingConnect?: { projectDir: string; promise: Promise<void> };
+  /** Python may commit before the IDE store fails; keep its actual target recoverable. */
+  private readonly unpersistedConnections = new Map<string, GameConnection>();
 
   constructor(private readonly extensionUri: vscode.Uri) {
     // 订阅必须在构造期完成：浮层互斥不依赖任何视图是否打开过
@@ -73,7 +75,10 @@ export class GameConnectService implements vscode.Disposable {
 
   /** 当前工具箱状态（游戏连接 + 浮层开关），供宿主推送给 webview */
   currentState(): ToolboxState {
-    return loadToolboxState(this.currentProjectDir());
+    const projectDir = this.currentProjectDir();
+    const state = loadToolboxState(projectDir);
+    const confirmed = this.unpersistedConnections.get(projectDir);
+    return confirmed ? { ...state, game: confirmed } : state;
   }
 
   private reportStatus(text: string): void {
@@ -123,7 +128,9 @@ export class GameConnectService implements vscode.Disposable {
           devicesFolder: typeof parsed.devices_folder === 'string' && parsed.devices_folder.trim()
             ? parsed.devices_folder : undefined,
         };
+        this.unpersistedConnections.set(projectDir, game);
         saveToolboxStateChecked(projectDir, { game });
+        this.unpersistedConnections.delete(projectDir);
         this.reportStatus('');
         // 调试浮层开启时拉起常驻宿主：无需启动任务即可 Alt+右键框选取坐标
         if (loadToolboxState(projectDir).overlay) {
@@ -137,6 +144,9 @@ export class GameConnectService implements vscode.Disposable {
             : message === 'WINDOW_TITLE_UNRESOLVED'
               ? tr('The configured window title or regex flags could not be determined statically. Use a literal title and static regex flags in config.py before connecting or taking screenshots.') : message,
         }));
+        // The window really is selected even when IDE persistence failed.
+        // Keep Disconnect visible, together with the save diagnostic.
+        try { this.stateListener?.(); } catch { /* UI failure cannot block recovery. */ }
       }
     });
     this.pendingConnect = { projectDir, promise: operation };
@@ -162,9 +172,11 @@ export class GameConnectService implements vscode.Disposable {
       try {
         // Read after earlier Connect operations have completed, so a queued
         // Disconnect receives the store location they actually committed.
-        const devicesFolder = loadToolboxState(projectDir).game?.devicesFolder;
+        const game = this.unpersistedConnections.get(projectDir) ?? loadToolboxState(projectDir).game;
+        const devicesFolder = game?.devicesFolder;
         const args = [pythonScript(this.extensionUri, 'connect_game.py'), projectDir, '--disconnect'];
         if (typeof devicesFolder === 'string' && devicesFolder.trim()) args.push('--devices-folder', devicesFolder);
+        else if (game && Number.isFinite(game.hwnd) && game.hwnd > 0) args.push('--legacy-devices');
         const result = await runPython(
           pythonPath,
           args,
@@ -177,6 +189,9 @@ export class GameConnectService implements vscode.Disposable {
         }
         if (this.overlayHostProjectDir === projectDir) this.stopOverlayHost();
         saveToolboxStateChecked(projectDir, { game: null });
+        if (this.unpersistedConnections.delete(projectDir)) {
+          try { this.stateListener?.(); } catch { /* UI failure cannot undo cleanup. */ }
+        }
         this.reportStatus('');
       } catch (e) {
         this.reportStatus(tr('Failed to disconnect game window: {error}', {

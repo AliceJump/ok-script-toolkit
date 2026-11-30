@@ -6,6 +6,7 @@ const { makeTmpDir } = require('./test-tmp');
 
 const projectDir = makeTmpDir('game-connect-contract');
 const out = path.resolve(__dirname, '../out');
+let selectedProjectDir = projectDir;
 const vscode = {
   workspace: { workspaceFolders: [{ uri: { fsPath: projectDir } }] },
   Disposable: class { constructor(dispose) { this.dispose = dispose; } },
@@ -26,7 +27,7 @@ const { GameConnectService } = load('toolboxConnect', {
   './localization': { tr: (text, values = {}) => text.replace(/\{(\w+)\}/g, (_, key) => String(values[key])) },
   './toolboxState': state,
   './consolePanel': {
-    resolveProjectContext: () => ({ projectDir, pythonPath: 'python' }),
+    resolveProjectContext: () => ({ projectDir: selectedProjectDir, pythonPath: 'python' }),
     pythonScript: () => 'connect_game.py',
     parseJsonFromStdout: stdout => JSON.parse(stdout.trim().split('\n').at(-1)),
     runPython: async (_python, args, cwd) => {
@@ -70,17 +71,58 @@ const connection = devicesFolder => ({ ok: true, hwnd: 101, pid: 2, title: 'Game
   const disconnecting = queued.disconnect();
   await Promise.resolve();
   assert.strictEqual(requests.length, beforeDisconnect, 'device mutations remain serialized');
-  releaseConnect();
-  await Promise.all([connecting, disconnecting]);
+  const originalRename = fs.renameSync;
+  let failConnectSave = true;
+  fs.renameSync = (...args) => {
+    if (failConnectSave && String(args[1]).endsWith('ok-script-toolkit-toolbox.json')) {
+      failConnectSave = false;
+      throw Object.assign(new Error('simulated toolbox write failure'), { code: 'EACCES' });
+    }
+    return originalRename(...args);
+  };
+  try {
+    releaseConnect();
+    await Promise.all([connecting, disconnecting]);
+  } finally { fs.renameSync = originalRename; }
   assert.deepStrictEqual(requests.at(-1).args,
     ['connect_game.py', projectDir, '--disconnect', '--devices-folder', queuedFolder]);
   queued.dispose();
 
-  // Legacy state has no confirmed path. Do not invent a configs/ fallback or
-  // announce success when the CLI cannot resolve the project's current config.
+  // Python's successful mutation remains recoverable even if the IDE state
+  // write fails. Expose that real connection and retain its directory by root.
+  state.saveToolboxStateChecked(projectDir, { game: { ...connection(confirmed), connectedAt: 1, devicesFolder: confirmed } });
+  const unsavedFolder = path.join(projectDir, 'python confirmed but not persisted');
+  run = async args => response(args.includes('--disconnect') ? { ok: true, disconnected: true } : connection(unsavedFolder));
+  const unsaved = new GameConnectService({});
+  const reflectedConnections = [];
+  unsaved.attachUi(() => {}, () => { reflectedConnections.push(unsaved.currentState().game?.devicesFolder ?? null); });
+  fs.renameSync = (...args) => {
+    if (String(args[1]).endsWith('ok-script-toolkit-toolbox.json')) throw new Error('simulated toolbox write failure');
+    return originalRename(...args);
+  };
+  try { await unsaved.connect(); } finally { fs.renameSync = originalRename; }
+  assert.strictEqual(state.loadToolboxState(projectDir).game.devicesFolder, confirmed, 'the disk record deliberately stayed old');
+  assert.strictEqual(unsaved.currentState().game.devicesFolder, unsavedFolder, 'Disconnect stays available for the actual Python connection');
+  assert.strictEqual(reflectedConnections.at(-1), unsavedFolder, 'a failed host save still refreshes the recoverable connection controls');
+  selectedProjectDir = path.join(projectDir, 'other-project');
+  assert(!unsaved.currentState().game, 'another project cannot inherit the unpersisted connection');
+  selectedProjectDir = projectDir;
+  await unsaved.disconnect();
+  assert.deepStrictEqual(requests.at(-1).args, ['connect_game.py', projectDir, '--disconnect', '--devices-folder', unsavedFolder]);
+  assert.strictEqual(unsaved.currentState().game, null);
+  assert.strictEqual(reflectedConnections.at(-1), null, 'successful cleanup also clears the visible recovery connection');
+  // After successful cleanup, a newly persisted connection must take precedence.
+  const laterFolder = path.join(projectDir, 'later persisted connection');
+  state.saveToolboxStateChecked(projectDir, { game: { ...connection(laterFolder), connectedAt: 2, devicesFolder: laterFolder } });
+  await unsaved.disconnect();
+  assert.deepStrictEqual(requests.at(-1).args, ['connect_game.py', projectDir, '--disconnect', '--devices-folder', laterFolder]);
+  unsaved.dispose();
+
+  // The released legacy record is recognizable by its connection with no path;
+  // explicitly ask Python to clean the old fixed configs directory.
   const legacyGame = { hwnd: 101, pid: 2, title: 'Game', exe: 'game.exe', connectedAt: 1 };
   state.saveToolboxStateChecked(projectDir, { game: legacyGame });
-  run = async () => { throw Object.assign(new Error('missing_settings: missing_config_module'), { code: 'CONFIG_RESOLUTION_FAILED' }); };
+  run = async () => { throw new Error('device store is not writable'); };
   const legacy = new GameConnectService({});
   const statuses = [];
   legacy.attachUi(text => statuses.push(text), () => {});
@@ -88,9 +130,9 @@ const connection = devicesFolder => ({ ok: true, hwnd: 101, pid: 2, title: 'Game
   legacy.overlayHostProjectDir = projectDir;
   legacy.overlayHost = { kill() { overlayStops++; } };
   await legacy.disconnect();
-  assert.deepStrictEqual(requests.at(-1).args, ['connect_game.py', projectDir, '--disconnect']);
+  assert.deepStrictEqual(requests.at(-1).args, ['connect_game.py', projectDir, '--disconnect', '--legacy-devices']);
   assert.strictEqual(state.loadToolboxState(projectDir).game.hwnd, 101, 'a failed cleanup keeps the diagnostic connection record');
-  assert(statuses.at(-1).includes('missing_settings'));
+  assert(statuses.at(-1).includes('not writable'));
   assert.strictEqual(overlayStops, 1, 'the local overlay remains stoppable even when config resolution fails');
   legacy.dispose();
   console.log('Game connection storage binding and queued disconnect: OK');

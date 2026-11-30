@@ -129,8 +129,58 @@ class ConnectGameContractTest(unittest.TestCase):
             before = saved.read_bytes()
             code, response = run_cli(project, "--disconnect")
             self.assertEqual(code, 1)
-            self.assertEqual(response["error_code"], "CONFIG_RESOLUTION_FAILED")
+            self.assertIn("devices_folder", response["error"])
             self.assertEqual(saved.read_bytes(), before)
+
+    def test_explicit_legacy_record_clears_the_original_fixed_store(self):
+        with make_tmp_tempdir("connect-real-legacy-location") as tmp:
+            project = Path(tmp)
+            install_framework_fixture(project)
+            # Released 92e4493 used this fixed path, even with custom config_folder.
+            write(project, "config.py", 'config = {"windows": {"title": "Game"}, "config_folder": "custom"}\n')
+            legacy = write(project, "configs/devices.json", '{"selected_hwnd": 101, "selected_exe": "game.exe", "pc_full_path": "game.exe"}')
+            custom = write(project, "custom/devices.json", '{"selected_hwnd": 202, "selected_exe": "other.exe"}')
+            custom_before = custom.read_bytes()
+            code, response = run_cli(project, "--disconnect", "--legacy-devices")
+            self.assertEqual(code, 0, response)
+            self.assertEqual(json.loads(legacy.read_text(encoding="utf-8"))["selected_hwnd"], 0)
+            self.assertEqual(custom.read_bytes(), custom_before)
+            # This migration does not require the current config to remain valid.
+            write(project, "main.py", "from missing_settings import config\n")
+            code, response = run_cli(project, "--disconnect", "--legacy-devices")
+            self.assertEqual(code, 0, response)
+
+    def test_unconfirmed_disconnect_cannot_guess_the_current_configuration_store(self):
+        with make_tmp_tempdir("connect-unconfirmed-location") as tmp:
+            project = Path(tmp)
+            install_framework_fixture(project)
+            write(project, "config.py", 'config = {"windows": {"title": "Game"}, "config_folder": "custom"}\n')
+            saved = write(project, "custom/devices.json", '{"selected_hwnd": 202, "selected_exe": "other.exe"}')
+            before = saved.read_bytes()
+            code, response = run_cli(project, "--disconnect")
+            self.assertEqual(code, 1, response)
+            self.assertIn("devices_folder", response["error"])
+            self.assertEqual(saved.read_bytes(), before)
+            self.assertFalse((project / "configs/devices.json").exists())
+
+    def test_non_directory_device_store_is_rejected_before_framework_construction(self):
+        for disconnect in (False, True):
+            with self.subTest(disconnect=disconnect), make_tmp_tempdir("connect-preserve-file") as tmp:
+                project = Path(tmp)
+                install_framework_fixture(project)
+                saved = write(project, "important.txt", "user data must survive")
+                write(project, "config.py", 'config = {"windows": {"title": "Game"}, "config_folder": "important.txt"}\n')
+                write(project, "ok/util/config.py", "from pathlib import Path\nclass Config(dict):\n"
+                      "    def __init__(self, name, defaults, folder):\n"
+                      "        Path('framework-constructor-called').write_text('called')\n"
+                      "        raise AssertionError('must reject before Config can create its directory')\n")
+                args = ("--disconnect", "--devices-folder", str(saved)) if disconnect else ()
+                code, response = run_cli(project, *args)
+                self.assertEqual(code, 1, response)
+                self.assertIn("NotADirectoryError", response["error"])
+                self.assertEqual(saved.read_text(encoding="utf-8"), "user data must survive")
+                self.assertFalse((project / "framework-constructor-called").exists())
+                self.assertFalse((project / "window-lookup.json").exists())
 
     def test_saved_store_must_be_absolute(self):
         with make_tmp_tempdir("connect-invalid-store") as tmp:
