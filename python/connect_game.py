@@ -16,10 +16,10 @@ pc_full_path 记录的游戏（与 StartController.start_device 同源），然�
 
 用法:
     python connect_game.py <project_dir>               # 连接（未运行则自动启动）
-    python connect_game.py <project_dir> --disconnect  # 断开（清除选中）
+    python connect_game.py <project_dir> --disconnect --devices-folder <connected_folder>
 
 输出(最后一行 JSON):
-    {"ok": true, "hwnd": N, "pid": N, "title": "...", "exe": "...", "windows": N, "started": bool}
+    {"ok": true, "hwnd": N, "pid": N, "title": "...", "exe": "...", "windows": N, "started": bool, "devices_folder": "..."}
     {"ok": true, "disconnected": true}
     {"ok": false, "error": "..."}
 """
@@ -28,6 +28,7 @@ import os
 import re
 import sys
 import time
+import tokenize
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -60,7 +61,7 @@ def _compile_title(win: dict):
     if win.get("title_resolved") is False:
         raise ValueError("WINDOW_TITLE_UNRESOLVED")
     raw_title = win.get("title") if isinstance(win.get("title"), str) else None
-    if raw_title and bool(win.get("title_is_regex")):
+    if raw_title is not None and bool(win.get("title_is_regex")):
         return re.compile(raw_title, int(win.get("title_regex_flags") or 0))
     return raw_title
 
@@ -72,7 +73,7 @@ def _extract_start_timeout(config_path):
     if not config_path:
         return 0
     try:
-        with open(config_path, encoding="utf-8") as f:
+        with tokenize.open(config_path) as f:
             tree = ast.parse(f.read(), filename=config_path)
     except (OSError, SyntaxError):
         return 0
@@ -94,43 +95,65 @@ def _emit_error(message, error_code=None):
     sys.exit(1)
 
 
+def _saved_devices_folder(arguments):
+    if "--devices-folder" not in arguments:
+        return None
+    index = arguments.index("--devices-folder") + 1
+    if index >= len(arguments) or not os.path.isabs(arguments[index]):
+        raise ValueError("devices_folder must be an absolute path from a successful connection")
+    return os.path.normpath(arguments[index])
+
+
+def _disconnect(devices_folder):
+    from ok.util.config import Config
+
+    devices = Config("devices", DEVICES_DEFAULTS, folder=devices_folder)
+    devices["selected_hwnd"] = 0
+    devices["selected_exe"] = ""
+    devices.save_file()
+    print(json.dumps({"ok": True, "disconnected": True}, ensure_ascii=False))
+
+
 def main():
     if len(sys.argv) < 2:
         _emit_error("缺少 project_dir 参数")
-    project_dir = sys.argv[1]
+    project_dir = os.path.abspath(sys.argv[1])
     disconnect = "--disconnect" in sys.argv[2:]
+
+    # 宿主保存的是连接成功时实际写入的目录。断开不重新猜测当前配置，
+    # 因而配置被删除/改坏后仍可清除原选择；旧宿主没有该字段时才按配置解析。
+    devices_folder = _saved_devices_folder(sys.argv[2:]) if disconnect else None
+    if devices_folder is None:
+        # 在把项目放进 sys.path 前导入工具自身的解析器。
+        from project_runtime import detect_config_folder
+        from probe_window_config import (
+            _config_path_to_module,
+            _extract_config_dict_keys,
+            _resolve_config_path,
+        )
+
+        config_path = _resolve_config_path(project_dir)
+        config_module = _config_path_to_module(project_dir, config_path)
+        config_folder = detect_config_folder(project_dir, config_module, config_path=config_path)
+        devices_folder = os.path.realpath(
+            config_folder if os.path.isabs(config_folder) else os.path.join(project_dir, config_folder)
+        )
 
     sys.path.insert(0, project_dir)
     os.chdir(project_dir)
-
-    # 项目窗口匹配配置（AST 解析 config.py，不导入项目代码）
-    from project_runtime import detect_config_folder
-    from probe_window_config import (
-        _config_path_to_module,
-        _extract_config_dict_keys,
-        _resolve_config_path,
-    )
-
-    config_path = _resolve_config_path(project_dir)
-    config_module = _config_path_to_module(project_dir, config_path)
-    config_folder = detect_config_folder(project_dir, config_module)
-    devices_folder = (
-        config_folder
-        if os.path.isabs(config_folder)
-        else os.path.join(project_dir, config_folder)
-    )
+    if disconnect:
+        _disconnect(devices_folder)
+        return
 
     win = _extract_config_dict_keys(config_path) if config_path else {}
     exe = win.get("exe")
     if isinstance(exe, str):
         exe = [exe]
     exe_names = [e for e in (exe or []) if _plain(e)]
-    title = None
-    if not disconnect:
-        try:
-            title = _compile_title(win)
-        except (ValueError, re.error) as exc:
-            _emit_error(str(exc))
+    try:
+        title = _compile_title(win)
+    except (ValueError, re.error) as exc:
+        _emit_error(str(exc))
     hwnd_class = _plain(win.get("hwnd_class")) if isinstance(win.get("hwnd_class"), str) else None
     top_hwnd_class = _plain(win.get("top_hwnd_class")) if isinstance(win.get("top_hwnd_class"), str) else None
 
@@ -150,13 +173,6 @@ def main():
     from ok.util.config import Config
 
     devices = Config("devices", DEVICES_DEFAULTS, folder=devices_folder)
-
-    if disconnect:
-        devices["selected_hwnd"] = 0
-        devices["selected_exe"] = ""
-        devices.save_file()
-        print(json.dumps({"ok": True, "disconnected": True}, ensure_ascii=False))
-        return
 
     from ok.util.window import find_hwnd
 
@@ -221,6 +237,7 @@ def main():
         "exe": exe_full_path or "",
         "windows": len(hwnds),
         "started": started,
+        "devices_folder": devices_folder,
     }, ensure_ascii=False))
 
 

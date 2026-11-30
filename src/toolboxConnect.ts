@@ -120,6 +120,8 @@ export class GameConnectService implements vscode.Disposable {
           title: String(parsed.title || ''),
           exe: String(parsed.exe || ''),
           connectedAt: Date.now(),
+          devicesFolder: typeof parsed.devices_folder === 'string' && parsed.devices_folder.trim()
+            ? parsed.devices_folder : undefined,
         };
         saveToolboxStateChecked(projectDir, { game });
         this.reportStatus('');
@@ -154,10 +156,18 @@ export class GameConnectService implements vscode.Disposable {
     this.pendingConnect = undefined;
     return this.queueConnection(async () => {
       if (this.disposed) return;
+      // Stopping the IDE overlay must not depend on the current config still
+      // being resolvable. Keep the connection record if device cleanup fails.
+      if (this.overlayHostProjectDir === projectDir) this.stopOverlayHost();
       try {
+        // Read after earlier Connect operations have completed, so a queued
+        // Disconnect receives the store location they actually committed.
+        const devicesFolder = loadToolboxState(projectDir).game?.devicesFolder;
+        const args = [pythonScript(this.extensionUri, 'connect_game.py'), projectDir, '--disconnect'];
+        if (typeof devicesFolder === 'string' && devicesFolder.trim()) args.push('--devices-folder', devicesFolder);
         const result = await runPython(
           pythonPath,
-          [pythonScript(this.extensionUri, 'connect_game.py'), projectDir, '--disconnect'],
+          args,
           projectDir,
           30000,
         );

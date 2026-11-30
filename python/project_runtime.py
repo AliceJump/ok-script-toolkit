@@ -10,6 +10,7 @@ import ast
 import importlib
 import os
 import sys
+import tokenize
 
 
 ACCOUNT_STORE_FALLBACK_MODULES = (
@@ -39,22 +40,30 @@ def _config_path_value(node, constants):
     return None
 
 
-def detect_config_folder(project_dir, config_module=None):
+def detect_config_folder(project_dir, config_module=None, *, config_path=None):
     """Read the selected module's config path before importing the project.
 
     Runtime-only expressions retain the default here; the executor reconciles
     them with the imported config before constructing the framework.
     """
-    modules = (config_module,) if config_module else ("src.config", "config")
-    for module in modules:
-        module_path = os.path.join(project_dir, *module.split("."))
-        candidate = module_path + ".py"
-        if not os.path.isfile(candidate):
-            candidate = os.path.join(module_path, "__init__.py")
+    if config_path is not None:
+        candidates = (os.fspath(config_path),)
+    else:
+        modules = (config_module,) if config_module else ("src.config", "config")
+        candidates = []
+        for module in modules:
+            module_path = os.path.join(project_dir, *module.split("."))
+            candidate = module_path + ".py"
+            if not os.path.isfile(candidate):
+                candidate = os.path.join(module_path, "__init__.py")
+            candidates.append(candidate)
+    for candidate in candidates:
         try:
-            with open(candidate, encoding="utf-8") as stream:
+            with tokenize.open(candidate) as stream:
                 tree = ast.parse(stream.read(), filename=candidate)
         except (OSError, SyntaxError):
+            if config_path is not None:
+                raise
             continue
         constants = {}
         for node in tree.body:
