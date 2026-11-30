@@ -58,9 +58,17 @@ def main():
         print(json.dumps({"ok": False, "error": "缺少 project_dir 参数"}, ensure_ascii=False))
         sys.exit(1)
     project_dir = sys.argv[1]
-    from probe_window_config import _config_path_to_module, _resolve_config_path
+    from probe_window_config import ConfigResolutionError, _config_path_to_module, _resolve_config_path
 
-    candidate = _resolve_config_path(project_dir)
+    try:
+        candidate = _resolve_config_path(project_dir)
+    except ConfigResolutionError as exc:
+        print(json.dumps({
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "error_code": exc.error_code,
+        }, ensure_ascii=False))
+        sys.exit(1)
     if candidate and os.path.exists(candidate):
         onetime, trigger = extract_tasks(candidate)
         config_module = _config_path_to_module(project_dir, candidate)

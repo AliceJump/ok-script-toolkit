@@ -145,6 +145,117 @@ class AuditFixesTest(unittest.TestCase):
                 [{"module": "src.tasks.auto", "class": "AutoPickTask", "kind": "trigger"}],
             )
 
+    def test_task_cli_preserves_resolution_failure_after_previous_success(self):
+        with make_tmp_tempdir("task-config-resolution") as tmp:
+            project = Path(tmp)
+            entrypoint = project / "main.py"
+            entrypoint.write_text("from selected_config import config\n", encoding="utf-8")
+            (project / "selected_config.py").write_text(
+                "config = {'onetime_tasks': [('tasks.demo', 'DemoTask')]}\n", encoding="utf-8"
+            )
+            # A successful earlier result is what the hosts may already have cached.
+            initial = subprocess.run(
+                [sys.executable, str(ROOT / "parse_config_tasks.py"), tmp],
+                capture_output=True, text=True, encoding="utf-8", timeout=10,
+            )
+            self.assertEqual(initial.returncode, 0, initial.stderr)
+            cached = json.loads(initial.stdout.strip().splitlines()[-1])
+            self.assertEqual(cached["config_module"], "selected_config")
+            self.assertEqual(cached["onetime"][0]["class"], "DemoTask")
+
+            fallback = project / "src" / "config.py"
+            fallback.parent.mkdir()
+            marker = project / "unrelated-config-imported"
+            fallback.write_text(
+                "from pathlib import Path\n"
+                f"Path({str(marker)!r}).write_text('wrong config')\n"
+                "config = {'onetime_tasks': [('tasks.other', 'OtherTask')]}\n", encoding="utf-8"
+            )
+            for source, detail in (
+                ("from missing_config import config\n", "missing_config"),
+                ("from selected_config import config\nfrom src.config import config\n",
+                 "ambiguous_config_imports"),
+            ):
+                entrypoint.write_text(source, encoding="utf-8")
+                for script in ("parse_config_tasks.py", "probe_task_schemas.py"):
+                    with self.subTest(script=script, declaration=source):
+                        failed = subprocess.run(
+                            [sys.executable, str(ROOT / script), tmp],
+                            capture_output=True, text=True, encoding="utf-8", timeout=10,
+                        )
+                        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+                        self.assertTrue(failed.stdout.strip(), failed.stderr)
+                        response = json.loads(failed.stdout.strip().splitlines()[-1])
+                        self.assertFalse(response["ok"])
+                        self.assertEqual(response["error_code"], "CONFIG_RESOLUTION_FAILED")
+                        self.assertIn(detail, response["error"])
+                        self.assertNotIn("config_module", response)
+                        self.assertNotIn("onetime", response)
+                        self.assertNotIn("schemas", response)
+                        self.assertFalse(marker.exists())
+
+    def test_task_cli_keeps_ordinary_failures_unclassified(self):
+        with make_tmp_tempdir("task-config-ordinary-error") as tmp:
+            project = Path(tmp)
+            # No declaration and no default configuration remains an ordinary failure.
+            no_config = subprocess.run(
+                [sys.executable, str(ROOT / "parse_config_tasks.py"), tmp],
+                capture_output=True, text=True, encoding="utf-8", timeout=10,
+            )
+            self.assertEqual(no_config.returncode, 1)
+            response = json.loads(no_config.stdout.strip().splitlines()[-1])
+            self.assertFalse(response["ok"])
+            self.assertNotIn("error_code", response)
+
+            (project / "config.py").write_text("config = {}\n", encoding="utf-8")
+            # The selected source is valid, but a runtime dependency is unavailable.
+            # Force the same failure even when the test machine has ok-script installed.
+            bootstrap = textwrap.dedent('''\
+                import runpy
+                import sys
+                import types
+                sys.modules["ok"] = types.ModuleType("ok")
+                sys.argv = sys.argv[1:]
+                runpy.run_path(sys.argv[0], run_name="__main__")
+            ''')
+            unavailable = subprocess.run(
+                [sys.executable, "-c", bootstrap, str(ROOT / "probe_task_schemas.py"), tmp],
+                capture_output=True, text=True, encoding="utf-8", timeout=10,
+            )
+            self.assertEqual(unavailable.returncode, 1)
+            response = json.loads(unavailable.stdout.strip().splitlines()[-1])
+            self.assertFalse(response["ok"])
+            self.assertIn("ModuleNotFoundError", response["error"])
+            self.assertIn("ok.util", response["error"])
+            self.assertNotIn("error_code", response)
+
+    def test_config_consumers_reject_missing_declaration_before_cached_import(self):
+        from probe_window_config import ConfigResolutionError
+
+        with make_tmp_tempdir("consumer-config-resolution") as tmp, patch.dict(sys.modules):
+            project = Path(tmp)
+            (project / "main.py").write_text("from missing_config import config\n", encoding="utf-8")
+            (project / "config.py").write_text("config = {}\n", encoding="utf-8")
+            # A prior import must not let either helper bypass the current declaration.
+            for name in ("missing_config", "config", "src.config"):
+                stale = types.ModuleType(name)
+                stale.config = {"onetime_tasks": [("tasks.old", "OldTask")]}
+                sys.modules[name] = stale
+            overlay = _load_module("audit_overlay_missing_config", "overlay_host.py")
+            probe = _load_module("audit_probe_missing_config", "probe_task_schemas.py")
+            for consumer in (overlay._load_project_config, probe._import_project_config):
+                with self.subTest(consumer=consumer.__name__), self.assertRaises(ConfigResolutionError):
+                    consumer(tmp)
+
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "overlay_host.py"), tmp],
+                capture_output=True, text=True, encoding="utf-8", timeout=10,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("ConfigResolutionError", result.stderr)
+            self.assertIn("missing_config", result.stderr)
+            self.assertNotIn("OK_TOOLKIT_OVERLAY_HOST_READY", result.stdout)
+
     def test_task_visibility_isolates_broken_tasks_without_aborting_healthy_ones(self):
         vis = _load_module("audit_task_vis", "task_visibility.py")
 

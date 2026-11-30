@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import project_store  # noqa: E402
 from project_runtime import detect_config_folder, load_account_store_module, resolve_run_dir  # noqa: E402
-from probe_window_config import _config_path_to_module, _resolve_config_path  # noqa: E402
+from probe_window_config import ConfigResolutionError, _config_path_to_module, _resolve_config_path  # noqa: E402
 
 sys.stdout.reconfigure(encoding="utf-8")
 sys.stderr.reconfigure(encoding="utf-8")
@@ -902,6 +902,9 @@ if __name__ == "__main__":
         main()
     except Exception as e:
         _cleanup_probe_temp_dir()
-        sys.stdout.write(json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"}, ensure_ascii=False) + "\n")
+        response = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        if isinstance(e, ConfigResolutionError):
+            response["error_code"] = e.error_code
+        sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
         sys.stdout.flush()
         os._exit(1)
