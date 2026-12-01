@@ -338,6 +338,15 @@ check(literal_marker.get("title") == "<ref:Game>" and literal_marker.get("title_
       "真实字面量标题不能被内部动态表达式标记清理逻辑丢弃")
 check(regex_title.get("top_hwnd_class") == "LauncherWnd", "top_hwnd_class 正常提取")
 
+
+launch = probe('raise RuntimeError("probe must not import config")\n'
+               'config = {"windows": {"exe": "a.exe", "launch_arguments": "--native", "args": "--legacy"}}\n')
+check(launch.get("launch_arguments") == "--native" and launch.get("args") == "--legacy",
+      "探针保留正式启动参数与旧字段，不导入项目配置")
+callback = probe('config = {"windows": {"exe": "a.exe", "launch_arguments": lambda: "--dynamic"}}\n')
+check(callback.get("ok") is True and callback.get("exe") == "a.exe" and callback.get("launch_arguments") is None,
+      "动态启动参数不在窗口探针中求值，也不影响窗口匹配字段")
+
 whitelist = probe('config = {"windows": {"exe": ["a.exe"], "unknown_key": 1}}\n')
 check(whitelist.get("unknown_key") is None, "windows 下不在白名单里的键仍然被丢掉（与改动前一致）")
 

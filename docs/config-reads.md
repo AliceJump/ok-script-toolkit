@@ -23,7 +23,7 @@
 | ----- | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | --------------------------------------------- | ---------------------------------------------------------------------- |
 | **甲** | **① ② ④**                           | 枚举 3 项 + 模板目录 1 项 + i18n 4 项 + 角色 5 项 + 效果 1 项 + Position 发布路径 2 项                                                                                                        | **16**                 | 能被团队约定，也能被我覆盖；**不碰 `config.py`**              | `projectConfig.ts` 的 `xxxSetting()`；子仓 `OkScriptToolkitSettings.xxx()` |
 | **乙** | **② ③ ④** | `templates.cocoAnnotations` | **1** | 项目约定或 `config.py`；没有个人偏好层 | `cocoFeaturePath.ts` / 子仓 `core/CocoFeaturePath.kt` |
-| **丙** | **③**                               | `windows.{exe, title, title_is_regex, title_regex_flags, title_resolved, hwnd_class, top_hwnd_class, args}`                                                                               | **8**（另有 1 项是死字段，见 §9） | 只有 `config.py` 这一层；探不到时**交互式兜底**（让用户手输窗口标题正则） | `python/probe_window_config.py`                                        |
+| **丙** | **③**                               | `windows.{exe, title, title_is_regex, title_regex_flags, title_resolved, hwnd_class, top_hwnd_class, launch_arguments, args}`                                               | **9**（另有 1 项是死字段，见 §9） | 只有 `config.py` 这一层；探不到时**交互式兜底**（让用户手输窗口标题正则） | `python/probe_window_config.py`                                        |
 | **丁** | **① ④**                             | `displayLocale` / `enableInlayHints` / `annotationKeybindings` / `copyCoordsSpace` / `enableTemplateGallery` / `okScriptProjectPath` / `okScriptPython` / `captureMethod` | **8**（父仓 7 / 子仓 6）     | 只属于**我这台机器 / 我个人**；**不碰项目文件**                 | `getConfiguration().get()`；子仓直接读 `SettingsState`                       |
 | **戊** | 独立探测链（`okScriptProjectPath` → 自动探测） | 项目根解析                                                                                                                                                 | **2 条**                | "到哪儿去找这个项目"                                   | 父仓 `resolveProjectDir()`；子仓 `core/ProjectDirResolution.kt`             |
 | **己** | **② ④**                             | `executor.startupHooks.{before,after}ConfigImport`                                                                                                    | **2**                  | 约定文件 + 内置兜底；**没有 IDE 设置**，且**只由执行器读**（插件不读）   | `python/run_executor.py`                                               |
@@ -190,7 +190,7 @@
 
 **不执行应用入口**：`main.py` / `run.py` / `run_task.py` 只用于声明分析。入口中直接改写所选配置，或将它及其别名传给无法确认的调用，会被拒绝；这类配置初始化应移入实际配置模块。按导入绑定确认的 `ok.OK(config)` 启动链、无关初始化调用和未调用的函数定义仍可使用。此检查保守处理传入调用的配置表达式，不保证所有只读辅助调用都可静态确认。
 
-**账号和目录确认**：账号网关和连接命令不执行项目配置，因此只接受直接字典及仅含纯转出的 wrapper；需要运行时确认目录的 wrapper 返回结构化错误，不能先复制账号再猜测来源。schema 和 overlay 在临时沙箱完成真实导入，失败时丢弃该沙箱。执行器对这类 wrapper 先安装重定向，验证后才把项目初值和全局快照发布到长期沙箱；确认前若导入代码实际请求 Config / store 路径则明确失败，不以默认值或旧沙箱值替代未确认来源。已有沙箱账号编辑继续保留。执行器显式 `--config-module` 仍表示调用方指定的模块，不隐式改成 `main.py` 的选择。
+**账号和目录确认**：账号网关和连接命令的目录选择不执行项目配置，因此只接受直接字典及仅含纯转出的 wrapper；需要运行时确认目录的 wrapper 在复制账号或建立连接前返回结构化错误。连接命令仅可在实际启动前为动态参数导入已验证的配置选择链，不会绕过此前的目录确认。schema 和 overlay 在临时沙箱完成真实导入，失败时丢弃该沙箱。执行器对这类 wrapper 先安装重定向，验证后才把项目初值和全局快照发布到长期沙箱；确认前若导入代码实际请求 Config / store 路径则明确失败，不以默认值或旧沙箱值替代未确认来源。已有沙箱账号编辑继续保留。执行器显式 `--config-module` 仍表示调用方指定的模块，不隐式改成 `main.py` 的选择。
 
 **输出**（最后一行 JSON）：
 
@@ -205,13 +205,16 @@
 | `title_resolved` | 已声明的标题及 flags 是否静态解析成功；省略或显式 `None` 标题视为已解析 | 两端保留 `false`，Python 在查找窗口前拒绝；提供 `project_dir` 时，每次截图请求都会重新核实当前项目目标，包括解释器重启后的重试。不提供 `project_dir` 且省略此字段时，刻意保留旧接口直接采用调用方目标的语义；显式 `false` 仍会被拒绝 |
 | `hwnd_class` | 主窗口类名，可单独作为主窗口目标 | 两端截图宿主、`capture_game_window.py`、`connect_game.py` |
 | `top_hwnd_class` | 嵌入窗口的辅助顶层类名，须同时提供主窗口的 exe、title 或 `hwnd_class` | 两端转发给 Python；上游在选定主窗口后使用它查找辅助窗口，不能单独作为自动目标 |
-| `args`（`windows.args`） | **游戏启动参数**（如 `-start=xxx_launcher`） | **只有 `connect_game.py`** —— 框架 `start_device()` 拼启动命令时只认全局配置 "Launch with DX11"，**没有读 `windows.args` 的入口**；项目以往靠 `main.py` 里的猴子补丁补这一步，而插件不走 `main.py`，所以必须自己读自己传 |
+| `launch_arguments`（`windows.launch_arguments`） | **游戏启动参数**（如 `-start=xxx_launcher`） | `connect_game.py` 与框架使用同一字段：字符串，或返回字符串 / `None` 的无参回调 |
+| `args`（`windows.args`） | 工具旧版启动参数，支持字符串或列表 | 只有 `launch_arguments` 缺省时才由 `connect_game.py` 回退读取；显式空字符串或 `None` 不回退 |
 | `capture_method`       | 项目声明的截图方式                           | ⚠️ 见 §9                                                                                                                                                          |
 | `coco_feature_json`    | **运行时模板库路径**                        | 作为 §3 那条链的**中间层**                                                                                                                                                |
 
+窗口搜索和探针仍保持静态解析。只有确实需要启动游戏时，`connect_game.py` 才求值启动参数：字面量字符串保留引号和内部空格；动态值或声明后仍有其他语句时，沿已验证的选择链按真实包名导入运行入口。配置源码与包父模块直接由已验证的源码字节编译，避免使用过期字节码，因此也能读取初始字典之后对启动字段的精确单目标赋值或字面字典 update；其值可为字面量、名称引用或惰性 lambda。其他窗口字段、目录改动以及入口或转出 wrapper 内的改写仍沿用严格检查。回调每次实际启动调用一次；已有窗口或断开连接不会导入配置、执行回调。导入或回调异常会中止启动，不会静默丢掉参数。连接辅助脚本不为回调初始化完整框架运行时；需要应用服务的回调应走框架任务启动链。执行器本来就沿用该链路，不会再重复拼接参数。
+
 **截图请求来源：**接入此协议的宿主必须对自动探测目标发送 `target_source: "project"`，对用户明确输入的非空标题正则发送 `target_source: "manual"`。VS Code 已实现此标记。自动请求使用当前探针结果，不复用旧窗口字段；手动请求保留用户输入，但不能绕过已声明配置或标题无法解析的错误。提供 `project_dir` 时，缺少来源标记的旧请求只有在项目仍声明有效主窗口目标时才按自动目标处理，否则调用方必须补充手动来源标记。不提供 `project_dir` 的旧调用仍可直接使用调用方给定的目标。配置中明确声明的空正则 `re.compile("")` 仍是有效项目正则，交互输入框中的空白输入则会被拒绝。
 
-**子仓接入顺序：**本次共用核心更新保留的 JetBrains 子仓指针 `e4fa304` 尚未发送来源标记。该旧宿主带项目目录的手动请求，在没有自动目标时会被拒绝，在有自动目标时会使用自动目标而非输入的正则。完整发布须先合并子仓请求适配，再更新主仓 gitlink；单独更新 Python 核心尚未完成两端接入。
+**子仓接入顺序：**尚未发送来源标记的 JetBrains 旧宿主带项目目录的手动请求，在没有自动目标时会被拒绝，在有自动目标时会使用自动目标而非输入的正则。完整发布须先合并子仓请求适配，再更新主仓 gitlink；单独更新 Python 核心尚未完成两端接入。
 
 **解析能力的边界**（`_extract_value`）：
 

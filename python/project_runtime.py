@@ -112,7 +112,8 @@ def validate_runtime_config(project_dir, selection, config):
     actual = config.get("windows") or {}
     if not isinstance(actual, dict) or expected.get("title_resolved") is False:
         raise ConfigResolutionError("wrapper_windows_cannot_be_confirmed")
-    for key in WINDOWS_SUB_KEYS:
+    # Only window/capture selection fields must match; launch arguments remain lazy.
+    for key in ("exe", "title", "hwnd_class", "top_hwnd_class", "capture_method"):
         left, right = expected.get(key), actual.get(key)
         if key == "title" and expected.get("title_is_regex"):
             left = (left, re.compile(left, expected.get("title_regex_flags", 0)).flags)

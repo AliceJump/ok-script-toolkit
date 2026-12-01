@@ -171,6 +171,116 @@ class ConfigAstBindingsTest(unittest.TestCase):
             self.assertEqual(result, {'title': 'Game', 'identity': 'config',
                                       'child_replaced': True, 'same_dict': True})
 
+    def test_pure_wrapper_import_preserves_lazy_launch_arguments(self):
+        with make_tmp_tempdir("config-wrapper-launch-arguments") as tmp:
+            project = Path(tmp)
+            self.write(project, {
+                "config.py": "from settings import config\n",
+                "settings.py": "calls = 0\n"
+                               "def launch_arguments():\n"
+                               "    global calls\n"
+                               "    calls += 1\n"
+                               "    raise AssertionError('launch callback must stay lazy')\n"
+                               "config = {'windows': {'title': 'Game', 'launch_arguments': launch_arguments}}\n",
+            })
+            result = self.actual(project,
+                f"sys.path.insert(0, {str(ROOT)!r})\n"
+                "from probe_window_config import _resolve_config_selection\n"
+                "from project_runtime import import_config_selection, require_static_config_folder\n"
+                f"selection = _resolve_config_selection({str(project)!r})\n"
+                "require_static_config_folder(selection)\n"
+                f"value, identity = import_config_selection({str(project)!r}, selection)\n",
+                "{'title': value['windows']['title'], 'identity': identity, "
+                "'callable': callable(value['windows']['launch_arguments']), "
+                "'same_callback': value['windows']['launch_arguments'] is sys.modules['settings'].launch_arguments, "
+                "'calls': sys.modules['settings'].calls}")
+            self.assertEqual(result, {'title': 'Game', 'identity': 'config',
+                                      'callable': True, 'same_callback': True, 'calls': 0})
+
+    def test_launch_only_amendments_preserve_static_source_and_runtime_values(self):
+        amendments = (
+            ("config['windows']['launch_arguments'] = '--later'", 'launch_arguments', '--later', False),
+            ("config['windows'].update({'launch_arguments': '--later'})", 'launch_arguments', '--later', False),
+            ("config['windows']['args'] = ['--legacy', 'value']", 'args', ['--legacy', 'value'], False),
+            ("config['windows'].update({'args': '--legacy'})", 'args', '--legacy', False),
+            ("config['windows'].update({'launch_arguments': ARGUMENTS})", 'launch_arguments', '--named', False),
+            ("config['windows']['launch_arguments'] = launch", 'launch_arguments', None, True),
+            ("config['windows'].update({'launch_arguments': lambda: launch()})", 'launch_arguments', None, True),
+        )
+        for amendment, key, expected, is_callback in amendments:
+            with self.subTest(amendment=amendment), make_tmp_tempdir("config-launch-amendment") as tmp:
+                project = Path(tmp)
+                self.write(project, {
+                    "config.py": "from settings import config\n",
+                    "settings.py": "calls = 0\nARGUMENTS = '--named'\n"
+                                   "def launch():\n"
+                                   "    global calls\n"
+                                   "    calls += 1\n"
+                                   "    raise AssertionError('launch callback must stay lazy')\n"
+                                   "config = {'windows': {'title': 'Game', 'launch_arguments': '--initial'}}\n"
+                                   + amendment + "\n",
+                })
+                code, static = self.cli(project)
+                self.assertEqual(code, 0, static)
+                self.assertEqual(static['title'], 'Game')
+                self.assertEqual(Path(static['config_path']), project / 'settings.py')
+                result = self.actual(project,
+                    f"sys.path.insert(0, {str(ROOT)!r})\n"
+                    "from probe_window_config import _resolve_config_selection\n"
+                    "from project_runtime import import_config_selection, require_static_config_folder\n"
+                    f"selection = _resolve_config_selection({str(project)!r})\n"
+                    "require_static_config_folder(selection)\n"
+                    f"config, identity = import_config_selection({str(project)!r}, selection)\n"
+                    f"value = config['windows'][{key!r}]\n",
+                    "{'identity': identity, 'value': None if callable(value) else value, "
+                    "'callable': callable(value), 'calls': sys.modules['settings'].calls}")
+                self.assertEqual(result, {'identity': 'config', 'value': expected,
+                                          'callable': is_callback, 'calls': 0})
+
+    def test_launch_amendments_do_not_allow_other_or_indirect_config_changes(self):
+        amendments = (
+            "config['windows'][field] = '--later'",
+            "config['windows'].update({'launch_arguments': '--later', 'title': 'Other'})",
+            "config['windows'].update({'args': '--later', 'exe': 'other.exe'})",
+            "config['windows'].update({'launch_arguments': '--later', **extra})",
+            "config['windows'].update({'launch_arguments': '--later'}, title='Other')",
+            "config['windows'] = {'launch_arguments': '--later'}",
+            "config['config_folder'] = 'other'",
+            "config['onetime_tasks'] = []",
+            "config['windows']['launch_arguments'] = config['windows']['title'] = '--later'",
+            "config['windows']['launch_arguments'] = config['windows'].update({'title': 'Other'})",
+            "config['windows'].update({'launch_arguments': config.update({'config_folder': 'other'})})",
+            "config['windows']['launch_arguments'] = alter()",
+            "config['windows']['launch_arguments'] = lambda value=alter(): value",
+            "config['windows']['launch_arguments'] = (config := {'windows': {'title': 'Other'}})",
+        )
+        for amendment in amendments:
+            with self.subTest(amendment=amendment), make_tmp_tempdir("config-launch-unsafe-amendment") as tmp:
+                project = Path(tmp)
+                self.write(project, {
+                    "main.py": "from settings import config\n",
+                    "settings.py": "field = 'title'\nextra = {'title': 'Other'}\n"
+                                   "def alter():\n"
+                                   "    config['windows']['title'] = 'Other'\n"
+                                   "    return '--later'\n"
+                                   "config = {'windows': {'title': 'Game'}}\n" + amendment + "\n",
+                    "config.py": "config = {'windows': {'title': 'Wrong fallback'}}\n",
+                })
+                self.assert_resolution_error(project)
+
+    def test_launch_amendments_in_entrypoints_or_reexports_remain_rejected(self):
+        for location in ('main.py', 'config.py'):
+            for amendment in ("config['windows']['launch_arguments'] = '--later'\n",
+                              "config['windows'].update({'args': '--later'})\n"):
+                with self.subTest(location=location, amendment=amendment), make_tmp_tempdir("config-launch-wrapper") as tmp:
+                    project = Path(tmp)
+                    files = {"settings.py": "config = {'windows': {'title': 'Game'}}\n",
+                             "main.py": "from config import config\n",
+                             "config.py": "from settings import config\n"}
+                    files[location] += amendment
+                    self.write(project, files)
+                    self.assert_resolution_error(project)
+
     def test_namespace_parent_added_after_selection_is_rejected_before_execution(self):
         with make_tmp_tempdir("config-runtime-namespace") as tmp:
             project = Path(tmp)

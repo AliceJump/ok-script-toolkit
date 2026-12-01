@@ -30,8 +30,8 @@ sys.stderr.reconfigure(encoding="utf-8")
 
 # 需要从 config dict 中提取的窗口匹配相关字段
 # config["windows"] 下的键
-# args 是启动参数：插件自己拉起游戏时直接带上（框架 start_device() 没有 args 入口）
-WINDOWS_SUB_KEYS = ("exe", "title", "hwnd_class", "top_hwnd_class", "capture_method", "args")
+# launch_arguments 与框架一致；args 只兼容工具此前使用的字段。
+WINDOWS_SUB_KEYS = ("exe", "title", "hwnd_class", "top_hwnd_class", "capture_method", "launch_arguments", "args")
 
 # config["template_matching"] 下的键。
 # `coco_feature_json` 是 ok 框架加载的**运行时模板库**（ok/__init__.py 里
@@ -158,11 +158,50 @@ def _written_names(statement):
     return names
 
 
+def _launch_only_config_write(statement):
+    """Keep a declared config for exact launch-only writes with no eager calls."""
+    keys = ("launch_arguments", "args")
+
+    def windows(node):
+        return (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
+                and node.value.id == "config" and isinstance(node.slice, ast.Constant)
+                and node.slice.value == "windows")
+
+    def value_is_lazy(node):
+        if isinstance(node, ast.Name):
+            return node.id != "config"
+        if isinstance(node, ast.Lambda):
+            # Defaults execute when the callback is created; its body does not.
+            return all(value_is_lazy(value) for value in
+                       (*node.args.defaults, *(value for value in node.args.kw_defaults if value is not None)))
+        try:
+            ast.literal_eval(node)
+            return True
+        except (ValueError, TypeError, SyntaxError):
+            return False
+
+    if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+        target = statement.targets[0]
+        return (isinstance(target, ast.Subscript) and windows(target.value)
+                and isinstance(target.slice, ast.Constant) and target.slice.value in keys
+                and value_is_lazy(statement.value))
+    if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
+        call = statement.value
+        if (isinstance(call.func, ast.Attribute) and call.func.attr == "update"
+                and windows(call.func.value) and len(call.args) == 1 and not call.keywords
+                and isinstance(call.args[0], ast.Dict)):
+            return all(isinstance(key, ast.Constant) and key.value in keys and value_is_lazy(value)
+                       for key, value in zip(call.args[0].keys, call.args[0].values))
+    return False
+
+
 def _module_binding(tree, name):
     """Return the final unconditional binding, or an explicit unknown state."""
     binding = _STATIC_MISSING
     for statement in _module_statements(tree.body):
         previous = binding
+        if name == "config" and isinstance(binding, ast.Dict) and _launch_only_config_write(statement):
+            continue
         writes = _written_names(statement)
         if name in writes or "*" in writes:
             binding = _STATIC_UNKNOWN
