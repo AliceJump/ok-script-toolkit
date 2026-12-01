@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const Module = require('node:module');
+const { renderTemplateFixture } = require('./template-export-fixture');
 
 const originalLoad = Module._load;
 class CancellationError extends Error {}
@@ -73,14 +74,14 @@ async function fixture(callback) {
       { id: 2, image_id: 1, category_id: 2, bbox: [15, 8, 4, 3], area: 12, iscrowd: 0 }],
   };
   const write = () => fs.writeFileSync(sourceJson, JSON.stringify(data, null, 2));
-  const exporter = () => {
+  const exporter = (renderer = renderTemplateFixture) => {
     write();
-    const loaded = new TemplateAssetData(root);
+    const loaded = new TemplateAssetData(root, undefined, renderer);
     loaded.load();
     assert.deepEqual(loaded.readErrors, []);
     return loaded;
   };
-  const publish = (extra = {}) => exporter().saveToAssets(
+  const publish = (extra = {}) => exporter(extra.renderer).saveToAssets(
     extra.assets || assets, !!extra.enumFile, extra.enumFile, extra.progress, extra.token, undefined,
     extra.format || 'split', extra.expectedEnumRevision, extra.enumClassName, extra.beforeCommit);
   try { await callback({ root, source, assets, target, sourceJson, image, data, write, exporter, publish }); }
@@ -89,6 +90,7 @@ async function fixture(callback) {
 
 const tests = [];
 const test = (name, run) => tests.push({ name, run });
+const isPublishRename = (from, to) => [from, to].some(file => !String(file).split(path.sep).some(part => part.startsWith('.ok-toolkit-')));
 const isReadFlag = flags => flags === 'r' || (typeof flags === 'number' && (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR)) === 0);
 
 test('native filenames preserve labels and Python rounding; RGB crops and box_ output are exact', () => fixture(async f => {
@@ -449,7 +451,7 @@ test('hard-link capability is checked in every destination before any old output
       }
       return link(from, to);
     };
-    fs.renameSync = (...args) => { moved = true; return rename(...args); };
+    fs.renameSync = (...args) => { moved ||= isPublishRename(...args); return rename(...args); };
     try { await assert.rejects(f.publish({ enumFile }), /hard-link creation failed. Existing files were kept/); }
     finally { fs.linkSync = link; fs.renameSync = rename; }
     assert.equal(moved, false, 'probe all volumes before touching any prior output');
@@ -606,7 +608,7 @@ test('both formats keep a deep source snapshot when progress callbacks mutate an
     if (format === 'split') assert.deepEqual(fs.readdirSync(f.target).sort(), ['box_area_30x20_15_8.png', '保存 button_1920x1080_10_20_30x20_2_4.png']);
     else {
       const coco = JSON.parse(fs.readFileSync(path.join(f.assets, 'coco_annotations.json'), 'utf8'));
-      assert.deepEqual(coco.categories.map(row => row.name), f.data.categories.slice(0, 2).map(row => row.name));
+      assert.deepEqual(coco.categories.map(row => row.name), f.data.categories.map(row => row.name));
       assert(coco.annotations.every(annotation => coco.categories.some(category => category.id === annotation.category_id)));
     }
     const enumeration = fs.readFileSync(enumFile, 'utf8');
@@ -714,7 +716,7 @@ test('restoration probes use every actual original before any published output m
       }
       return link(from, to);
     };
-    fs.renameSync = (...args) => { moved = true; return rename(...args); };
+    fs.renameSync = (...args) => { moved ||= isPublishRename(...args); return rename(...args); };
     try { await assert.rejects(f.publish({ enumFile, format }), /hard-link creation failed. Existing files were kept/); }
     finally { fs.linkSync = link; fs.renameSync = rename; }
     assert(probedOriginal, 'an owned workspace probe cannot replace checking the actual original');
@@ -733,7 +735,7 @@ test('both formats call fresh validation after all staging and recheck cancellat
     let called = 0;
     let moved = false;
     const rename = fs.renameSync;
-    fs.renameSync = (...args) => { moved = true; return rename(...args); };
+    fs.renameSync = (...args) => { moved ||= isPublishRename(...args); return rename(...args); };
     const beforeCommit = async () => {
       called++;
       const stageParent = format === 'split' ? f.target : f.assets;
@@ -1146,7 +1148,7 @@ test('final validation runs after all preflight links hashes and prepared copies
       if (approved && !captured && isReadFlag(flags)) assert.fail(`full file read after final validation before capture: ${file}`);
       return open(file, flags, ...args);
     };
-    fs.renameSync = (...args) => { captured = true; return rename(...args); };
+    fs.renameSync = (...args) => { captured ||= isPublishRename(...args); return rename(...args); };
     try {
       await f.publish({ enumFile, format, beforeCommit: async () => {
         assert(probes > 0);
@@ -1283,61 +1285,59 @@ test('revision checks reject nonregular replacements with a typed enum conflict 
   assert(replaced && fs.lstatSync(file).isFIFO());
 }));
 
-test('Packed source failures before rendering, inline and in real workers preserve old output', async () => {
-  const pool = require('../out/assetPack');
-  for (const workers of [false, true]) for (const failure of ['crc', 'missing']) await fixture(async f => {
+test('Packed source and native staging failures preserve old output without a legacy fallback', async () => {
+  for (const timing of ['before', 'native']) for (const failure of ['crc', 'missing']) await fixture(async f => {
     await f.publish({ format: 'packed' });
     const enumFile = path.join(f.root, 'Labels.py');
     fs.writeFileSync(enumFile, 'approved enum');
     const before = snapshot(f.assets);
     const image = path.join(f.source, 'screen.png');
-    if (failure === 'missing') {
-      if (!workers) fs.unlinkSync(image);
-    } else {
-      const bytes = fs.readFileSync(image);
-      const marker = bytes.indexOf(Buffer.from('IDAT'));
-      assert(marker > 0); bytes[marker + 4] ^= 1;
-      fs.writeFileSync(image, bytes);
-    }
-    const renderViaPool = pool.renderPagesViaPool;
-    const renderInline = TemplateAssetData.prototype.renderPageInline;
-    let poolCalls = 0, inlineCalls = 0, workerError;
-    pool.renderPagesViaPool = async (...args) => {
-      poolCalls++;
-      assert(args[0].some(task => task.sources.some(source => source.imagePath === image)));
-      // Preflight must have accepted this source. Remove it only once the real
-      // worker task exists, before dispatch, to exercise the worker read failure.
-      if (failure === 'missing') {
-        assert(fs.existsSync(image));
-        fs.unlinkSync(image);
+    const damage = () => {
+      if (failure === 'missing') fs.unlinkSync(image);
+      else {
+        const bytes = fs.readFileSync(image);
+        const marker = bytes.indexOf(Buffer.from('IDAT'));
+        assert(marker > 0); bytes[marker + 4] ^= 1;
+        fs.writeFileSync(image, bytes);
       }
-      try { return await renderViaPool(...args); }
-      catch (error) { workerError = error; throw error; }
     };
-    TemplateAssetData.prototype.renderPageInline = function (...args) {
-      inlineCalls++;
-      return renderInline.apply(this, args);
+    if (timing === 'before') damage();
+    let nativeCalls = 0;
+    const renderer = async request => {
+      nativeCalls++;
+      if (timing === 'native') damage();
+      await renderTemplateFixture(request);
     };
-    if (workers) pool.initAssetPackPool(path.resolve(__dirname, '..'), 2);
-    try { await assert.rejects(f.publish({ format: 'packed', enumFile }), error => /Could not read template source image/.test(error.message) && error.message.includes('screen.png')); }
-    finally {
-      pool.disposeAssetPackPool();
-      pool.renderPagesViaPool = renderViaPool;
-      TemplateAssetData.prototype.renderPageInline = renderInline;
-    }
-    if (workers) {
-      assert.equal(poolCalls, 1, `${failure}: the export must submit a real worker task`);
-      assert(workerError instanceof pool.AssetPackSourceReadError,
-        `${failure}: failure must come from the worker's skipped-source reply, not a startup failure and inline fallback`);
-      assert.deepEqual(workerError.files, ['screen.png']);
-      assert.equal(inlineCalls, 0, `${failure}: a worker source error must not be retried inline`);
-    } else {
-      assert.equal(poolCalls, 0);
-      assert.equal(inlineCalls, failure === 'missing' ? 0 : 1,
-        'missing input is rejected by preflight; corrupt input reaches inline decoding');
-    }
+    await assert.rejects(f.publish({ format: 'packed', enumFile, renderer }));
+    assert.equal(nativeCalls, timing === 'before' && failure === 'missing' ? 0 : 1);
     assert.deepEqual(snapshot(f.assets), before);
     assert.equal(fs.readFileSync(enumFile, 'utf8'), 'approved enum');
+  });
+});
+
+test('Split publishes exact native bytes and rejects invalid native file sets and geometry', async () => {
+  for (const fault of ['none', 'extra-file', 'dimensions']) await fixture(async f => {
+    await f.publish();
+    const before = snapshot(f.assets);
+    let expected;
+    const renderer = async request => {
+      await renderTemplateFixture(request);
+      const name = '保存 button_1920x1080_10_20_30x20_2_4.png';
+      const output = path.join(request.outputDirectory, name);
+      const crop = decodeRgba(fs.readFileSync(output));
+      const { PNG } = require('pngjs');
+      expected = PNG.sync.write({ width: crop.width, height: crop.height, data: crop.rgba }, { colorType: 2, inputColorType: 6, deflateLevel: 9 });
+      fs.writeFileSync(output, expected);
+      if (fault === 'extra-file') fs.writeFileSync(path.join(request.outputDirectory, 'extra.txt'), 'invalid extra output');
+      if (fault === 'dimensions') fs.writeFileSync(output, encodePngRgb(1, 1, Buffer.from([1, 2, 3, 255])));
+    };
+    if (fault === 'none') {
+      await f.publish({ renderer });
+      assert.deepEqual(fs.readFileSync(path.join(f.target, '保存 button_1920x1080_10_20_30x20_2_4.png')), expected);
+    } else {
+      await assert.rejects(f.publish({ renderer }));
+      assert.deepEqual(snapshot(f.assets), before);
+    }
   });
 });
 

@@ -313,5 +313,7 @@
   "Enter a non-empty window title pattern.": "Enter a non-empty window title pattern.",
   "For example: EndField|Unity": "For example: EndField|Unity",
   "Restart the executor to use the updated configuration module.": "Restart the executor to use the updated configuration module.",
-  "Refresh the task list before starting the executor.": "Refresh the task list before starting the executor."
+  "Refresh the task list before starting the executor.": "Refresh the task list before starting the executor.",
+  "Framework template export timed out. Existing output was kept.": "Framework template export timed out. Existing output was kept.",
+  "Framework template export failed: {error}": "Framework template export failed: {error}"
 }

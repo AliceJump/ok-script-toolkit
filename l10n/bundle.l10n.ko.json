@@ -313,5 +313,7 @@
   "Enter a non-empty window title pattern.": "비어 있지 않은 창 제목 패턴을 입력하세요.",
   "For example: EndField|Unity": "예: EndField|Unity",
   "Restart the executor to use the updated configuration module.": "업데이트된 구성 모듈을 사용하려면 실행기를 다시 시작하세요.",
-  "Refresh the task list before starting the executor.": "실행기를 시작하기 전에 작업 목록을 새로 고치세요."
+  "Refresh the task list before starting the executor.": "실행기를 시작하기 전에 작업 목록을 새로 고치세요.",
+  "Framework template export timed out. Existing output was kept.": "프레임워크 템플릿 내보내기 시간이 초과되었습니다. 기존 출력은 유지되었습니다.",
+  "Framework template export failed: {error}": "프레임워크 템플릿 내보내기에 실패했습니다: {error}"
 }

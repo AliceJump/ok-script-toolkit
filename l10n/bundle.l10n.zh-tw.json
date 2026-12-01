@@ -313,5 +313,7 @@
   "Enter a non-empty window title pattern.": "請輸入非空白的視窗標題正規表示式。",
   "For example: EndField|Unity": "例如：EndField|Unity",
   "Restart the executor to use the updated configuration module.": "設定模組已更新，請重新啟動執行器後再啟用或執行任務。",
-  "Refresh the task list before starting the executor.": "請先重新整理任務清單，再啟動執行器。"
+  "Refresh the task list before starting the executor.": "請先重新整理任務清單，再啟動執行器。",
+  "Framework template export timed out. Existing output was kept.": "框架範本匯出逾時，已保留原有輸出。",
+  "Framework template export failed: {error}": "框架範本匯出失敗：{error}"
 }

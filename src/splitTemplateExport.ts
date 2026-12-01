@@ -1,11 +1,13 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { createHash } from 'crypto';
 import type { CocoData } from './cocoAnnotationData';
 import { decodeRgba, encodePngRgb } from './pngCrop';
 import { tr } from './localization';
 import { parseSplitTemplateFilename, roundTemplateCoordinate, splitTemplateFilenameKey } from './splitTemplateFormat';
 import { enumRevisionChanged, readTemplateFileRevision, requireEnumRevision, requireTemplateFileMetadata, TemplateFileRevision, TEMPLATE_FILE_READ_FLAGS } from './templateFileRevision';
 import { requireUnorientedSplitImage } from './imageDecode';
+import { FrameworkTemplateRenderer, renderFrameworkTemplates } from './frameworkTemplateExport';
 import { commitTemplateFile, discardPreparedTemplateFile, prepareTemplateFileMove, prepareTemplateFileWorkspace, probeTemplateFileRestoration, rollbackTemplateFile, TemplateExportRolledBackError, TemplateFileMove, TemplateRollbackCapture, verifyTemplateBackups } from './templateFileTransaction';
 
 export class SplitTemplateExportCancelledError extends Error {}
@@ -13,6 +15,8 @@ export class SplitTemplateExportCancelledError extends Error {}
 interface SplitTemplateExportOptions {
   data: CocoData;
   sourceDirectory: string;
+  projectRoot: string;
+  renderTemplates?: FrameworkTemplateRenderer;
   targetDirectory: string;
   enumFile?: string;
   expectedEnumRevision?: TemplateFileRevision;
@@ -78,7 +82,7 @@ function readSourceImage(source: string, resolved: string, expected: fs.BigIntSt
 
 /** Stage every crop and the optional enum before replacing any existing published file. */
 export async function exportSplitTemplates(options: SplitTemplateExportOptions): Promise<void> {
-  const { data, sourceDirectory, targetDirectory: requestedDirectory, enumFile: requestedEnum, expectedEnumRevision, writeEnum, onProgress, isCancelled, beforeCommit } = options;
+  const { data, sourceDirectory, projectRoot, renderTemplates = renderFrameworkTemplates, targetDirectory: requestedDirectory, enumFile: requestedEnum, expectedEnumRevision, writeEnum, onProgress, isCancelled, beforeCommit } = options;
   // Keep staging and cleanup anchored even if a requested alias is redirected while rendering.
   const targetDirectory = physicalPath(requestedDirectory);
   const enumFile = requestedEnum ? physicalPath(requestedEnum) : undefined;
@@ -125,12 +129,15 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
   fs.mkdirSync(targetDirectory, { recursive: true });
   const stagingRoot = fs.mkdtempSync(path.join(targetDirectory, '.ok-toolkit-split-'));
   const stagedDirectory = path.join(stagingRoot, 'new');
+  const validationDirectory = path.join(stagingRoot, 'validation');
   let enumStagingRoot: string | undefined;
   let preserveStaging = false;
   const workspaces = new Map<string, string>();
   const moves: TemplateFileMove[] = [];
   try {
     fs.mkdirSync(stagedDirectory);
+    fs.mkdirSync(validationDirectory);
+    const sourceHashes: Record<string, string> = {};
     const seen = new Map<string, { filename: string; width: number; height: number }>();
     const filenames = new Set<string>();
     let completed = 0;
@@ -143,6 +150,8 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
       } catch {
         throw new Error(tr('Could not read template source image: {file}', { file: path.basename(source) }));
       }
+      const digest = createHash('sha256').update(bytes).digest('hex');
+      for (const annotation of annotations) sourceHashes[String(annotation.image_id)] = digest;
       requireUnorientedSplitImage(bytes);
       try { decoded = decodeRgba(bytes); }
       catch { throw new Error(tr('Could not read template source image: {file}', { file: path.basename(source) })); }
@@ -173,7 +182,7 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
         const previous = seen.get(name);
         if (previous) {
           if (previous.filename !== filename || previous.width !== width || previous.height !== height
-            || !decodeRgba(fs.readFileSync(path.join(stagedDirectory, filename))).rgba.equals(pixels)) {
+            || !decodeRgba(fs.readFileSync(path.join(validationDirectory, filename))).rgba.equals(pixels)) {
             throw new Error(tr('Multiple different split templates use the same name: {name}', { name }));
           }
         } else {
@@ -187,9 +196,29 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
           }
           filenames.add(folded);
           seen.set(name, { filename, width, height });
-          fs.writeFileSync(path.join(stagedDirectory, filename), encodePngRgb(width, height, pixels));
+          fs.writeFileSync(path.join(validationDirectory, filename), encodePngRgb(width, height, pixels));
         }
         onProgress?.(++completed, data.annotations.length);
+      }
+    }
+
+    // The native exporter supplies the bytes that will be published. Local crops above
+    // validate source identity, geometry, and duplicates; they are never published.
+    await renderTemplates({ format: 'split', sourceDirectory, outputDirectory: stagedDirectory,
+      data, sourceHashes }, { projectRoot, isCancelled });
+    cancelled();
+    const expectedFiles = [...seen.values()].map(entry => entry.filename).sort();
+    const generatedFiles = fs.readdirSync(stagedDirectory).sort();
+    if (generatedFiles.length !== expectedFiles.length || generatedFiles.some((file, index) => file !== expectedFiles[index])) {
+      throw new Error(tr('The annotation source is invalid. Fix the source file before saving or exporting.'));
+    }
+    for (const expected of seen.values()) {
+      const file = path.join(stagedDirectory, expected.filename);
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.isSymbolicLink()) throw outputChanged();
+      const generated = decodeRgba(fs.readFileSync(file));
+      if (generated.width !== expected.width || generated.height !== expected.height) {
+        throw new Error(tr('Invalid split template geometry: {name}', { name: expected.filename }));
       }
     }
 

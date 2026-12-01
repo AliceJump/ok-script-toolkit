@@ -2,6 +2,14 @@
 
 Publish **Template** resources from the annotation manager, choose a format, then select `assets` or `ok_tasks/assets` and an enum path. Original screenshots and `coco_annotations.json` in the authoring directory remain the editable source; publishing produces runtime assets.
 
+## Native export and the project environment
+
+Both VS Code and JetBrains run the native ok-script exporter with the selected project's Python interpreter: `generate_templates` for Split and `compress_copy_coco` for Packed COCO. The framework installed in that environment determines PNG RGB encoding, compression and text metadata, as well as Packed COCO identifiers, page assignments and JSON formatting. The toolkit retains source validation, original-image navigation, custom enums and publishing transactions. The native exporter writes only to a private staging directory, which is validated before publication.
+
+The project interpreter must be able to import ok-script and its image dependencies and provide the selected export function. An unavailable interpreter, dependency or function produces an error and leaves existing published files intact; export does not fall back to another PNG encoder. Export does not start the game or task executor, or import the project's configuration module.
+
+With the same framework, Python image dependencies and source annotations, the toolkit and framework use the same export implementation. The first native export of resources made by an older toolkit may change files once because of missing PNG metadata, different compression, old Packed identifiers or JSON formatting. Subsequent exports are stable with unchanged inputs and environment; review output differences after upgrading the framework or dependencies such as Pillow. Packed export passes the existing output COCO to the native generator so that it can retain valid page assignments.
+
 ## Split templates
 
 The native generator uses default `cv2.imread` flags, which apply JPEG EXIF orientation. To avoid silently cropping different coordinates, both IDEs currently reject JPEG orientations 2–8 for Split export and Split original-image navigation. Rotate and save the source as PNG, then check its annotations before exporting. Ordinary PNGs and JPEGs without an EXIF transform remain supported.
