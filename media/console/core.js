@@ -7,6 +7,9 @@
     schemas: {},
     taskConfigs: {},
     currentTasks: [],
+    configSource: undefined,
+    configIdentity: undefined,
+    configWriteSequence: 0,
     // UI 折叠状态（落盘于插件项目存储，重开面板复用）：键 -> 值
     uiState: {},
     // 常驻执行器会话：整个项目只有一个进程，连接一次后按启用集合轮询触发任务

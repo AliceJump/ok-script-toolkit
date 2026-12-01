@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""连接游戏窗口：按项目 windows 配置搜索窗口，并写入 configs/devices.json 的
+"""连接游戏窗口：按项目 windows 配置搜索窗口，并写入 <config_folder>/devices.json 的
 selected_exe / selected_hwnd / pc_full_path（DeviceManager 启动时原生优先选中该窗口，
 见 hwnd_window.py 的 find_hwnd(selected_hwnd=...)；窗口失效时自动回退普通搜索）。
 
@@ -16,17 +16,23 @@ execute()，无参回调只在实际启动前求值。仅新字段缺省时兼�
 
 用法:
     python connect_game.py <project_dir>               # 连接（未运行则自动启动）
-    python connect_game.py <project_dir> --disconnect  # 断开（清除选中）
+    python connect_game.py <project_dir> --disconnect --devices-folder <connected_folder>
+    python connect_game.py <project_dir> --disconnect --legacy-devices  # 已识别的旧宿主记录
 
 输出(最后一行 JSON):
-    {"ok": true, "hwnd": N, "pid": N, "title": "...", "exe": "...", "windows": N, "started": bool}
+    {"ok": true, "hwnd": N, "pid": N, "title": "...", "exe": "...", "windows": N, "started": bool, "devices_folder": "..."}
     {"ok": true, "disconnected": true}
     {"ok": false, "error": "..."}
 """
+import errno
 import json
 import os
+import re
 import sys
 import time
+import tokenize
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 sys.stdout.reconfigure(encoding="utf-8")
 sys.stderr.reconfigure(encoding="utf-8")
@@ -52,14 +58,25 @@ def _plain(value):
     return value
 
 
-def _launch_arguments(project_dir, config_path):
+def _compile_title(win: dict):
+    """还原 windows.title：若原配置为 re.compile(...)，恢复为正则对象供 find_hwnd 匹配。"""
+    if win.get("title_resolved") is False:
+        raise ValueError("WINDOW_TITLE_UNRESOLVED")
+    raw_title = win.get("title") if isinstance(win.get("title"), str) else None
+    if raw_title is not None and bool(win.get("title_is_regex")):
+        return re.compile(raw_title, int(win.get("title_regex_flags") or 0))
+    return raw_title
+
+
+def _launch_arguments(project_dir, selection):
     """读取真实启动参数；确定的字面量不导入项目，其余仅在实际启动前求值。"""
     import ast
-    import importlib
     import tokenize
 
     from probe_window_config import _find_config_dict, _static_dict_item, _STATIC_MISSING
+    from project_runtime import import_config_selection
 
+    config_path = selection.source_path
     with tokenize.open(config_path) as stream:
         tree = ast.parse(stream.read(), filename=config_path)
     config_dict = _find_config_dict(tree)
@@ -79,18 +96,9 @@ def _launch_arguments(project_dir, config_path):
     try:
         value = ast.literal_eval(node)
     except (ValueError, TypeError):
-        # 使用项目真实模块名以保留相对导入、模块单例和回调的全局变量。
-        relative = os.path.relpath(config_path, project_dir)
-        parts = os.path.splitext(relative)[0].split(os.sep)
-        if parts[-1] == "__init__":
-            parts.pop()
-        if not parts or any(not part.isidentifier() for part in parts):
-            raise ValueError("WINDOWS_LAUNCH_CONFIG_MODULE_INVALID")
-        module = importlib.import_module(".".join(parts))
-        module_path = getattr(module, "__file__", None)
-        if not module_path or os.path.normcase(os.path.realpath(module_path)) != os.path.normcase(os.path.realpath(config_path)):
-            raise ValueError("WINDOWS_LAUNCH_CONFIG_SOURCE_MISMATCH")
-        windows = module.config.get("windows") or {}
+        # 同一选择链按真实运行入口导入，并直接编译已验证源码，避免旧 pyc 或绕过 wrapper。
+        config, _ = import_config_selection(project_dir, selection)
+        windows = config.get("windows") or {}
         legacy = "launch_arguments" not in windows
         value = windows.get("args" if legacy else "launch_arguments")
 
@@ -110,7 +118,7 @@ def _extract_start_timeout(config_path):
     if not config_path:
         return 0
     try:
-        with open(config_path, encoding="utf-8") as f:
+        with tokenize.open(config_path) as f:
             tree = ast.parse(f.read(), filename=config_path)
     except (OSError, SyntaxError):
         return 0
@@ -124,9 +132,45 @@ def _extract_start_timeout(config_path):
     return 0
 
 
-def _emit_error(message):
-    print(json.dumps({"ok": False, "error": message}, ensure_ascii=False))
+def _emit_error(message, error_code=None):
+    result = {"ok": False, "error": message}
+    if error_code:
+        result["error_code"] = error_code
+    print(json.dumps(result, ensure_ascii=False))
     sys.exit(1)
+
+
+def _saved_devices_folder(arguments):
+    if "--devices-folder" not in arguments:
+        return None
+    index = arguments.index("--devices-folder") + 1
+    if index >= len(arguments) or not os.path.isabs(arguments[index]):
+        raise ValueError("devices_folder must be an absolute path from a successful connection")
+    return os.path.normpath(arguments[index])
+
+
+def _validated_devices_folder(folder):
+    """Never let Config's directory helper replace a user file with a directory."""
+    candidate = os.fspath(folder)
+    current = candidate
+    while not os.path.lexists(current):
+        parent = os.path.dirname(current)
+        if not parent or parent == current:
+            break
+        current = parent
+    if os.path.lexists(current) and not os.path.isdir(current):
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), current)
+    return os.path.realpath(candidate)
+
+
+def _disconnect(devices_folder):
+    from ok.util.config import Config
+
+    devices = Config("devices", DEVICES_DEFAULTS, folder=_validated_devices_folder(devices_folder))
+    devices["selected_hwnd"] = 0
+    devices["selected_exe"] = ""
+    devices.save_file()
+    print(json.dumps({"ok": True, "disconnected": True}, ensure_ascii=False))
 
 
 def main():
@@ -135,43 +179,64 @@ def main():
     project_dir = os.path.abspath(sys.argv[1])
     disconnect = "--disconnect" in sys.argv[2:]
 
+    # 旧发布版始终写 configs；只有宿主确认是旧连接记录才使用该迁移路径。
+    # 未提供连接来源的调用不能用当前 config_folder 推断历史写入位置。
+    devices_folder = _saved_devices_folder(sys.argv[2:]) if disconnect else None
+    if disconnect:
+        if devices_folder is None:
+            if "--legacy-devices" not in sys.argv[2:]:
+                raise ValueError("no saved devices_folder or recognized legacy connection; device selection was not cleared")
+            devices_folder = os.path.join(project_dir, "configs")
+    else:
+        # 在把项目放进 sys.path 前导入工具自身的解析器。
+        from project_runtime import detect_config_folder, require_static_config_folder
+        from probe_window_config import (
+            _config_path_to_module,
+            _extract_config_dict_keys,
+            _resolve_config_selection,
+        )
+
+        selection = _resolve_config_selection(project_dir)
+        require_static_config_folder(selection)
+        config_path = selection.source_path if selection else None
+        config_module = _config_path_to_module(project_dir, selection.runtime_path) if selection else None
+        config_folder = detect_config_folder(project_dir, config_module, config_path=config_path)
+        devices_folder = config_folder if os.path.isabs(config_folder) else os.path.join(project_dir, config_folder)
+
+    devices_folder = _validated_devices_folder(devices_folder)
+
     sys.path.insert(0, project_dir)
     os.chdir(project_dir)
+    if disconnect:
+        _disconnect(devices_folder)
+        return
 
-    # 项目窗口匹配配置（AST 解析 config.py，不导入项目代码）
-    from probe_window_config import _extract_config_dict_keys, _resolve_config_path
-
-    config_path = _resolve_config_path(project_dir)
     win = _extract_config_dict_keys(config_path) if config_path else {}
     exe = win.get("exe")
     if isinstance(exe, str):
         exe = [exe]
     exe_names = [e for e in (exe or []) if _plain(e)]
-    title = _plain(win.get("title")) if isinstance(win.get("title"), str) else None
+    try:
+        title = _compile_title(win)
+    except (ValueError, re.error) as exc:
+        _emit_error(str(exc))
     hwnd_class = _plain(win.get("hwnd_class")) if isinstance(win.get("hwnd_class"), str) else None
     top_hwnd_class = _plain(win.get("top_hwnd_class")) if isinstance(win.get("top_hwnd_class"), str) else None
 
     from ok.util.config import Config
 
-    devices = Config("devices", DEVICES_DEFAULTS, folder=os.path.join(project_dir, "configs"))
-
-    if disconnect:
-        devices["selected_hwnd"] = 0
-        devices["selected_exe"] = ""
-        devices.save_file()
-        print(json.dumps({"ok": True, "disconnected": True}, ensure_ascii=False))
-        return
+    devices = Config("devices", DEVICES_DEFAULTS, folder=devices_folder)
 
     from ok.util.window import find_hwnd
 
     def search():
         return find_hwnd(
-            title, exe_names or None, 0, 0,
+            title, exe_names or ([] if hwnd_class and title is None else None), 0, 0,
             class_name=hwnd_class, top_hwnd_class=top_hwnd_class,
         )
 
-    if not exe_names and not title:
-        _emit_error("config.py 的 windows 配置中缺少可用的 exe/title，无法定位游戏窗口")
+    if not exe_names and not title and not hwnd_class:
+        _emit_error("config.py 的 windows 配置中缺少可用的 exe/title/hwnd_class，无法定位游戏窗口")
 
     name, hwnd, exe_full_path, _rx, _ry, _rw, _rh, hwnds = search()
     started = False
@@ -183,13 +248,13 @@ def main():
 
         exe_path = devices.get("pc_full_path")
         if not exe_path or str(exe_path).lower() == "none" or not os.path.isfile(str(exe_path)):
-            _emit_error("游戏未运行，且没有可用的游戏路径（configs/devices.json 的 pc_full_path）。"
+            _emit_error(f"游戏未运行，且没有可用的游戏路径（{config_folder}/devices.json 的 pc_full_path）。"
                         "请先手动运行一次游戏并连接，或在该文件中填写游戏完整路径。")
         # 项目资源助手按 argv[0] 定位文件；导入和回调都必须看到项目入口。
         saved_argv = sys.argv
         try:
             sys.argv = [os.path.join(project_dir, "main.py")]
-            launch_args = _launch_arguments(project_dir, config_path)
+            launch_args = _launch_arguments(project_dir, selection)
         finally:
             sys.argv = saved_argv
         if not execute(str(exe_path), arguments=launch_args,
@@ -232,6 +297,7 @@ def main():
         "exe": exe_full_path or "",
         "windows": len(hwnds),
         "started": started,
+        "devices_folder": devices_folder,
     }, ensure_ascii=False))
 
 
@@ -241,5 +307,4 @@ if __name__ == "__main__":
     except SystemExit:
         raise
     except Exception as e:
-        print(json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"}, ensure_ascii=False))
-        sys.exit(1)
+        _emit_error(f"{type(e).__name__}: {e}", getattr(e, "error_code", None))

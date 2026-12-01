@@ -120,8 +120,7 @@ function createQuickPick() {
     _buttonHandler: null, _hideHandler: null, shown: false, disposed: false,
     onDidTriggerItemButton(cb) { qp._buttonHandler = cb; },
     onDidHide(cb) { qp._hideHandler = cb; },
-    show() { qp.shown = true; },
-    dispose() { qp.disposed = true; },
+    show() { qp.shown = true; },\r\n    dispose() { qp.disposed = true; },
   };
   quickPicks.push(qp);
   return qp;
@@ -247,9 +246,6 @@ async function main() {
   }
 
   // ── 2. overridden 必须由 layer 推出 ────────────────────────────────
-  //
-  // 若改成"再比一次值"来推断，就会出现「来源写着我的设置、却没有恢复按钮」
-  // （或反之）这类自相矛盾的界面。这条不变量是刻意钉住的。
   console.log('\noverridden 与 layer 永远一致');
   {
     writeConvention({ templates: { directory: 'proj_tpl' } });
@@ -271,9 +267,6 @@ async function main() {
   }
 
   // ── 3. 「恢复为项目约定」 ───────────────────────────────────────────
-  //
-  // 无差别地往三级都写 undefined，会在设置文件里留下空条目；
-  // 而只清一级则会留下仍然生效的覆盖 —— 用户点了"恢复"却发现没变，是最糟的反馈。
   console.log('\n恢复：只清有值的层级，然后重读');
   {
     const TARGETS = vscode.ConfigurationTarget;
@@ -343,10 +336,6 @@ async function main() {
   }
 
   // ── 5. 后来接入的三组（i18n / characters / effects）────────────────
-  //
-  // 这三组此前是硬编码常量，接进取值链后每一行都多了一个"项目声明"的来源。
-  // 面板是用户唯一能看见来源的地方，所以这里按**用户看到的字符串**断言，
-  // 而不只是断言纯对象（纯对象那层在 test_project_config.js 里已经钉过）。
   console.log('\n新接入的三组在登记表里可溯源');
   {
     writeConvention({
@@ -399,7 +388,6 @@ async function main() {
       '项目文件里没声明的那几项仍然标注为「内置默认」（不能整组都报成项目约定）',
     );
 
-    // 个人覆盖：只动一项，其余行不受影响；被覆盖时项目声明仍然可见
     vscode.__test.setOverride('poDirectory', 'global', 'my_po');
     const rows2 = conv.conventionSources();
     const po2 = rowOf(rows2, 'poDirectory');
@@ -407,7 +395,6 @@ async function main() {
     check(po2.declared === 'i18n', '被覆盖时仍然展示项目声明 —— 否则用户看不到团队改了什么');
     check(rowOf(rows2, 'langDirectory').layer === 'project', '只覆盖一项时同组其它行不受影响');
 
-    // 项目文件缺席：`characterProjectPath` 的兜底是**空串**，面板必须给一句人话
     writeConvention(undefined);
     vscode.__test.reset();
     const bare = rowOf(conv.conventionSources(), 'characterProjectPath');
@@ -420,11 +407,6 @@ async function main() {
   }
 
   // ── 5.5 labelEnum.path / labelEnum.name 也进了登记表 ────────────────
-  //
-  // 这两项此前**没有**个人偏好层（`path` 的"上次保存"藏在 `globalState` 里，
-  // 界面上看不见、还跨项目串味；`name` 完全没有）。升级成正式 IDE 设置之后，
-  // 它们必须和其它设置一样可溯源、可恢复 —— 否则用户改过类名之后
-  // **看不到团队声明、也回不去**，而这一项改错会让整个项目 import 失败。
   console.log('\n枚举路径与类名也可溯源');
   {
     writeConvention({ labelEnum: { path: 'src/data/feature_list', name: 'FeatureList' } });
@@ -437,7 +419,6 @@ async function main() {
     check(pathRow.layer === 'project' && pathRow.declared === 'src/data/feature_list.py', '声明值与生效值走同一套归一化');
     check(nameRow.effective === 'FeatureList' && nameRow.layer === 'project', '类名行按项目声明取值');
 
-    // 个人覆盖（必须写到 workspaceFolder 级别，因为枚举路径/类名带 scope 读取）
     vscode.__test.setOverride('labelEnumPath', 'workspaceFolder', 'mine/x.py');
     vscode.__test.setOverride('labelEnumName', 'workspaceFolder', 'MyEnum');
     const rows2 = conv.conventionSources();
@@ -449,12 +430,10 @@ async function main() {
     check(name2.declared === 'FeatureList', '类名同理 —— 这一项被覆盖后尤其危险，必须能看见原值');
     check(path2.overridden === true && name2.overridden === true, '两项都提供「恢复为项目约定」');
 
-    // 空字符串覆盖 = "没设置"，不是"钉死为空"
     vscode.__test.setOverride('labelEnumPath', 'workspaceFolder', '   ');
     const path3 = rowOf(conv.conventionSources(), 'labelEnumPath');
     check(path3.layer === 'project', '个人偏好写成空白 = 回到项目约定（与 aliases 的空数组同一条规则）');
 
-    // 都没声明 → 兜底层要能读懂
     writeConvention(undefined);
     vscode.__test.reset();
     const bare = conv.conventionSources();
@@ -471,11 +450,41 @@ async function main() {
     );
   }
 
+  // ── 5.6 position.jsonPath / position.pythonDirectory 也进了登记表 ───
+  console.log('\nPosition 发布路径也可溯源');
+  {
+    writeConvention({
+      position: { jsonPath: './custom/positions.json', pythonDirectory: '.\\custom\\scene\\' },
+    });
+    vscode.__test.reset();
+    const rows = conv.conventionSources();
+    const jsonRow = rowOf(rows, 'positionJsonPath');
+    const pyRow = rowOf(rows, 'positionPythonDirectory');
+
+    check(rows.length === 16, `甲型全部 16 项均已收录进溯源登记表（实际 ${rows.length} 项）`);
+    check(jsonRow.effective === 'custom/positions.json' && jsonRow.layer === 'project', 'Position JSON 路径走项目约定并归一化');
+    check(pyRow.effective === 'custom/scene' && pyRow.layer === 'project', 'Position Python 目录走项目约定并归一化');
+
+    vscode.__test.setOverride('positionJsonPath', 'workspaceFolder', 'mine/pos.json');
+    vscode.__test.setOverride('positionPythonDirectory', 'workspaceFolder', 'mine/scene');
+    const rows2 = conv.conventionSources();
+    const json2 = rowOf(rows2, 'positionJsonPath');
+    const py2 = rowOf(rows2, 'positionPythonDirectory');
+    check(json2.effective === 'mine/pos.json' && json2.layer === 'personal', 'Position JSON 个人偏好压过项目声明');
+    check(py2.effective === 'mine/scene' && py2.layer === 'personal', 'Position Python 目录个人偏好压过项目声明');
+    check(json2.declared === 'custom/positions.json' && py2.declared === 'custom/scene', '被覆盖时仍保留项目声明值');
+
+    vscode.__test.setOverride('positionJsonPath', 'workspaceFolder', '   ');
+    check(rowOf(conv.conventionSources(), 'positionJsonPath').layer === 'project', '空白覆盖自动回退项目约定');
+
+    writeConvention(undefined);
+    vscode.__test.reset();
+    const barePos = conv.conventionSources();
+    check(rowOf(barePos, 'positionJsonPath').effective === 'src/scene/positions.json', 'Position JSON 内置默认正确');
+    check(rowOf(barePos, 'positionPythonDirectory').effective === 'src/scene', 'Position Python 目录内置默认正确');
+  }
+
   // ── 6. 登记表与 package.json 一致 ──────────────────────────────────
-  //
-  // 溯源视图的 settingId 是自己拼的（`okScriptToolkit.${key}`）。
-  // 拼错键名不会报错，只会让"恢复"静默失效（update 一个不存在的键），
-  // 所以这里对着 package.json 逐个核对。
   console.log('\n登记表与 package.json 一致');
   {
     writeConvention({ templates: { directory: 'proj_tpl' } });
@@ -496,23 +505,13 @@ async function main() {
   }
 
   // ── 6.5 登记表必须覆盖每一个「有个人偏好层」的设置 ────────────────
-  //
-  // 上面那组是"登记表里的键都合法"，这一组是**反方向**：`projectConfig.ts` 里每一个
-  // 传给 `ideSetting('x')` 的键，都必须在登记表里出现。
-  //
-  // 漏一行的后果：那一项**有**个人偏好层、能被用户覆盖，却**无法溯源、也无法一键恢复**
-  // —— 用户改了之后再也看不到团队声明、也回不去。这正是溯源面板存在的理由（§3）。
-  //
-  // 反向不成立（登记表可以有 ideSetting 之外的键）：`featureAliases` 另有一套
-  // "上次保存"机制（`globalState`），它的个人偏好不走 `ideSetting` 的字面量调用。
   console.log('\n登记表覆盖所有走 ideSetting 的设置');
   {
     const readSrc = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf-8');
 
-    // 只看**字面量**调用：登记表内部是用登记表里的 key 动态调 `ideSetting(args.key)`，
-    // 那是"消费方"，不是"声明方"。
+    // 同时捕获单参 ideSetting('key') 与带 scope 的双参 ideSetting('key', scope) 字面量调用
     const ideSettingKeys = new Set(
-      [...readSrc('src/projectConfig.ts').matchAll(/ideSetting<[^>]*>\(\s*'([^']+)'\s*\)/g)]
+      [...readSrc('src/projectConfig.ts').matchAll(/ideSetting<[^>]*>\(\s*'([^']+)'(?:\s*,[^)]*)?\)/g)]
         .map((m) => m[1]),
     );
     const registryKeys = new Set(
@@ -520,11 +519,10 @@ async function main() {
     );
 
     check(
-      ideSettingKeys.size >= 5,
-      `扫到了 ${ideSettingKeys.size} 个 ideSetting 字面量键 —— **不能让扫描静默扫空**，` +
-        '空集包含于任何集合，断言会恒真',
+      ideSettingKeys.size >= 15,
+      `扫到了 ${ideSettingKeys.size} 个 ideSetting 字面量键（含带 scope 的双参调用）—— **不能让扫描静默漏检**`,
     );
-    check(registryKeys.size >= 5, `扫到了 ${registryKeys.size} 个登记表键 —— 同上`);
+    check(registryKeys.size >= 16, `扫到了 ${registryKeys.size} 个登记表键 —— 同上`);
 
     const missing = [...ideSettingKeys].filter((k) => !registryKeys.has(k));
     check(
@@ -534,8 +532,6 @@ async function main() {
         : `**这些设置没有登记表行**：${missing.join(', ')} —— 它们的个人偏好层无法溯源、也无法恢复`,
     );
 
-    // 对照：把登记表里的**一个 ideSetting 键**抽掉，上面那条断言必须变红。
-    // 刻意挑一个 `ideSettingKeys` 里的键 —— 挑 `featureAliases`（不在那个集合里）会让对照恒真。
     const victim = [...ideSettingKeys][0];
     check(registryKeys.has(victim), `前置：${victim} 确实在登记表里（否则对照没意义）`);
     const afterDrop = new Set([...registryKeys].filter((x) => x !== victim));
@@ -547,8 +543,6 @@ async function main() {
   }
 
   // ── 7. 破坏性对照 ──────────────────────────────────────────────────
-  //
-  // 就地改造编译产物再求值。若对照跑出来的结果与期望相同，说明对应断言没在约束任何东西。
   console.log('\n破坏性对照');
   {
     const source = fs.readFileSync(path.join(root, 'out', 'conventionSources.js'), 'utf-8');
@@ -562,7 +556,6 @@ async function main() {
 
     writeConvention({ templates: { directory: 'proj_tpl' } });
 
-    // 对照一：overridden 恒为 false（= 界面永远不给恢复按钮）
     const noFlag = source.replace(
       "overridden: args.resolved.layer === 'personal',",
       'overridden: false,',
@@ -576,7 +569,6 @@ async function main() {
       '对照一：拿掉「由 layer 推出」后，有覆盖也不再提供恢复 —— 与第 1/3 组的期望相反',
     );
 
-    // 对照二：来源层恒为 personal（= 界面永远说"值来自我的设置"）
     const alwaysPersonal = source.replace('layer: args.resolved.layer,', "layer: 'personal',");
     check(alwaysPersonal !== source, '对照二源码确实被改动了（替换命中）—— 否则对照是假的');
     vscode.__test.reset();
@@ -586,12 +578,6 @@ async function main() {
       '对照二：来源层被写死后，项目声明的值也被报成「我的设置」—— 这正是"界面与实际生效值分叉"的样子',
     );
 
-    // 对照三：declared 不再由"同一条链再跑一遍"产出（= 声明值不再随链归一化）
-    //
-    // 第 1 组断言"被覆盖时仍然展示项目文件里的值"、第 5 组断言"声明写 ./lang、
-    // 面板也展示 lang"。若 declared 改成别的来源（比如直接读配置对象、不做归一化），
-    // 这些断言就会失效，且表现是"面板展示的值与实际生效的值不一致"
-    // —— 用户照面板去改项目文件，反而改坏。
     const noProbe = source.replace(
       'declared: probe.layer === \'builtin\' ? undefined : args.render(probe.value),',
       'declared: undefined,',
@@ -610,11 +596,8 @@ async function main() {
     );
   }
 
-  // ── 8. 枚举路径/类名的工作区文件夹作用域 ────────────────────────────
-  //
-  // CodeRabbit review 要求：labelEnumPath / labelEnumName 的读写必须绑定当前工作区文件夹 URI，
-  // 防止 A 项目的值串到 B 项目。
-  console.log('\n枚举路径/类名的工作区文件夹作用域');
+  // ── 8. 枚举路径/类名与 Position 路径的工作区文件夹作用域 ────────────
+  console.log('\n枚举路径/类名与 Position 路径的工作区文件夹作用域');
   {
     writeConvention({ labelEnum: { path: 'src/data/feature_list', name: 'FeatureList' } });
     vscode.__test.reset();
@@ -623,29 +606,26 @@ async function main() {
     const pathRow = rowOf(rows, 'labelEnumPath');
     const nameRow = rowOf(rows, 'labelEnumName');
 
-    // 断言：枚举路径/类名的 inspect 调用带了 scope 参数（工作区文件夹 URI）
     const enumConfigCalls = vscode.__test.getConfigCalls.filter(
       (c) => c.section === 'okScriptToolkit' && c.scope,
     );
     check(
-      enumConfigCalls.length >= 2,
-      `getConfiguration 被调用了 ${enumConfigCalls.length} 次带 scope 参数 —— 枚举路径/类名必须绑定工作区文件夹`,
+      enumConfigCalls.length >= 4,
+      `getConfiguration 被调用了 ${enumConfigCalls.length} 次带 scope 参数 —— 枚举路径/类名与 Position 路径必须绑定工作区文件夹`,
     );
 
-    // 断言：scope 的 fsPath 与当前工作区文件夹一致
     const scopePaths = enumConfigCalls.map((c) => c.scope?.fsPath).filter(Boolean);
     check(
       scopePaths.every((p) => p === projectDir),
       `所有带 scope 的 getConfiguration 调用都使用了当前工作区文件夹 URI（${projectDir}）`,
     );
 
-    // 断言：枚举路径/类名仍然能正确读取值
     check(pathRow.effective === 'src/data/feature_list.py', '带 scope 时路径仍能正确读取');
     check(nameRow.effective === 'FeatureList', '带 scope 时类名仍能正确读取');
 
-    // 断言：写入时也带 scope
     vscode.__test.reset();
-    conv.clearOverride('labelEnumPath');
+    await conv.clearOverride('labelEnumPath');
+    await conv.clearOverride('positionJsonPath');
     const pathWrites = vscode.__test.writes.filter((w) => w.key === 'labelEnumPath');
     check(
       pathWrites.every((w) => w.scope !== undefined),
@@ -658,62 +638,51 @@ async function main() {
   }
 
   // ── 9. setIdeSetting 不再写入全局设置 ──────────────────────────────
-  //
-  // CodeRabbit review 要求：setIdeSetting 不应在没有工作区文件夹时写入全局设置。
-  // 这里通过检查 writes 记录来验证。
   console.log('\nsetIdeSetting 不再写入全局设置');
   {
     vscode.__test.reset();
 
-    // 模拟没有工作区文件夹的场景
     const origFolders = vscode.workspace.workspaceFolders;
     vscode.workspace.workspaceFolders = undefined;
 
-    // 尝试调用 setIdeSetting（需要直接调用编译产物）
     const projectConfig = require(path.join(root, 'out', 'projectConfig.js'));
 
-    // setIdeSetting 应该在没有工作区文件夹时直接返回，不做任何写入
     await projectConfig.setIdeSetting('labelEnumPath', 'test/path.py');
     check(
       vscode.__test.writes.length === 0,
       '没有工作区文件夹时 setIdeSetting 不写入任何设置',
     );
 
-    // 恢复工作区文件夹
     vscode.workspace.workspaceFolders = origFolders;
   }
 
   // ── 10. clearOverride 使用工作区文件夹作用域 ────────────────────────
-  //
-  // CodeRabbit review 要求：clearOverride 在读取与清除 WorkspaceFolder 覆盖时
-  // 必须使用当前工作区文件夹的 URI。
   console.log('\nclearOverride 使用工作区文件夹作用域');
   {
     writeConvention({ templates: { directory: 'proj_tpl' } });
     vscode.__test.reset();
 
-    // 设置一个覆盖
     vscode.__test.setOverride('labelEnumPath', 'workspaceFolder', 'override/path.py');
+    vscode.__test.setOverride('positionJsonPath', 'workspaceFolder', 'override/pos.json');
 
-    // 清除覆盖
     await conv.clearOverride('labelEnumPath');
+    await conv.clearOverride('positionJsonPath');
 
-    // 断言：clearOverride 对 labelEnumPath 的读写都带了 scope
-    const labelEnumWrites = vscode.__test.writes.filter((w) => w.key === 'labelEnumPath');
-    check(
-      labelEnumWrites.length > 0,
-      'clearOverride 对 labelEnumPath 执行了写入',
-    );
-    check(
-      labelEnumWrites.every((w) => w.scope !== undefined),
-      'clearOverride 对 labelEnumPath 的所有写入都带了 scope 参数',
-    );
-
-    // 断言：写入使用了 WorkspaceFolder 目标
-    check(
-      labelEnumWrites.some((w) => w.target === vscode.ConfigurationTarget.WorkspaceFolder),
-      'clearOverride 清除了 WorkspaceFolder 级别的覆盖',
-    );
+    for (const targetKey of ['labelEnumPath', 'positionJsonPath']) {
+      const targetWrites = vscode.__test.writes.filter((w) => w.key === targetKey);
+      check(
+        targetWrites.length > 0,
+        `clearOverride 对 ${targetKey} 执行了写入`,
+      );
+      check(
+        targetWrites.every((w) => w.scope !== undefined && w.scope?.fsPath === projectDir),
+        `clearOverride 对 ${targetKey} 的所有写入都带了工作区文件夹 scope`,
+      );
+      check(
+        targetWrites.some((w) => w.target === vscode.ConfigurationTarget.WorkspaceFolder),
+        `clearOverride 清除了 ${targetKey} 的 WorkspaceFolder 覆盖`,
+      );
+    }
   }
 
   console.log('\n' + (failures.length ? `失败 ${failures.length} 项` : '全部通过'));

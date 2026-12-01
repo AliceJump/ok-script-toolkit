@@ -167,15 +167,18 @@ function ensureInsideRoot(root: string, relative: string): string | undefined {
   try { realRoot = realpath(resolvedRoot); } catch { return undefined; }
 
   let existing = target;
+  const suffix: string[] = [];
   while (!fs.existsSync(existing)) {
     const parent = path.dirname(existing);
     if (parent === existing) return undefined;
+    suffix.unshift(path.basename(existing));
     existing = parent;
   }
 
   let realExisting: string;
   try { realExisting = realpath(existing); } catch { return undefined; }
-  if (!isInside(realRoot, realExisting)) return undefined;
+  const realTarget = path.join(realExisting, ...suffix);
+  if (!isInside(realRoot, realTarget) || realTarget === realRoot) return undefined;
   return target;
 }
 

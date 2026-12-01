@@ -33,6 +33,8 @@ import {
   DEFAULT_LANG_DIRECTORY,
   DEFAULT_PO_DIRECTORY,
   DEFAULT_PO_DOMAINS,
+  DEFAULT_POSITION_JSON_PATH,
+  DEFAULT_POSITION_PYTHON_DIRECTORY,
   DEFAULT_TEMPLATES_DIRECTORY,
   ProjectConfig,
   ResolvedSetting,
@@ -53,6 +55,8 @@ import {
   labelEnumNameResolved,
   labelEnumPathResolved,
   loadProjectConfig,
+  positionJsonPathResolved,
+  positionPythonDirectoryResolved,
   templatesDirectoryResolved,
 } from './projectConfig';
 
@@ -181,6 +185,20 @@ export function conventionSources(): ConventionSourceRow[] {
       resolve: resolve(templatesDirectoryResolved),
       fallback: DEFAULT_TEMPLATES_DIRECTORY,
       render: asText,
+    }),
+    rowOf({
+      key: 'positionJsonPath',
+      resolve: resolve(positionJsonPathResolved),
+      fallback: DEFAULT_POSITION_JSON_PATH,
+      render: asText,
+      scope: folderUri,
+    }),
+    rowOf({
+      key: 'positionPythonDirectory',
+      resolve: resolve(positionPythonDirectoryResolved),
+      fallback: DEFAULT_POSITION_PYTHON_DIRECTORY,
+      render: asText,
+      scope: folderUri,
     }),
     rowOf({
       key: 'enablePoData',

@@ -9,6 +9,12 @@ const ast = [
 ];
 assert.strictEqual(reconcileCachedTaskList(ast, {}), ast, 'AST remains the first paint before probing');
 assert.deepStrictEqual(reconcileTaskList(ast, {}), [], 'a successful empty probe removes cached tasks');
+assert.equal(reconcileCachedTaskList(ast, {
+  'src.tasks::DailyTask': { kind: 'onetime' },
+})[1].kind, 'trigger', 'a cached type cannot replace the current AST registration');
+assert.equal(reconcileCachedTaskList([{ module: 'src.tasks', className: 'UnknownTask', displayName: 'Unknown' }], {
+  'src.tasks::UnknownTask': { kind: 'trigger' },
+})[0].kind, 'trigger', 'cache may supply a type only when AST omitted it');
 
 const cached = reconcileCachedTaskList(ast, {
   'ok::DiagnosisTask': { displayName: 'Cached diagnosis' },

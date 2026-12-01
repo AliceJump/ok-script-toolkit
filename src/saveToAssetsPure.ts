@@ -146,19 +146,22 @@ export function isPathInsideRoot(rootDir: string, candidate: string): boolean {
   try {
     const realRoot = fs.realpathSync(rootDir);
     let realTarget: string;
-    if (fs.existsSync(candidate)) {
-      realTarget = fs.realpathSync(candidate);
+    if (fs.existsSync(target)) {
+      realTarget = fs.realpathSync(target);
     } else {
-      // 目标不存在 → 解析最近的现存父目录
-      let dir = path.dirname(candidate);
-      while (dir !== path.dirname(dir)) {
-        if (fs.existsSync(dir)) {
-          dir = fs.realpathSync(dir);
-          break;
-        }
-        dir = path.dirname(dir);
+      // 目标不存在 → 解析最近的现存父目录，并保留尚未创建的各级相对后缀
+      let dir = target;
+      const suffix: string[] = [];
+      while (!fs.existsSync(dir)) {
+        const parent = path.dirname(dir);
+        if (parent === dir) break;
+        suffix.unshift(path.basename(dir));
+        dir = parent;
       }
-      realTarget = path.join(dir, path.basename(candidate));
+      if (fs.existsSync(dir)) {
+        dir = fs.realpathSync(dir);
+      }
+      realTarget = path.join(dir, ...suffix);
     }
     const realRelative = path.relative(realRoot, realTarget);
     return realRelative === '' || (

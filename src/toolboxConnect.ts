@@ -45,6 +45,8 @@ export class GameConnectService implements vscode.Disposable {
   private connectionTail: Promise<void> = Promise.resolve();
   /** 两个 Connect 入口同时点击时共用一次连接；Disconnect 会结束这次合并窗口。 */
   private pendingConnect?: { projectDir: string; promise: Promise<void> };
+  /** Python may commit before the IDE store fails; keep its actual target recoverable. */
+  private readonly unpersistedConnections = new Map<string, GameConnection>();
 
   constructor(private readonly extensionUri: vscode.Uri) {
     // 订阅必须在构造期完成：浮层互斥不依赖任何视图是否打开过
@@ -73,7 +75,14 @@ export class GameConnectService implements vscode.Disposable {
 
   /** 当前工具箱状态（游戏连接 + 浮层开关），供宿主推送给 webview */
   currentState(): ToolboxState {
-    return loadToolboxState(this.currentProjectDir());
+    return this.getStateForProject(this.currentProjectDir());
+  }
+
+  /** Python-confirmed connections stay authoritative until IDE persistence catches up. */
+  getStateForProject(projectDir: string): ToolboxState {
+    const state = loadToolboxState(projectDir);
+    const confirmed = this.unpersistedConnections.get(projectDir);
+    return confirmed ? { ...state, game: confirmed } : state;
   }
 
   private reportStatus(text: string): void {
@@ -110,7 +119,9 @@ export class GameConnectService implements vscode.Disposable {
         );
         const parsed = parseJsonFromStdout(result.stdout || '');
         if (!parsed || !parsed.ok) {
-          throw new Error(parsed?.error || tr('Unknown error'));
+          throw Object.assign(new Error(parsed?.error || tr('Unknown error')), {
+            code: typeof parsed?.error_code === 'string' ? parsed.error_code : undefined,
+          });
         }
         const game: GameConnection = {
           hwnd: Number(parsed.hwnd) || 0,
@@ -118,17 +129,34 @@ export class GameConnectService implements vscode.Disposable {
           title: String(parsed.title || ''),
           exe: String(parsed.exe || ''),
           connectedAt: Date.now(),
+          devicesFolder: typeof parsed.devices_folder === 'string' && parsed.devices_folder.trim()
+            ? parsed.devices_folder : undefined,
         };
-        saveToolboxStateChecked(projectDir, { game });
-        this.reportStatus('');
+        this.unpersistedConnections.set(projectDir, game);
+        let persistenceError: Error | undefined;
+        try {
+          saveToolboxStateChecked(projectDir, { game });
+          this.unpersistedConnections.delete(projectDir);
+        } catch (error) {
+          persistenceError = error instanceof Error ? error : new Error(String(error));
+        }
         // 调试浮层开启时拉起常驻宿主：无需启动任务即可 Alt+右键框选取坐标
-        if (loadToolboxState(projectDir).overlay) {
+        if (this.getStateForProject(projectDir).overlay) {
           this.startOverlayHost(projectDir);
         }
+        if (persistenceError) throw persistenceError;
+        this.reportStatus('');
       } catch (e) {
+        const message = e instanceof Error ? e.message : String(e);
         this.reportStatus(tr('Failed to connect game window: {error}', {
-          error: e instanceof Error ? e.message : String(e),
+          error: (e as NodeJS.ErrnoException)?.code === 'CONFIG_RESOLUTION_FAILED'
+            ? tr('The declared project configuration could not be resolved: {error}', { error: message })
+            : message === 'WINDOW_TITLE_UNRESOLVED'
+              ? tr('The configured window title or regex flags could not be determined statically. Use a literal title and static regex flags in config.py before connecting or taking screenshots.') : message,
         }));
+        // The window really is selected even when IDE persistence failed.
+        // Keep Disconnect visible, together with the save diagnostic.
+        try { this.stateListener?.(); } catch { /* UI failure cannot block recovery. */ }
       }
     });
     this.pendingConnect = { projectDir, promise: operation };
@@ -148,10 +176,20 @@ export class GameConnectService implements vscode.Disposable {
     this.pendingConnect = undefined;
     return this.queueConnection(async () => {
       if (this.disposed) return;
+      // Stopping the IDE overlay must not depend on the current config still
+      // being resolvable. Keep the connection record if device cleanup fails.
+      if (this.overlayHostProjectDir === projectDir) this.stopOverlayHost();
       try {
+        // Read after earlier Connect operations have completed, so a queued
+        // Disconnect receives the store location they actually committed.
+        const game = this.getStateForProject(projectDir).game;
+        const devicesFolder = game?.devicesFolder;
+        const args = [pythonScript(this.extensionUri, 'connect_game.py'), projectDir, '--disconnect'];
+        if (typeof devicesFolder === 'string' && devicesFolder.trim()) args.push('--devices-folder', devicesFolder);
+        else if (game && Number.isFinite(game.hwnd) && game.hwnd > 0) args.push('--legacy-devices');
         const result = await runPython(
           pythonPath,
-          [pythonScript(this.extensionUri, 'connect_game.py'), projectDir, '--disconnect'],
+          args,
           projectDir,
           30000,
         );
@@ -161,6 +199,9 @@ export class GameConnectService implements vscode.Disposable {
         }
         if (this.overlayHostProjectDir === projectDir) this.stopOverlayHost();
         saveToolboxStateChecked(projectDir, { game: null });
+        if (this.unpersistedConnections.delete(projectDir)) {
+          try { this.stateListener?.(); } catch { /* UI failure cannot undo cleanup. */ }
+        }
         this.reportStatus('');
       } catch (e) {
         this.reportStatus(tr('Failed to disconnect game window: {error}', {
@@ -183,7 +224,7 @@ export class GameConnectService implements vscode.Disposable {
     }
     const dir = projectDir || this.currentProjectDir();
     if (!dir) return;
-    const state = loadToolboxState(dir);
+    const state = this.getStateForProject(dir);
     if (state.overlay && state.game) {
       this.startOverlayHost(dir);
     }
@@ -201,7 +242,7 @@ export class GameConnectService implements vscode.Disposable {
     if (this.overlayHost && this.overlayHostProjectDir === projectDir && !this.overlayHost.killed) return;
     this.stopOverlayHost();
 
-    const { pythonPath } = resolveProjectContext();
+    const { pythonPath } = resolveProjectContext(projectDir);
     if (!pythonPath) return;
     if (!this.overlayHostChannel) {
       this.overlayHostChannel = vscode.window.createOutputChannel(tr('ok-script Overlay Host'));
@@ -215,7 +256,7 @@ export class GameConnectService implements vscode.Disposable {
     child.stdout?.on('data', (d: Buffer) => {
       const text = d.toString('utf8');
       this.overlayHostChannel?.append(text);
-      if (text.includes('OK_TOOLKIT_OVERLAY_HOST_READY')) {
+      if (this.overlayHost === child && text.includes('OK_TOOLKIT_OVERLAY_HOST_READY') && !this.unpersistedConnections.has(projectDir)) {
         this.reportStatus(tr('Overlay host ready: Alt+Right-click two corners in the game to copy box coordinates.'));
       }
     });
@@ -261,7 +302,7 @@ export class GameConnectService implements vscode.Disposable {
     saveToolboxState(projectDir, { overlay: enabled });
     this.overlayForwarder?.(enabled);
     // 常驻宿主跟随开关：开着且已连接游戏时保持，关闭即停
-    if (enabled && loadToolboxState(projectDir).game) {
+    if (enabled && this.getStateForProject(projectDir).game) {
       this.startOverlayHost(projectDir);
     } else if (!enabled) {
       this.stopOverlayHost();

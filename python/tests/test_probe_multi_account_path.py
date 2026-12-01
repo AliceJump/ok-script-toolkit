@@ -168,6 +168,28 @@ with tempfile.TemporaryDirectory() as proj:
     check(info.get("overrideAccounts") == 2,
           f"应读出 2 个有覆盖的账号，实际 {info.get('overrideAccounts')!r}")
 
+print("\n[7b] main.py 选中的配置模块决定账号源目录，沙箱仍优先")
+with tempfile.TemporaryDirectory() as proj:
+    run_dir = os.path.join(proj, ".idea", "ok-script-toolkit")
+    set_run_dir(run_dir)
+    os.makedirs(os.path.join(proj, "app"))
+    with open(os.path.join(proj, "main.py"), "w", encoding="utf-8") as fh:
+        fh.write("from app.custom_cfg import config\n")
+    with open(os.path.join(proj, "app", "custom_cfg.py"), "w", encoding="utf-8") as fh:
+        fh.write("config = {'config_folder': 'user_cfg'}\n")
+    os.makedirs(os.path.join(proj, "user_cfg"))
+    with open(os.path.join(proj, "user_cfg", "account_scoped_overrides.json"), "w", encoding="utf-8") as fh:
+        json.dump({"account_registry": {"project_account": {}}, "accounts": {}}, fh)
+    selected_module = probe._config_path_to_module(proj, probe._resolve_config_path(proj))
+    info = probe.collect_multi_account(proj, [], [], [], selected_module)
+    check(info["available"] is True and info["accountCount"] == 1,
+          "首次探测从选中模块的 user_cfg 找到账号")
+    os.makedirs(os.path.join(run_dir, "configs"))
+    with open(os.path.join(run_dir, "configs", "account_scoped_overrides.json"), "w", encoding="utf-8") as fh:
+        json.dump({"account_registry": {"sandbox_a": {}, "sandbox_b": {}}, "accounts": {}}, fh)
+    info = probe.collect_multi_account(proj, [], [], [], selected_module)
+    check(info["accountCount"] == 2, "已存在宿主沙箱仍优先于选中模块的项目数据")
+
 restore_env()
 
 

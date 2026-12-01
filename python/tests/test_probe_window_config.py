@@ -19,6 +19,7 @@ ok 框架自己也是这么读的（`ok/__init__.py`：`self.config.get('templat
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
@@ -273,8 +274,8 @@ for expression in ('b"assets/templates"', 'b"\\xff"', '17', 'True', '["templates
     check(result.get("exe") == ["game.exe"] and result.get("title") == "game" and result.get("coco_feature_json") == "assets/coco.json",
           f"非法模板目录类型不能破坏窗口与 COCO JSON 输出：{expression}")
 
-# ── 3. windows 提取没有回归 ─────────────────────────────────────────
-print("\nwindows 提取（回归）")
+# ── 3. windows 提取与正则标题识别 ────────────────────────────────────
+print("\nwindows 提取与正则标题识别（回归）")
 
 both = probe(
     'config = {\n'
@@ -284,7 +285,59 @@ both = probe(
 )
 check(both.get("exe") == ["a.exe", "b.exe"], "exe 列表照旧提取")
 check(both.get("title") == "^Game", "title 照旧提取")
+check(both.get("title_is_regex") is False, "纯字符串 title 标记 title_is_regex=False（按字面量匹配）")
 check("coco_feature_json" in both, "同一份 config 里两组键**一次调用**都取到（共用一个探针的理由）")
+
+regex_title = probe(
+    'import re\n'
+    'config = {"windows": {"title": re.compile(r"^Endfield.*"), "top_hwnd_class": "LauncherWnd"}}\n'
+)
+check(regex_title.get("title") == "^Endfield.*", "re.compile 提取正则文本")
+check(regex_title.get("title_is_regex") is True, "re.compile 标记 title_is_regex=True（避免降级为相等匹配）")
+check(regex_title.get("title_regex_flags") == 0, "无外部 flags 的正则显式传 0")
+for expression, flags in (
+    ('re.compile("^game$", re.IGNORECASE | re.MULTILINE)', re.IGNORECASE | re.MULTILINE),
+    ('re.compile("^game$", flags=re.I | re.M)', re.I | re.M),
+    ('re.compile("^game$", 2)', re.I),
+):
+    result = probe('import re\nconfig = {"windows": {"title": ' + expression + '}}\n')
+    check(result.get("title_regex_flags") == int(flags), f"静态正则 flags 保留：{expression}")
+    check(re.compile(result["title"], result.get("title_regex_flags", 0)).search("GAME") is not None,
+          "恢复后的正则仍忽略大小写")
+for declarations, expected in (
+    ('FLAGS = re.I\n', int(re.I)),
+    ('BASE = re.I\nFLAGS: int = BASE | re.M\n', int(re.I | re.M)),
+    ('FLAGS = 0\nFLAGS = re.I\n', int(re.I)),
+    ('FLAGS = runtime_flags()\n', None),
+    ('FLAGS = re.I\nif runtime_condition():\n    FLAGS = re.M\n', None),
+    ('FLAGS = re.I\nFLAGS |= runtime_flags()\n', None),
+    ('FLAGS = re.I\nfrom runtime import FLAGS\n', None),
+    ('FLAGS = re.I\nfrom runtime import *\n', None),
+):
+    result = probe('import re\n' + declarations
+                   + 'config = {"windows": {"exe": ["game.exe"], "title": re.compile("^game$", FLAGS)}}\n'
+                   + 'raise AssertionError("project code must not execute during probe")\n')
+    check(result.get("title") == "^game$" and result.get("title_is_regex") is True,
+          "已知的正则标题不因未知 flags 被丢弃")
+    check(result.get("title_resolved") is (expected is not None)
+          and result.get("title_regex_flags") == expected,
+          f"静态常量可解析，动态或条件赋值保持未解析：{declarations!r}")
+unknown_flags = probe('config = {"windows": {"title": re.compile("^game$", runtime_flags)}}\n')
+check(unknown_flags.get("title") == "^game$" and unknown_flags.get("title_resolved") is False,
+      "动态 flags 保留标题约束未解析状态，不降级为无标题/无 flags 匹配")
+for expression in ('runtime_title', 'runtime_title()', 're.compile(runtime_title, re.I)',
+                   're.compile("^game$", **runtime_options)', 'custom.compile("^game$")', '42'):
+    result = probe('config = {"windows": {"exe": ["game.exe"], "title": ' + expression + '}}\n')
+    check(result.get("title_resolved") is False, f"动态或非法标题不能退化为纯 exe 匹配：{expression}")
+for fields in ('', ', "title": None', ', "title": ""'):
+    result = probe('config = {"windows": {"exe": ["game.exe"]' + fields + '}}\n')
+    check(result.get("title_resolved") is True and result.get("exe") == ["game.exe"],
+          f"未声明或明确禁用标题允许合法 exe-only：{fields!r}")
+literal_marker = probe('config = {"windows": {"exe": ["game.exe"], "title": "<ref:Game>"}}\n')
+check(literal_marker.get("title") == "<ref:Game>" and literal_marker.get("title_resolved") is True,
+      "真实字面量标题不能被内部动态表达式标记清理逻辑丢弃")
+check(regex_title.get("top_hwnd_class") == "LauncherWnd", "top_hwnd_class 正常提取")
+
 
 launch = probe('raise RuntimeError("probe must not import config")\n'
                'config = {"windows": {"exe": "a.exe", "launch_arguments": "--native", "args": "--legacy"}}\n')
@@ -298,16 +351,353 @@ whitelist = probe('config = {"windows": {"exe": ["a.exe"], "unknown_key": 1}}\n'
 check(whitelist.get("unknown_key") is None, "windows 下不在白名单里的键仍然被丢掉（与改动前一致）")
 
 nested = probe('if True:\n    config = {"windows": {"title": "nested"}}\n')
-check(nested.get("title") == "nested", "config 写在分支里时的 ast.walk 回退仍然有效")
+check(nested.get("title") == "nested", "字面量 True 分支中的无条件 config 仍可解析")
 
 no_config = probe('config = {"windows": {}}\n', at="nothing/here.py")
 check(no_config.get("ok") is False, "找不到 config.py 时 ok=false（插件据此走兜底，不报错）")
 
-# ── 4. 找不到 config.py 时的路径解析 ────────────────────────────────
-print("\n找不到 config.py")
+# ── 4. 找不到 config.py 与模块路径转换 ───────────────────────────────
+print("\n找不到 config.py 与模块路径转换")
 
 empty_dir = make_tmp_dir("ok-probe-empty")
 check(mod._resolve_config_path(empty_dir) is None, "目录里没有 config.py 时返回 None（不抛异常）")
+check(
+    mod._config_path_to_module("/proj", "/proj/app/custom_cfg.py") == "app.custom_cfg",
+    "自定义路径正确反推模块名 app.custom_cfg",
+)
+check(
+    mod._config_path_to_module("/proj", "/proj/src/config.py") == "src.config",
+    "标准路径正确反推模块名 src.config",
+)
+for location in ("src/config/__init__.py", "config/__init__.py"):
+    package = probe('config = {"windows": {"title": "package"}}\n', at=location)
+    check(package.get("ok") is True and package.get("title") == "package", f"包形式配置可探测：{location}")
+    expected_module = location.replace("/__init__.py", "").replace("/", ".")
+    package_project = Path(package["config_path"]).parents[len(location.split("/")) - 1]
+    check(mod._config_path_to_module(str(package_project), package["config_path"]) == expected_module,
+          f"包形式配置还原模块名：{expected_module}")
+
+for main_text in ('from app.settings import config\n', 'import app.config\n'):
+    project = Path(make_tmp_dir("ok-probe-package"))
+    module_parts = ("app", "settings" if main_text.startswith("from") else "config")
+    package_path = project.joinpath(*module_parts, "__init__.py")
+    package_path.parent.mkdir(parents=True)
+    package_path.write_text('config = {"windows": {"title": "selected"}}\n', encoding="utf-8")
+    (project / "main.py").write_text(main_text, encoding="utf-8")
+    (project / "config.py").write_text('config = {"windows": {"title": "fallback"}}\n', encoding="utf-8")
+    check(mod._resolve_config_path(str(project)) == str(package_path), "main.py 指定的包配置优先于常规回退")
+
+project = Path(make_tmp_dir("ok-probe-package-priority"))
+(project / "src" / "config").mkdir(parents=True)
+(project / "src" / "config" / "__init__.py").write_text('config = {}\n', encoding="utf-8")
+(project / "config.py").write_text('config = {}\n', encoding="utf-8")
+check(mod._resolve_config_path(str(project)) == str(project / "config.py"), ".py 配置的既有回退优先级保持不变")
+
+# Compare the probe with Python's actual import result in a fresh process for
+# each fixture. Only these generated fixtures are imported, never user code.
+print("\n入口定位与真实 Python 导入一致")
+
+
+def config_source(title):
+    return f'config = {{"windows": {{"title": {title!r}}}}}\n'
+
+
+def check_import_resolution(label, statement, files, module_expr, config_expr, entrypoint="main.py"):
+    project = Path(make_tmp_dir("ok-probe-import"))
+    for relative, content in files.items():
+        destination = project / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(content, encoding="utf-8")
+    (project / entrypoint).write_text(statement + "\n", encoding="utf-8")
+    (project / "config.py").write_text(config_source("fallback"), encoding="utf-8")
+    imported = subprocess.run(
+        [sys.executable, "-c",
+         "import json, sys\n" + statement + "\n"
+         + f"selected_module = {module_expr}\nselected_config = {config_expr}\n"
+         + 'print(json.dumps({"config_path": selected_module.__file__, '
+         '"module": selected_module.__name__, "title": selected_config["windows"]["title"]}))'],
+        cwd=project, capture_output=True, text=True, encoding="utf-8", check=True,
+    )
+    actual_import = json.loads(imported.stdout.splitlines()[-1])
+    probed = subprocess.run(
+        [sys.executable, str(SCRIPT), str(project)],
+        capture_output=True, text=True, encoding="utf-8", check=True,
+    )
+    result = json.loads(probed.stdout.splitlines()[-1])
+    check(result.get("ok") is True and result.get("title") == actual_import["title"],
+          f"{label}：探针标题与真实导入一致")
+    check(Path(result.get("config_path", "")).resolve() == Path(actual_import["config_path"]).resolve(),
+          f"{label}：定位真实导入的源文件")
+    check(mod._config_path_to_module(str(project), result.get("config_path")) == actual_import["module"],
+          f"{label}：源文件还原真实模块名")
+
+
+package_files = {
+    "app/__init__.py": "",
+    "app/config.py": config_source("same-name-module"),
+    "app/config/__init__.py": config_source("exact-package"),
+    "app/config/config.py": config_source("nested-module"),
+    "app/config/config/__init__.py": config_source("nested-package"),
+}
+check_import_resolution(
+    "直接 import 的命名包优先嵌套 config 包", "import app.config",
+    {key: value for key, value in package_files.items() if key.endswith("__init__.py")},
+    "app.config", "app.config.config",
+)
+check_import_resolution(
+    "直接 import 选择命名包，不追加 config", "import app.config", package_files,
+    "app.config", "app.config.config",
+)
+check_import_resolution(
+    "run.py 的带别名 import 选择同一命名包", "import app.config as selected", package_files,
+    "selected", "selected.config", entrypoint="run.py",
+)
+check_import_resolution(
+    "from 父包导入 config 子包，包优先同名模块", "from app import config", package_files,
+    "config", "config.config",
+)
+check_import_resolution(
+    "from 配置包读取其字典，不进入更深的 config", "from app.config import config", package_files,
+    'sys.modules["app.config"]', "config",
+)
+check_import_resolution(
+    "父包自己导出的 config 字典优先子模块", "from app import config",
+    {**package_files, "app/__init__.py": config_source("parent-export")},
+    'sys.modules["app"]', "config",
+)
+check_import_resolution(
+    "父包函数内的 config 字典不遮蔽子模块", "from app import config",
+    {**package_files, "app/__init__.py": "def unused():\n    " + config_source("function-local")},
+    "config", "config.config",
+)
+
+module_files = {key: value for key, value in package_files.items() if key != "app/config/__init__.py"}
+check_import_resolution(
+    "直接 import 的 .py 优先同名 namespace 目录", "import app.config", module_files,
+    "app.config", "app.config.config", entrypoint="run_task.py",
+)
+check_import_resolution(
+    "from 父包导入 config.py，不进入 namespace 目录", "from app import config", module_files,
+    "config", "config.config",
+)
+check_import_resolution(
+    "父模块 .py 优先同名 namespace 目录", "from app import config",
+    {"app.py": config_source("parent-module"), "app/config.py": config_source("unreachable-child")},
+    'sys.modules["app"]', "config",
+)
+check_import_resolution(
+    "自定义 settings.py 优先同名 namespace 目录", "from app.settings import config",
+    {"app/__init__.py": "", "app/settings.py": config_source("custom-module"),
+     "app/settings/config.py": config_source("unreachable-child")},
+    'sys.modules["app.settings"]', "config",
+)
+check_import_resolution(
+    "namespace 父包仍可导入 config 子模块", "from app import config",
+    {"app/config.py": config_source("namespace-child")}, "config", "config.config",
+)
+
+print("\n父包重导出与真实 Python 导入一致")
+reexport_files = {
+    "app/__init__.py": "from .settings import config\n",
+    "app/settings.py": config_source("exported-settings"),
+    "app/config.py": config_source("wrong-child"),
+}
+for label, files, entrypoint, module_expr in (
+    ("相对重导出优先同名子模块", reexport_files, "main.py", 'sys.modules["app.settings"]'),
+    ("绝对重导出优先同名子模块", {**reexport_files, "app/__init__.py":
+        "from app.settings import config\n"}, "run.py", 'sys.modules["app.settings"]'),
+    ("多级重导出定位最终字典来源", {**reexport_files, "app/__init__.py":
+        "from .bridge import config\n", "app/bridge.py": "from .settings import config\n"},
+        "run_task.py", 'sys.modules["app.settings"]'),
+    ("重导出覆盖父包旧字典", {**reexport_files, "app/__init__.py":
+        config_source("old-parent") + "from .settings import config\n"},
+        "main.py", 'sys.modules["app.settings"]'),
+    ("父包后续字典覆盖重导出", {**reexport_files, "app/__init__.py":
+        "from .settings import config\n" + config_source("final-parent")},
+        "main.py", 'sys.modules["app"]'),
+    ("删除父包绑定后允许同名子模块", {**reexport_files, "app/__init__.py":
+        config_source("deleted-parent") + "del config\n"}, "main.py", "config"),
+):
+    check_import_resolution(label, "from app import config", files, module_expr,
+                            "config.config" if module_expr == "config" else "config", entrypoint)
+check_import_resolution(
+    "嵌套包的相对重导出保持层级", "from app.nested import config",
+    {**reexport_files, "app/__init__.py": "", "app/nested/__init__.py":
+     "from ..settings import config\n", "app/nested/config.py": config_source("wrong-nested")},
+    'sys.modules["app.settings"]', "config",
+)
+check_import_resolution(
+    "父包类内配置不覆盖真实子模块", "from app import config",
+    {**reexport_files, "app/__init__.py": "class Local:\n    " + config_source("local")},
+    "config", "config.config",
+)
+
+
+def check_resolution_error(label, files, entrypoint="main.py", statement="from app import config",
+                           actual=None, import_failure=False):
+    project = Path(make_tmp_dir("ok-probe-resolution-error"))
+    for relative, content in files.items():
+        destination = project / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(content, encoding="utf-8")
+    (project / entrypoint).write_text(statement + "\n", encoding="utf-8")
+    if actual is not None or import_failure:
+        imported = subprocess.run([sys.executable, "-c", statement + "\n" + (actual or "")],
+                                  cwd=project, capture_output=True, text=True, encoding="utf-8")
+        if import_failure:
+            check(imported.returncode != 0 and any(kind in imported.stderr for kind in
+                  ("ImportError", "ModuleNotFoundError")), f"{label}：真实 Python 导入也拒绝该声明")
+        else:
+            check(imported.returncode == 0, f"{label}：真实 Python 绑定对照成立")
+    try:
+        mod._resolve_config_path(str(project))
+    except ValueError as error:
+        check(getattr(error, "error_code", None) == "CONFIG_RESOLUTION_FAILED",
+              f"{label}：resolver 通过专门异常拒绝猜测")
+    else:
+        check(False, f"{label}：resolver 必须拒绝猜测")
+    completed = subprocess.run([sys.executable, str(SCRIPT), str(project)],
+                               capture_output=True, text=True, encoding="utf-8")
+    lines = completed.stdout.strip().splitlines()
+    result = json.loads(lines[-1]) if lines else {}
+    check(completed.returncode == 1 and result.get("ok") is False
+          and result.get("error_code") == "CONFIG_RESOLUTION_FAILED" and result.get("error"),
+          f"{label}：CLI 返回明确失败，不能退回默认配置或手输")
+
+
+for entrypoint in ("main.py", "run.py", "run_task.py"):
+    for statement in ("from app.settings import config", "import app.config", "from app import config"):
+        for fallback in (False, True):
+            files = {"app/__init__.py": ""}
+            if fallback:
+                files["config.py"] = config_source("wrong-fallback")
+            check_resolution_error(f"{entrypoint} 缺失显式导入 {statement}，fallback={fallback}",
+                                   files, entrypoint, statement, import_failure=True)
+for source in (
+    "def make_config():\n    return {'windows': {'title': 'dynamic'}}\nconfig = make_config()\n",
+    "condition = True\nif condition:\n    config = {'windows': {'title': 'dynamic'}}\n",
+    "from .settings import config\nconfig = dict(config)\n",
+    "def __getattr__(name):\n    return {'windows': {'title': 'dynamic'}}\n",
+    "from .settings import *\n",
+):
+    check_resolution_error("未知父包绑定不得选择同名子模块", {**reexport_files,
+        "app/__init__.py": source, "config.py": config_source("wrong-fallback")},
+        actual="if not isinstance(config, dict): raise AssertionError('binding')")
+check_resolution_error("重导出循环必须中止且不回落", {
+    **{name: source for name, source in reexport_files.items() if name != "app/config.py"},
+    "app/settings.py": "from app import config\n", "config.py": config_source("wrong-fallback")},
+    import_failure=True)
+check_resolution_error("循环中的同名子模块不能被当作确定的重导出", {**reexport_files,
+    "app/settings.py": "from app import config\n"},
+    actual='if config.config["windows"]["title"] != "wrong-child": raise AssertionError("binding")')
+check_resolution_error("自身重导出不能覆盖父包已有字典", {**reexport_files,
+    "app/__init__.py": config_source("parent") + "from . import config\n"},
+    actual='if not (isinstance(config, dict) and config["windows"]["title"] == "parent"): raise AssertionError("binding")')
+check_resolution_error("入口延迟导入仍是显式声明", {"app/__init__.py": ""},
+    statement="def load():\n    from app.settings import config\n    return config")
+missing = mod.probe_project_config(make_tmp_dir("ok-probe-no-declaration"))
+check(missing.get("ok") is False and "error_code" not in missing,
+      "完全未声明配置仍是普通未找到，保留手动目标路径")
+
+print("\n最终模块绑定与作用域")
+initial = config_source("Launcher")
+for suffix, expected in (
+    (config_source("Game"), "Game"),
+    ('config: dict = {"windows": {"title": "Annotated"}}\n', "Annotated"),
+    ('config: dict\n', "Launcher"),
+    ('if False:\n    config = {"windows": {"title": "unused"}}\n', "Launcher"),
+    ('def unused():\n    config = {"windows": {"title": "local"}}\n', "Launcher"),
+    ('class Local:\n    config = {"windows": {"title": "local"}}\n', "Launcher"),
+    ('config = None\n' + config_source("Recovered"), "Recovered"),
+):
+    namespace = {}
+    exec(initial + suffix, namespace)
+    result = probe(initial + suffix)
+    check(result.get("title_resolved") is True
+          and result.get("title") == namespace["config"]["windows"]["title"] == expected,
+          f"最终绑定与真实 Python 一致：{suffix!r}")
+for suffix in (
+    'def runtime_title():\n    return "Game"\nconfig = {"windows": {"title": runtime_title()}}\n',
+    'config = dict(windows={"title": "Game"})\n',
+    'condition = True\nif condition:\n    config = {"windows": {"title": "Game"}}\n',
+    'config["windows"]["title"] = "Game"\n',
+    'config.update(windows={"title": "Game"})\n',
+    'config |= {"windows": {"title": "Game"}}\n',
+    'match {"item": {"windows": {"title": "Game"}}}:\n    case {"item": config}:\n        pass\n',
+):
+    namespace = {}
+    exec(initial + suffix, namespace)
+    check(namespace["config"]["windows"]["title"] == "Game", "真实 Python 已不再使用旧 Launcher 标题")
+    result = probe(initial + suffix)
+    check(result.get("title_resolved") is False,
+          f"后续未知绑定/写入不返回旧标题：{suffix!r}")
+for source in ('def unused():\n    ' + initial, 'class Local:\n    ' + initial,
+               initial + 'del config\n'):
+    result = probe(source)
+    check(result.get("title_resolved") is False and result.get("template_folder_resolved") is False,
+          "没有最终模块字典时窗口与模板都保持未解析")
+latest_regex = probe('import re\nFLAGS = 0\nconfig = {"windows": {"title": re.compile("old", FLAGS)}}\n'
+                     'FLAGS = re.I\nconfig: dict = {"windows": {"title": re.compile("^game$", FLAGS)}}\n'
+                     'FLAGS = 0\n')
+check(latest_regex.get("title") == "^game$" and latest_regex.get("title_regex_flags") == int(re.I),
+      "最终字典使用创建时的 flags，不取旧字典或之后的重新绑定")
+
+print("\n正则参数绑定与真实 re.compile 对照")
+for expression in ('re.compile(pattern="^game$", flags=re.I)',
+                   're.compile(flags=re.I, pattern="^game$")',
+                   're.compile(pattern="^game$")', 're.compile("^game$", flags=re.I)'):
+    actual = eval(expression, {"re": re})
+    result = probe('import re\nconfig = {"windows": {"title": ' + expression + '}}\n')
+    check(result.get("title_is_regex") is True, f"关键字参数形式仍被标记为正则标题：{expression}")
+    restored = re.compile(result.get("title") or "", result.get("title_regex_flags", 0))
+    check(result.get("title_resolved") is True and restored.pattern == actual.pattern
+          and restored.flags == actual.flags and bool(restored.search("GAME")) == bool(actual.search("GAME")),
+          f"合法参数完整保留真实正则行为：{expression}")
+for expression in ('re.compile("^game$", pattern="other")',
+                   're.compile("^game$", re.I, flags=re.M)',
+                   're.compile(pattern="^game$", pattern="other")',
+                   're.compile("^game$", re.I, re.M)', 're.compile(flags=re.I)'):
+    try:
+        eval(expression, {"re": re})
+    except (TypeError, SyntaxError):
+        pass
+    else:
+        check(False, f"重复或缺失参数必须被 Python 拒绝：{expression}")
+    result = probe('import re\nconfig = {"windows": {"title": ' + expression + '}}\n')
+    check(result.get("title_resolved") is False, f"非法参数不能被探针标记已解析：{expression}")
+for expression in ('re.compile(pattern="^game$", **{"flags": re.I})',
+                   're.compile(*["^game$"], flags=re.I)'):
+    check(eval(expression, {"re": re}).search("GAME") is not None, "展开参数的运行时对照合法")
+    result = probe('import re\nconfig = {"windows": {"title": ' + expression + '}}\n')
+    check(result.get("title_resolved") is False, "探针仍拒绝不支持的参数展开，不猜测 flags")
+
+print("\nmatch 捕获会覆盖旧常量，局部捕获不会")
+for subject, pattern, expected in (
+    ('{"flags": re.I}', '{"flags": FLAGS}', re.I),
+    ('re.I', 'FLAGS', re.I),
+    ('[re.I]', '[*FLAGS]', [re.I]),
+    ('{"flags": re.I}', '{**FLAGS}', {"flags": re.I}),
+    ('[re.I]', '[FLAGS]', re.I),
+    ('{"flags": re.I}', '{"flags": FLAGS} | {"other": FLAGS}', re.I),
+):
+    declarations = f'import re\nFLAGS = 0\nmatch {subject}:\n    case {pattern}:\n        pass\n'
+    namespace = {}
+    exec(declarations, namespace)
+    check(namespace["FLAGS"] == expected, f"真实 Python 捕获名发生绑定：{pattern}")
+    tail = 'config = {"windows": {"title": re.compile("^game$", FLAGS)}}\n'
+    result = probe(declarations + tail)
+    check(result.get("title_resolved") is False and "title_regex_flags" not in result,
+          f"捕获清除旧 FLAGS，不误报 0：{pattern}")
+    recovered = probe(declarations + 'FLAGS = re.I\n' + tail)
+    check(recovered.get("title_resolved") is True and recovered.get("title_regex_flags") == int(re.I),
+          f"捕获后的无条件赋值可恢复：{pattern}")
+for local_scope in ('def unused():\n    match {"flags": re.I}:\n        case {"flags": FLAGS}:\n            pass\n',
+                    'class Local:\n    FLAGS = re.I\n',
+                    'local = [FLAGS for FLAGS in [re.I]]\n'):
+    result = probe('import re\nFLAGS = 0\n' + local_scope
+                   + 'config = {"windows": {"title": re.compile("^game$", FLAGS)}}\n')
+    check(result.get("title_resolved") is True and result.get("title_regex_flags") == 0,
+          "函数/类/推导式的局部绑定不污染模块常量")
 
 print("\n" + ("失败 %d 项" % len(failures) if failures else "全部通过"))
 sys.exit(1 if failures else 0)

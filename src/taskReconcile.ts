@@ -22,7 +22,7 @@ export function reconcileCachedTaskList(
     return schema ? {
       ...task,
       displayName: schema.displayName || task.displayName,
-      kind: schema.kind || task.kind || 'onetime',
+      kind: task.kind || schema.kind || 'onetime',
     } : task;
   });
 }

@@ -1,6 +1,8 @@
 """Exercise game launch arguments through the connection CLI without Windows or ok."""
 
 import json
+import os
+import py_compile
 import subprocess
 import sys
 import unittest
@@ -210,6 +212,42 @@ class ConnectGameLaunchArgumentsTest(unittest.TestCase):
         )
         self.assert_launch("--package-config")
 
+    def test_dynamic_arguments_read_current_source_despite_stale_bytecode(self):
+        self.write_config(
+            "'launch_arguments': launch",
+            "def launch():\n    return '--old'\n",
+        )
+        source = self.project / "config.py"
+        original_stat = source.stat()
+        py_compile.compile(str(source), doraise=True)
+        source.write_text(source.read_text(encoding="utf-8").replace("--old", "--new"),
+                          encoding="utf-8")
+        os.utime(source, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+        self.assert_launch("--new")
+
+    def test_pure_wrapper_uses_runtime_export_and_keeps_callback_lazy(self):
+        self.write_config(
+            "'launch_arguments': launch",
+            "import sys\n"
+            "from pathlib import Path\n"
+            "Path('imported.txt').write_text('imported', encoding='utf-8')\n"
+            "def launch():\n"
+            "    assert sys.modules['config'].config is config\n"
+            "    with Path('called.txt').open('a', encoding='utf-8') as stream:\n"
+            "        stream.write('called\\n')\n"
+            "    return '--wrapped'\n",
+        )
+        (self.project / "config.py").rename(self.project / "settings.py")
+        (self.project / "config.py").write_text("from settings import config\n", encoding="utf-8")
+        completed, payload, events = self.connect(running=True)
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertTrue(payload.get("ok"), payload)
+        self.assertFalse(any(event["event"] == "execute" for event in events), events)
+        self.assertFalse((self.project / "imported.txt").exists())
+        self.assertFalse((self.project / "called.txt").exists())
+        self.assert_launch("--wrapped")
+        self.assertEqual((self.project / "called.txt").read_text(encoding="utf-8"), "called\n")
+
     def test_config_import_and_callback_resolve_resources_from_project_entry(self):
         (self.project / "import-arguments.txt").write_text(
             "--import=project", encoding="utf-8"
@@ -274,7 +312,9 @@ class ConnectGameLaunchArgumentsTest(unittest.TestCase):
             "    Path('called.txt').write_text('called', encoding='utf-8')\n"
             "    return '--dynamic'\n",
         )
-        for flags, running in (((), True), (("--disconnect",), False)):
+        devices_folder = None
+        for running in (True, False):
+            flags = () if running else ("--disconnect", "--devices-folder", devices_folder)
             with self.subTest(flags=flags, running=running):
                 completed, payload, events = self.connect(*flags, running=running)
                 self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
@@ -282,6 +322,8 @@ class ConnectGameLaunchArgumentsTest(unittest.TestCase):
                 self.assertFalse(any(event["event"] == "execute" for event in events), events)
                 self.assertFalse((self.project / "imported.txt").exists())
                 self.assertFalse((self.project / "called.txt").exists())
+                if running:
+                    devices_folder = payload["devices_folder"]
 
 
 if __name__ == "__main__":

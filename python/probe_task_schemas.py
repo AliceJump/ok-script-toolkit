@@ -10,7 +10,6 @@
 """
 import ast
 import importlib
-import importlib.util
 import json
 import os
 import shutil
@@ -18,8 +17,13 @@ import sys
 import tempfile
 from enum import Enum
 
-import project_store
-from project_runtime import detect_config_folder, load_account_store_module, resolve_run_dir
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import project_store  # noqa: E402
+from project_runtime import (detect_config_folder, import_config_selection, load_account_store_module,
+                             read_config_selection_sources, resolve_run_dir)  # noqa: E402
+from probe_window_config import (ConfigResolutionError, _config_path_to_module,
+                                 _resolve_config_path, _resolve_config_selection)  # noqa: E402
 
 sys.stdout.reconfigure(encoding="utf-8")
 sys.stderr.reconfigure(encoding="utf-8")
@@ -51,7 +55,7 @@ def _po_string(fragment):
 
 
 def load_po_catalog(project_dir, locale, po_directory="i18n", domain="ok"):
-    """直接读取目标项目 PO，返回 msgid -> msgstr；空译文回退 msgid。"""
+    """直接读取目标项目 PO，返回 msgid -> msgstr；跳过 fuzzy，空译文回退 msgid。"""
     po_root = po_directory if os.path.isabs(po_directory) else os.path.join(project_dir, po_directory)
     file_path = os.path.join(po_root, locale, "LC_MESSAGES", f"{domain}.po")
     if not os.path.isfile(file_path):
@@ -60,14 +64,19 @@ def load_po_catalog(project_dir, locale, po_directory="i18n", domain="ok"):
     msgid = None
     msgstr = None
     section = None
+    is_fuzzy = False
 
     def flush():
-        nonlocal msgid, msgstr, section
+        nonlocal msgid, msgstr, section, is_fuzzy
         if msgid:
-            catalog[msgid] = msgstr or msgid
+            if is_fuzzy:
+                catalog.setdefault(msgid, msgid)
+            else:
+                catalog[msgid] = msgstr or msgid
         msgid = None
         msgstr = None
         section = None
+        is_fuzzy = False
 
     with open(file_path, encoding="utf-8") as stream:
         for raw in stream:
@@ -75,7 +84,19 @@ def load_po_catalog(project_dir, locale, po_directory="i18n", domain="ok"):
             if not line:
                 flush()
                 continue
+            if line.startswith("#,"):
+                if msgid is not None and section in ("msgstr", "msgstr_plural"):
+                    flush()
+                flags = [flag.strip() for flag in line[2:].split(",")]
+                if "fuzzy" in flags:
+                    is_fuzzy = True
+                continue
             if line.startswith("#"):
+                continue
+            if line.startswith("msgctxt "):
+                if msgid is not None:
+                    flush()
+                section = "msgctxt"
                 continue
             if line.startswith("msgid "):
                 if msgid is not None:
@@ -84,9 +105,19 @@ def load_po_catalog(project_dir, locale, po_directory="i18n", domain="ok"):
                 msgstr = ""
                 section = "msgid"
                 continue
+            if line.startswith("msgid_plural "):
+                section = "msgid_plural"
+                continue
             if line.startswith("msgstr "):
                 msgstr = _po_string(line[7:])
                 section = "msgstr"
+                continue
+            if line.startswith("msgstr[0] "):
+                msgstr = _po_string(line[10:])
+                section = "msgstr"
+                continue
+            if line.startswith("msgstr["):
+                section = "msgstr_plural"
                 continue
             if line.startswith('"'):
                 value = _po_string(line)
@@ -542,7 +573,7 @@ def collect_project_store_groups(config, project_dir, catalog, broken, gui_names
 KNOWN_MULTI_ACCOUNT_GLOBAL_GROUPS = {"Game Hotkey Config", "Zip Line Config"}
 
 # 沙箱根目录由 project_runtime.resolve_run_dir 决定；两个宿主都显式传自己的路径。
-def collect_multi_account(project_dir, tasks, broken, global_groups):
+def collect_multi_account(project_dir, tasks, broken, global_groups, config_module=None, *, config_path=None):
     """探测多账户存储，返回只读概要与「打开数据位置」的路径。
 
     存储位置与执行器一致：沙箱 `<run_dir>/configs/` 优先——执行器
@@ -553,7 +584,7 @@ def collect_multi_account(project_dir, tasks, broken, global_groups):
     `.vscode/ok-script-toolkit`，JetBrains 宿主会拿到一个根本不存在、也永远不会被
     读写的路径（它的沙箱是 `.idea/ok-script-toolkit`）。
     """
-    config_folder = detect_config_folder(project_dir)
+    config_folder = detect_config_folder(project_dir, config_module, config_path=config_path)
     sandbox_path = os.path.join(
         resolve_run_dir(project_dir), "configs", "account_scoped_overrides.json"
     )
@@ -688,6 +719,10 @@ def force_headless(cfg):
     return cfg
 
 
+def _import_project_config(project_dir, *, selection=None, source_bytes=None):
+    return import_config_selection(project_dir, selection or _resolve_config_selection(project_dir), source_bytes)
+
+
 def main():
     global _ACTIVE_TEMP_DIR
     if len(sys.argv) < 2:
@@ -701,11 +736,28 @@ def main():
     sys.path.insert(0, project_dir)
     os.chdir(project_dir)
 
+    selection = _resolve_config_selection(project_dir)
+    config_path = selection.source_path if selection else None
+    config_module_name = _config_path_to_module(project_dir, selection.runtime_path) if selection else None
+    if not config_module_name:
+        raise ConfigResolutionError("missing_config_module")
+
+    config_sources = read_config_selection_sources(project_dir, selection)
+
+    def ensure_selection_unchanged():
+        if (_resolve_config_selection(project_dir) != selection
+                or read_config_selection_sources(project_dir, selection) != config_sources):
+            raise ConfigResolutionError("config_changed_during_schema_probe: refresh_to_retry")
+
     temp_dir = tempfile.TemporaryDirectory(prefix="ok-script-toolkit-probe-")
     _ACTIVE_TEMP_DIR = temp_dir
-    source_config_folder = detect_config_folder(project_dir)
+    source_config_folder = detect_config_folder(project_dir, config_module_name, config_path=config_path)
     temp_config_folder = os.path.join(temp_dir.name, "configs")
-    source_config_path = os.path.join(project_dir, source_config_folder)
+    source_config_path = (
+        source_config_folder
+        if os.path.isabs(source_config_folder)
+        else os.path.join(project_dir, source_config_folder)
+    )
     if os.path.isdir(source_config_path):
         shutil.copytree(source_config_path, temp_config_folder, dirs_exist_ok=True)
 
@@ -715,9 +767,10 @@ def main():
     from ok.util.config import Config
 
     original_get_relative_path = ok_file.get_relative_path
+    redirected_names = {"configs", os.path.normcase(str(source_config_folder))}
 
     def sandboxed_get_relative_path(*files):
-        if files and os.path.normcase(str(files[0])) == "configs":
+        if files and os.path.normcase(str(files[0])) in redirected_names:
             return os.path.normpath(os.path.join(temp_config_folder, *files[1:]))
         return original_get_relative_path(*files)
 
@@ -727,10 +780,10 @@ def main():
     ok_config.get_relative_path = sandboxed_get_relative_path
     Config.config_folder = temp_config_folder
 
-    try:
-        from src.config import config
-    except Exception:
-        from config import config
+    ensure_selection_unchanged()
+    config, config_module_name = _import_project_config(project_dir, selection=selection,
+                                                       source_bytes=config_sources)
+    ensure_selection_unchanged()
 
     from ok import OK
     from task_visibility import install_all_registered_tasks
@@ -767,6 +820,14 @@ def main():
 
         schemas = {}
         broken = []
+        for failed_key, err_msg in getattr(getattr(ok, "task_manager", None), "init_task_errors", ()) or ():
+            broken.append({"task": failed_key, "error": err_msg})
+            schemas[failed_key] = {
+                "fields": [],
+                "broken": True,
+                "error": err_msg,
+                "locale": locale,
+            }
         for task_key, cls_name, task_kind, task in tasks:
             try:
                 default_config = dict(getattr(task, "default_config", {}) or {})
@@ -830,11 +891,14 @@ def main():
         gui_names = load_gui_group_names(project_dir, cfg)
         global_groups = collect_global_config_groups(ok, catalog, broken, gui_names)
         global_groups.extend(collect_project_store_groups(cfg, project_dir, catalog, broken, gui_names))
-        multi_account = collect_multi_account(project_dir, tasks, broken, global_groups)
+        multi_account = collect_multi_account(project_dir, tasks, broken, global_groups,
+                                              config_module_name, config_path=config_path)
+        ensure_selection_unchanged()
 
         result = json.dumps({
             "ok": True,
-            "total": len(tasks),
+            "config_module": config_module_name,
+            "total": len(tasks) + len(getattr(getattr(ok, "task_manager", None), "init_task_errors", ()) or ()),
             "broken": broken,
             "schemas": schemas,
             "globalConfigGroups": global_groups,
@@ -856,6 +920,9 @@ if __name__ == "__main__":
         main()
     except Exception as e:
         _cleanup_probe_temp_dir()
-        sys.stdout.write(json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"}, ensure_ascii=False) + "\n")
+        response = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        if isinstance(e, ConfigResolutionError):
+            response["error_code"] = e.error_code
+        sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
         sys.stdout.flush()
         os._exit(1)

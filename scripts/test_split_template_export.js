@@ -769,15 +769,19 @@ test('successful publication retains changed or unreadable backups and keeps the
     const crop = path.join(f.target, '保存 button_1920x1080_10_20_30x20_2_4.png');
     const originalPath = target === 'split-crop' || target === 'unreadable-backup' ? crop : enumFile;
     const originalBytes = fs.readFileSync(originalPath);
-    const descriptor = fs.openSync(originalPath, 'r+');
+    const open = fs.openSync;
+    // On Windows NTFS, an open handle inside assets/images blocks renaming the parent
+    // assets/images directory to old-images with EPERM. For packed-nested-enum, capture
+    // the descriptor on the moved backup inode immediately after old-images is renamed,
+    // before the post-backup revision check and final coco_annotations.json commit.
+    let descriptor = target === 'packed-nested-enum' ? undefined : open(originalPath, 'r+');
     const link = fs.linkSync;
     const rename = fs.renameSync;
-    const open = fs.openSync;
     let committed = false;
     let observedError;
     const editOldDescriptor = () => {
       committed = true;
-      if (target !== 'unreadable-backup') {
+      if (target !== 'unreadable-backup' && descriptor !== undefined) {
         const bytes = Buffer.from('external edit through retained descriptor');
         fs.writeSync(descriptor, bytes, 0, bytes.length, 0);
         fs.ftruncateSync(descriptor, bytes.length);
@@ -790,6 +794,9 @@ test('successful publication retains changed or unreadable backups and keeps the
     };
     fs.renameSync = (from, to) => {
       const result = rename(from, to);
+      if (target === 'packed-nested-enum' && from === path.join(f.assets, 'images') && path.basename(to) === 'old-images') {
+        descriptor = open(path.join(to, 'Labels.py'), 'r+');
+      }
       if (target === 'packed-nested-enum' && to === path.join(f.assets, 'coco_annotations.json') && path.basename(from) === 'coco_annotations.json') editOldDescriptor();
       return result;
     };
@@ -806,7 +813,12 @@ test('successful publication retains changed or unreadable backups and keeps the
         observedError = error;
         return error instanceof PublishedTemplateBackupsChangedError;
       });
-    } finally { fs.linkSync = link; fs.renameSync = rename; fs.openSync = open; fs.closeSync(descriptor); }
+    } finally {
+      fs.linkSync = link;
+      fs.renameSync = rename;
+      fs.openSync = open;
+      if (descriptor !== undefined) fs.closeSync(descriptor);
+    }
     assert(committed, 'change the old inode after its backup check, at the last successful installation');
     assert(observedError.message.includes('Templates were published'));
     assert(observedError.paths.length > 0);
@@ -966,12 +978,15 @@ test('failed publication retains late descriptor writes while restoring the prev
         throw new Error('injected final Packed failure');
       }
       const result = rename(from, to);
-      if (format === 'packed' && to === path.join(f.assets, 'images')) {
-        if (path.basename(from) === 'images') descriptor = fs.openSync(enumFile, 'r+');
-        else if (path.basename(from) === 'old-images' && descriptor !== undefined) {
-          fs.writeFileSync(descriptor, 'late external write after the quarantine comparison');
-          lateWrite = true;
-        }
+      if (format === 'packed' && from === path.join(f.assets, 'images')
+        && path.basename(to) === 'images' && path.basename(path.dirname(to)).startsWith('.ok-toolkit-export-')) {
+        // On Windows NTFS, open the quarantined inode immediately after the directory move
+        // so renaming assets/images -> stage/images is not blocked by an open handle.
+        descriptor = fs.openSync(path.join(to, 'Labels.py'), 'r+');
+      } else if (format === 'packed' && to === path.join(f.assets, 'images')
+        && path.basename(from) === 'old-images' && descriptor !== undefined) {
+        fs.writeFileSync(descriptor, 'late external write after the quarantine comparison');
+        lateWrite = true;
       }
       return result;
     };

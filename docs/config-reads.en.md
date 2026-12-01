@@ -21,8 +21,8 @@
 |---|---|---|---|---|---|
 | **A** | **① ② ④** | Enum 3 + template directory 1 + i18n 4 + characters 5 + effects 1 + Position publication paths 2 | **16** | Team conventions plus personal overrides; no `config.py` in ordinary accessors | `projectConfig.ts` `xxxSetting()`; child `OkScriptToolkitSettings.xxx()` |
 | **B** | **② ③ ④** | `templates.cocoAnnotations` | **1** | Project convention or `config.py`; no personal preferences | `cocoFeaturePath.ts` / child `core/CocoFeaturePath.kt` |
-| **C** | **③** | `windows.{exe, title, hwnd_class, launch_arguments, args}` | **5**, plus 2 unused fields (§9) | `config.py` only; interactive title-regex fallback | `python/probe_window_config.py` |
-| **D** | **① ④** | `displayLocale` / `enableInlayHints` / `annotationKeybindings` / `enableTemplateGallery` / `okScriptProjectPath` / `okScriptPython` / `captureMethod` | **7**, 6 per host | Personal/machine preferences; no project files | `getConfiguration().get()`; child `SettingsState` |
+| **C** | **③** | `windows.{exe, title, title_is_regex, title_regex_flags, title_resolved, hwnd_class, top_hwnd_class, launch_arguments, args}` | **9**, plus 1 unused field (§9) | `config.py` only; interactive title-regex fallback | `python/probe_window_config.py` |
+| **D** | **① ④** | `displayLocale` / `enableInlayHints` / `annotationKeybindings` / `copyCoordsSpace` / `enableTemplateGallery` / `okScriptProjectPath` / `okScriptPython` / `captureMethod` | **8** (parent 7, child 6) | Personal/machine preferences; no project files | `getConfiguration().get()`; child `SettingsState` |
 | **E** | Independent discovery (`okScriptProjectPath` → detection) | Project root resolution | **2 paths** | Where to find the project | Parent `resolveProjectDir()`; child `core/ProjectDirResolution.kt` |
 | **F** | **② ④** | `executor.startupHooks.{before,after}ConfigImport` | **2** | Convention + built-in fallback; no IDE setting; executor only | `python/run_executor.py` |
 
@@ -106,7 +106,7 @@ Parsed data maps effect ID → description/category, both from that file. Adding
 | `positionJsonPath` | `position.jsonPath` | `src/scene/positions.json` |
 | `positionPythonDirectory` | `position.pythonDirectory` | `src/scene` |
 
-Both use personal preference → project convention → default. Publishing settings show the source and allow changing or clearing overrides. Empty input resets the override; absolute paths, traversal, the project root itself, and symlink escapes are rejected before writes. Python publication protects handwritten modules; existing custom JSON targets require explicit overwrite confirmation. These fields do not decide the authoring source or `self.pos` indexing. See [Position Resource Contract](box-resources.en.md).
+Both use personal preference → project convention → default and are registered in `conventionSources()` for provenance inspection and one-click reset. Publishing settings show the source and allow changing or clearing overrides. Empty input resets the override; absolute paths, traversal, the project root itself, and symlink escapes are rejected before writes. Python publication protects handwritten modules; existing custom JSON targets require explicit overwrite confirmation. These fields do not decide the authoring source or `self.pos` indexing. See [Position Resource Contract](box-resources.en.md).
 
 ### 2.6 Executor-Only `executor.startupHooks`
 
@@ -144,50 +144,66 @@ No personal preference layer or provenance-panel entry: these describe project f
 
 ---
 
-## 4. Type C · ③: `config.py` Only (Window Matching, 4 Settings)
+## 4. Type C · ③: `config.py` Only (Window Matching, 6 Settings)
 
-No IDE/convention layers. Unavailable usable configuration falls back **interactively** to a window-title regex.
+No IDE/convention layers. A missing window target falls back **interactively** to a window-title regex. A declared title or regex flags that cannot be determined statically block connection, capture, and warmup; they never fall back to matching by executable alone.
 
-Of the seven outputs below, `coco_feature_json` is an **intermediate layer** in type B, not a terminal setting; `top_hwnd_class` / `capture_method` have unused consumers described in §9.
+Of the outputs below, `coco_feature_json` is an **intermediate layer** in type B, not a terminal setting; `capture_method` is an unwired field described in §9.
 
 **Script:** `python/probe_window_config.py`, safe AST parsing **without importing project code**. Callers: parent `src/screenshotCapture.ts` `probeWindowConfig()`, child `core/ScreenshotCapture.kt`, and Python `connect_game.py` / `capture_game_window.py` importing probe helpers. Child `core/OkProjectDataService` uses the same probe for template paths; the instance probe is on `ScreenshotCapture`, while `detectPythonPath` / `detectProjectDir` belong to the service itself.
 
-Window and template matching share a probe because each Python process costs roughly hundreds of milliseconds and reads the same file/AST. Locate `config.py` through imports in `main.py` / `run.py` / `run_task.py`, then fall back to `src/config.py` / `config.py`.
+Window and template matching share a probe because each Python process costs roughly hundreds of milliseconds and reads the same file/AST. Locate the configuration through imports in `main.py` / `run.py` / `run_task.py`, including statically identifiable package re-exports. The final module-level binding is used. A declared import that is missing or ambiguous returns `ok: false` with `error_code: CONFIG_RESOLUTION_FAILED`; hosts stop capture and publication instead of switching to another configuration or a manual target. Only when no import declares a configuration does discovery use the existing `src/config.py` / `config.py` and package fallbacks. A project with no configuration declaration or default file can still use manual capture.
+
+**Static source and runtime export:** AST readers use the final dictionary's `config_path` for window, task, and directory declarations. Capture, schemas, overlay, and the executor import the runtime configuration entry at `config_runtime_path`; task and schema `config_module` values use that same runtime identity. This executes `blur_area` / `screenshot_processor` installation after a wrapper's `from settings import config`. Plain dictionary exports and verifiable module exports remain supported. Runtime window fields, task registrations, and the configuration directory must match the static declarations, or the operation returns `CONFIG_RESOLUTION_FAILED`. Import and screenshot publication check the entire export chain and parent packages. Parents that verifiably re-export the same dictionary participate in wrapper validation while the explicit runtime module identity remains unchanged. Capture also tracks imported project helpers; a newly preferred entry, a wrapper-only edit, or stale bytecode cannot bypass those checks. Repeated captures reload project helpers together with the configuration so mask callbacks cannot keep modifying the previous dictionary.
+
+**Application entrypoints are not executed:** `main.py` / `run.py` / `run_task.py` provide declarations only. Direct changes to the selected config, or passing it or its aliases to an unconfirmed call in the entrypoint, are rejected; move that initialization into the actual configuration module. Startup through import-verified `ok.OK(config)` chains, unrelated setup calls, and uncalled function definitions remain supported. This check treats config expressions passed to calls conservatively; it does not promise to recognize every read-only helper call.
+
+**Account and directory confirmation:** account commands and connection directory selection do not execute project configuration, so they accept direct dictionaries and wrappers containing only plain re-exports. A wrapper requiring runtime directory confirmation returns a structured error before account seeding or connection. Connection may import the verified selection later, solely to resolve dynamic arguments immediately before launching the game; this does not bypass directory confirmation. Schema and overlay imports use temporary sandboxes that are discarded on failure. For these wrappers, the executor installs redirection first and publishes project defaults and global snapshots to its persistent sandbox only after validation. An actual Config / store path request during the unconfirmed import fails explicitly instead of silently using defaults or an old sandbox. Existing sandbox account edits remain preserved. Explicit executor `--config-module` arguments still select the caller's module and are not silently replaced by `main.py` discovery.
 
 **Outputs (last-line JSON):**
 
 | Key | Purpose | Consumer |
 |---|---|---|
-| `exe` | Game process names for window discovery | Both screenshot hosts; `connect_game.py` |
-| `title` | Window-title regex | Same |
-| `hwnd_class` | Window class | Same |
-| `top_hwnd_class` | Top-level class for embedded windows | See §9 |
+| `config_path` / `config_runtime_path` | Static dictionary source / runtime export source | AST readers use the first; runtime imports and host module identity use the second |
+| `config_source_paths` | Entrypoint declaration and complete re-export chain | Capture verifies the same selection chain before publication |
+| `exe` | Game process names for window discovery | Both screenshot hosts; `capture_game_window.py`; `connect_game.py` |
+| `title` | Window title (literal or regex pattern text) | Same |
+| `title_is_regex` | Whether `title` came from `re.compile(...)` | `screenshotCapture.ts`, `capture_game_window.py`, `connect_game.py` (restores `re.Pattern` for `find_hwnd`) |
+| `title_regex_flags` | Static regex flags (integer, `re` flags, bitwise OR, or simple module constants) | Both screenshot hosts, `capture_game_window.py`, and `connect_game.py` retain matching options such as case-insensitivity |
+| `title_resolved` | Whether the declared title and its flags were resolved statically; omitted or explicit `None` titles are resolved | Both hosts retain `false`, which Python rejects before window lookup. With `project_dir`, every capture request revalidates the current project target, including retries after restarting the worker. Without `project_dir`, an omitted field intentionally retains legacy caller-provided target semantics; explicit `false` is still rejected |
+| `hwnd_class` | Primary window class; can identify a class-only target | Both screenshot hosts, `capture_game_window.py`, and `connect_game.py` |
+| `top_hwnd_class` | Auxiliary top-level class for embedded windows; requires a primary exe, title, or `hwnd_class` target | Forwarded by both hosts to Python; upstream uses it for auxiliary windows after selecting the main window, so it cannot identify an automatic target by itself |
 | `launch_arguments` (`windows.launch_arguments`) | Game startup arguments such as `-start=xxx_launcher` | `connect_game.py` follows the framework field: a string or a zero-argument callback returning a string or `None` |
 | `args` (`windows.args`) | Legacy toolkit startup arguments, as a string or list | `connect_game.py` uses this only when `launch_arguments` is absent; an explicit empty string or `None` does not fall back |
 | `capture_method` | Project-declared capture backend | See §9 |
 | `coco_feature_json` | Runtime template path | Intermediate layer in §3 |
 
-Window discovery and the probe remain static. Only when the game needs to be started does `connect_game.py` resolve its arguments: literal strings retain their quotes and internal spaces, while dynamic values or declarations followed by further statements load the selected config module under its real package name. This also honors arguments assigned or updated after the initial dictionary. A callback runs once per actual launch; an existing window or a disconnect does not import the config or invoke it. Import and callback errors stop the launch instead of silently dropping arguments. The connection helper does not initialize a full framework runtime for callbacks; callbacks that require application services should use the framework task-start path. The executor already uses that path and does not append arguments a second time.
+Window discovery and the probe remain static. Only when the game needs to be started does `connect_game.py` resolve its arguments: literal strings retain their quotes and internal spaces, while dynamic values or declarations followed by further statements load the verified selection through its runtime export under the real package name. Config sources and package parents are compiled from verified source bytes rather than stale bytecode. This also honors exact launch-only assignments or literal-dictionary updates after the initial dictionary, with literal values, name references, or lazy lambdas. Other window fields, directory changes, and mutations in entrypoints or re-export wrappers remain subject to the existing strict checks. A callback runs once per actual launch; an existing window or a disconnect does not import the config or invoke it. Import and callback errors stop the launch instead of silently dropping arguments. The connection helper does not initialize a full framework runtime for callbacks; callbacks that require application services should use the framework task-start path. The executor already uses that path and does not append arguments a second time.
+
+**Capture request source:** hosts adopting this protocol must send `target_source: "project"` for detected targets and `target_source: "manual"` for an explicitly entered, nonempty title pattern. VS Code implements this marker. Automatic requests use the current probe result instead of replaying stale window fields. Manual requests retain user input but cannot bypass an unresolved declared configuration or title. With `project_dir`, an older request without this marker is accepted only when the project still has an automatic primary target; otherwise the caller must supply the manual marker. Without `project_dir`, legacy caller-supplied targets remain supported. An explicitly configured empty `re.compile("")` is still a project regex; blank interactive input is rejected.
+
+**Submodule rollout:** a JetBrains host that does not send the marker has its manual request with a project directory rejected when no automatic target exists and uses the automatic target instead of the entered pattern when one does exist. A complete release requires merging the child request adaptation and then updating the parent gitlink; the Python update alone does not complete adoption by both hosts.
 
 **Static parsing boundaries (`_extract_value`):**
 
-- Supports `os.path.join("assets", "coco_annotations.json")`, pathlib `Path("a") / "b"`, and `re.compile("...")`.
-- Variables return `None`; AST cannot statically evaluate them, so callers fall back.
+- Supports `os.path.join("assets", "coco_annotations.json")`, pathlib `Path("a") / "b"`, and static positional or keyword `re.compile(pattern="...", flags=re.I)` arguments.
+- Unresolved window titles or flags return `title_resolved: false`. Missing or ambiguous configuration bindings return `CONFIG_RESOLUTION_FAILED`; these cases do not use an unconstrained target or another configuration. Optional fields retain their documented unknown-value behavior.
 - Only `join` with `func.value.attr == "path"` matches, excluding `str.join`.
 
 **Lazy discovery + background refresh:** synchronous consumers treat unprobed values as undeclared (existing behavior), launching discovery in the background. After discovery, invalidate snapshots, rebuild watchers, and broadcast. On config changes, **reprobe → refresh data → rebuild watchers**, avoiding reads with stale paths.
 
 ---
 
-## 5. Type D · ① ④: Personal/Machine Settings (7 Total, 6 per Host)
+## 5. Type D · ① ④: Personal/Machine Settings (8 Total: Parent 7, Child 6)
 
-IDE settings plus their own defaults only; neither conventions nor `config.py` participate. `annotationKeybindings` exists only in the parent; `enableTemplateGallery` only in the child.
+IDE settings plus their own defaults only; neither conventions nor `config.py` participate. `annotationKeybindings` and `copyCoordsSpace` exist only in the parent; `enableTemplateGallery` only in the child.
 
 | IDE key | Purpose | Why outside project resolution | Default |
 |---|---|---|---|
 | `displayLocale` | Inlay language; `auto` follows IDE | UI preference | `auto` |
 | `enableInlayHints` | Inline language values/effect descriptions | UI preference | `true` |
-| `annotationKeybindings` | `drawBbox` / `copyCoords` / `deleteMode` / `undo` / `redo` / `copy` / `paste` / `deleteSelected` / `prevImage` / `nextImage` | UI preference | See `package.json` |
+| `annotationKeybindings` | `drawBbox` / `copyCoords` / `deleteMode` / `undo` / `redo` / `copy` / `paste` / `deleteSelected` / `prevImage` / `nextImage` / `cycleMode` | UI preference | See `package.json` |
+| `copyCoordsSpace` | Add space after commas when copying normalized coordinates (`0.1, 0.2` vs `0.1,0.2`) | Personal formatting preference | `true` |
 | `enableTemplateGallery` | Template asset gallery view | UI preference | `true` |
 | `okScriptProjectPath` | Root containing project `src/config.py` | Machine paths differ | Empty, auto-discovery |
 | `okScriptPython` | Python for tasks/scripts | Machine-specific | Empty; prefer target `.venv/Scripts/python.exe` |
@@ -198,6 +214,7 @@ IDE settings plus their own defaults only; neither conventions nor `config.py` p
 | Key | Parent | Child | Reason |
 |---|---|---|---|
 | `annotationKeybindings` | ✅ | ❌ | Child uses native IntelliJ keymap |
+| `copyCoordsSpace` | ✅ | ❌ | Parent coordinate-copy formatting toggle |
 | `enableTemplateGallery` | ❌ | ✅ | Parent gallery is always enabled |
 
 ---
@@ -264,20 +281,20 @@ Check all eight before modifying configuration reads; violations fail silently.
 | VS Code | ① `package.json` configuration ② six `package.nls*.json` files ③ pure `xxxResolved()` with `{value, layer}` ④ `xxxSetting()` using `ideSetting()` ⑤ provenance registry ⑥ six `l10n/bundle.l10n*.json` files |
 | JetBrains | ① `SettingsState` field ② `KEY_*` constant ③ `personal(KEY_X)` ④ configurable `recordIfChanged` + UI + `reset()` ⑤ `ConventionPersonal` + registry ⑥ six `OkScriptToolkitBundle*.properties` files |
 
-Guards: parent `scripts/test_convention_sources.js` checks `package.json` keys and every `ideSetting` consumer; child `OverrideKeyParityTest` enforces declaration = consumption = change-tracking sets, including counts.
+Guards: parent `scripts/test_convention_sources.js` checks `package.json` keys and every `ideSetting` consumer (including 2-arg scoped calls); child `OverrideKeyParityTest` enforces declaration = consumption = change-tracking sets, including counts.
 
 ---
 
 ## 9. Known Inconsistencies and Open Questions
 
-These retain the initial audit record. Item 4 is implemented in both export entry points; ordinary accessors/provenance do not directly include that probe layer. Other rows record historical risks, not failures reproduced in this pass.
+These retain the initial audit record. Items 2, 3, and 4 are resolved in the current version:
 
-| # | Observation | Kind | Recommendation |
+| # | Observation | Kind | Status & Recommendation |
 |---|---|---|---|
 | 1 | Probe extracts `windows.capture_method` with no host consumers | Unused extraction | Connect it or remove extraction; prefer removal because capture method is machine-specific (§5) |
-| 2 | `player_id` exists only in probe docstring | Stale comment | Update docstring |
-| 3 | Parent parses `top_hwnd_class`, but capture JSON sends only exe/title/hwnd_class | Unused field | `connect_game.py` probes it independently; pass it through or remove from `WindowConfig` |
-| 4 | Initial audit lacked the `labelEnum.path` project-fact layer; 4/7 projects declared it | Former missing layer | All four sources can participate at export. Support slash `src/data/FeatureList` and framework-normalized dotted `src.data.FeatureList` (framework strips `.py` and converts `/` to `.`) |
+| 2 | `player_id` existed only in probe docstring | Stale comment | Removed stale docstring entry in `probe_window_config.py` |
+| 3 | `top_hwnd_class` and `title` regex flag were previously omitted from `capture_game_window.py` | Fixed | Parent `screenshotCapture.ts` now forwards `top_hwnd_class` and `title_is_regex` to `capture_game_window.py`, matching `connect_game.py` window matching |
+| 4 | `labelEnum.path` project-fact layer (`template_tab.label_enum_relative_path`) | Wired | Both hosts probe `template_tab.label_enum_relative_path` as export fallback when personal/convention layers are empty |
 | 5 | `template_tab.generate_label_enum` is not consumed (framework default False; 4/7 projects True) | Missing layer | Overlaps empty path = no generation. Decide precedence before wiring; existing policy gives personal choice priority |
 | 6 | Template and character roots differ for convention reads | Unresolved | Templates accept an optional root; characters read current workspace. Clarify semantics first; see [project convention design](project-config.en.md) |
 | 7 | Historical `featureAliasesTouched` plus `overriddenKeys` mechanisms coexist | Legacy | Do not confuse them when changing aliases |

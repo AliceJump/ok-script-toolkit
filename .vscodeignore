@@ -6,6 +6,7 @@ tsconfig.json
 *.vsix
 .git/**
 .github/**
+**/.github/**
 .agents/**
 .workbuddy-ai/**
 # 协作 agent 的本地工作记录（记忆/日志）。与 .workbuddy-ai 同类 —— 属于开发工具状态，
@@ -16,6 +17,7 @@ tsconfig.json
 scripts/**
 jetbrains/**
 .gitmodules
+.gitattributes
 RELEASING*.md
 DEVELOPMENT.md
 DEVELOPMENT.en.md
@@ -46,7 +48,7 @@ python/test_*.py
 **/*.bak
 **/*.ok-script-toolkit.tmp
 # 审查/修复计划类的一次性工作目录（verification-<日期> at <时间>/ 等）。
-# 这些是开发过程产物，按 AGENTS.md 的打包红线不得进产物。用通配而不是逐个列名 ——
+# 这些是开发过程产物，按 AGENTS.md 的红线不得进产物。用通配而不是逐个列名 ——
 # 每次审查都会新建一个带时间戳的目录，逐个列名必然漏（2026-09-20 实测漏了 107 KB）。
 verification-*/
 verification */*

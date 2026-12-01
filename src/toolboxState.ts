@@ -9,6 +9,8 @@ export interface GameConnection {
   title: string;
   exe: string;
   connectedAt: number;
+  /** Absolute device-store directory confirmed by connect_game.py. */
+  devicesFolder?: string;
 }
 
 /** 工具箱共享状态：调试浮层开关 + 游戏连接。任务启动器无感复用。 */

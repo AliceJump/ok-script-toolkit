@@ -24,6 +24,10 @@ export function setCaptureLogger(logger: (message: string) => void): void {
 export interface WindowConfig {
   exe?: string[];
   title?: string;
+  title_is_regex?: boolean;
+  title_regex_flags?: number;
+  /** False when a declared title or its regex flags cannot be read statically. */
+  title_resolved?: boolean;
   hwnd_class?: string;
   top_hwnd_class?: string;
   /**
@@ -46,9 +50,13 @@ export interface WindowConfig {
 interface ProbeWindowConfigResult {
   ok: boolean;
   error?: string;
+  error_code?: string;
   config_path?: string;
   exe?: string[];
   title?: string;
+  title_is_regex?: boolean;
+  title_regex_flags?: number;
+  title_resolved?: boolean;
   hwnd_class?: string;
   top_hwnd_class?: string;
   coco_feature_json?: string | null;
@@ -59,9 +67,18 @@ interface ProbeWindowConfigResult {
 }
 
 function windowConfigFromProbe(parsed: ProbeWindowConfigResult | undefined): WindowConfig | undefined {
+  if (parsed?.error_code === 'CONFIG_RESOLUTION_FAILED') {
+    throw Object.assign(new Error(parsed.error || parsed.error_code), { code: parsed.error_code });
+  }
   if (!parsed?.ok) return undefined;
   return {
-    exe: parsed.exe, title: parsed.title, hwnd_class: parsed.hwnd_class, top_hwnd_class: parsed.top_hwnd_class,
+    exe: parsed.exe,
+    title: parsed.title,
+    title_is_regex: parsed.title_is_regex,
+    title_regex_flags: parsed.title_regex_flags,
+    title_resolved: parsed.title_resolved,
+    hwnd_class: parsed.hwnd_class,
+    top_hwnd_class: parsed.top_hwnd_class,
     cocoFeatureJson: parsed.coco_feature_json ?? undefined,
     templateFolder: parsed.template_folder,
     templateFolderDeclared: parsed.template_folder_declared === true,
@@ -100,26 +117,30 @@ export async function probeWindowConfig(projectDir: string, pythonPath: string):
   const scriptPath = path.join(path.dirname(__dirname), 'python', 'probe_window_config.py');
   if (!fs.existsSync(scriptPath)) return undefined;
   try {
-    const result = await new Promise<string>((resolve, reject) => {
+    const result = await new Promise<{ stdout: string; error: Error | null }>((resolve) => {
       execFile(pythonPath, [scriptPath, projectDir], {
         timeout: 10000,
         encoding: 'utf-8',
         windowsHide: true,
         maxBuffer: 4 * 1024 * 1024,
-      }, (error, stdout, stderr) => {
-        if (error) reject(new Error(stderr?.trim() || error.message));
-        else resolve(stdout || '');
+      }, (error, stdout) => {
+        resolve({ stdout: stdout || '', error });
       });
     });
     // 取最后一行 JSON
-    const lines = result.split('\n').filter(Boolean);
+    const lines = result.stdout.split('\n').filter(Boolean);
     for (let i = lines.length - 1; i >= 0; i--) {
+      let parsed: ProbeWindowConfigResult;
       try {
-        const parsed = JSON.parse(lines[i]) as ProbeWindowConfigResult;
-        return windowConfigFromProbe(parsed);
-      } catch { /* 跳过非 JSON 行 */ }
+        parsed = JSON.parse(lines[i]) as ProbeWindowConfigResult;
+      } catch { continue; /* 跳过非 JSON 行，不吞掉结构化配置错误 */ }
+      if (result.error && parsed?.error_code !== 'CONFIG_RESOLUTION_FAILED') return undefined;
+      return windowConfigFromProbe(parsed);
     }
-  } catch { /* Python 不可用或脚本失败 */ }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'CONFIG_RESOLUTION_FAILED') throw error;
+    // Python 不可用或普通脚本失败仍保留既有探测回退。
+  }
   return undefined;
 }
 
@@ -149,7 +170,8 @@ export async function prewarmScreenshotCapture(expectedProjectDir?: string, expe
  * 捕获游戏窗口到指定文件。
  *
  * 流程与标注管理面板的截图一致：优先从项目 config.py 自动读取窗口匹配信息，
- * 读取失败时回退到让用户输入窗口标题正则（取消则返回 cancelled）。
+ * 未声明配置或没有主窗口目标时让用户输入窗口标题正则（取消则返回 cancelled）；
+ * 已声明但缺失或无法确定的配置必须先修复，不能改用手输目标绕过。
  * 只负责把图片写到 outputPath，落库/入库由调用方处理。
  */
 export async function captureGameWindow(outputPath: string, methodOverride?: string): Promise<CaptureOutcome> {
@@ -163,37 +185,70 @@ export async function captureGameWindow(outputPath: string, methodOverride?: str
       windowConfig = windowConfigFromProbe(await getCaptureWorker(pythonPath, captureScript, projectDir).probe() as ProbeWindowConfigResult);
     } catch (error) {
       captureLogger(`[capture] probe failed: ${String(error)}`);
-      return { ok: false, reason: 'failed', error: String(error) };
+      const message = error instanceof Error ? error.message : String(error);
+      return { ok: false, reason: 'failed', error: (error as NodeJS.ErrnoException)?.code === 'CONFIG_RESOLUTION_FAILED'
+        ? tr('The declared project configuration could not be resolved: {error}', { error: message }) : message };
     }
     captureLogger(`[capture] probe_ms=${Date.now() - started}`);
   }
+  if (windowConfig?.title_resolved === false) {
+    return { ok: false, reason: 'failed', error: tr('The configured window title or regex flags could not be determined statically. Use a literal title and static regex flags in config.py before connecting or taking screenshots.') };
+  }
 
   let titleRegex: string | undefined;
+  let titleIsRegex = false;
+  let titleRegexFlags: number | undefined;
+  let titleResolved = windowConfig?.title_resolved;
   let exeNames: string[] | undefined;
   let hwndClass: string | undefined;
+  let topHwndClass: string | undefined;
+  let targetSource: 'project' | 'manual' = 'project';
 
-  if (windowConfig && (windowConfig.exe || windowConfig.title || windowConfig.hwnd_class)) {
+  const hasTitle = typeof windowConfig?.title === 'string'
+    && (windowConfig.title.length > 0 || windowConfig.title_is_regex === true);
+  if (windowConfig && (windowConfig.exe?.length || hasTitle || windowConfig.hwnd_class)) {
     exeNames = windowConfig.exe;
     titleRegex = windowConfig.title;
+    titleIsRegex = windowConfig.title_is_regex === true;
+    titleRegexFlags = windowConfig.title_regex_flags;
     hwndClass = windowConfig.hwnd_class;
+    topHwndClass = windowConfig.top_hwnd_class;
     const desc = [
       exeNames ? `exe: ${exeNames.join(', ')}` : '',
       titleRegex ? `title: ${titleRegex}` : '',
       hwndClass ? `class: ${hwndClass}` : '',
+      topHwndClass ? `top_class: ${topHwndClass}` : '',
     ].filter(Boolean).join(' | ');
     void vscode.window.showInformationMessage(tr('Auto-detected window config: {config}', { config: desc }));
   } else {
     titleRegex = await vscode.window.showInputBox({
-      prompt: tr('Enter game window title pattern (regex), or leave empty for all windows'),
-      placeHolder: tr('screenshotWindowPlaceholder'),
+      prompt: tr('Enter the game window title pattern (regex)'),
+      placeHolder: tr('For example: EndField|Unity'),
+      validateInput: value => value.trim() ? undefined : tr('Enter a non-empty window title pattern.'),
     });
     if (titleRegex === undefined) return { ok: false, reason: 'cancelled' };
+    if (!titleRegex.trim()) {
+      return { ok: false, reason: 'failed', error: tr('Enter a non-empty window title pattern.') };
+    }
+    targetSource = 'manual';
+    titleIsRegex = true;
+    titleRegexFlags = 0;
+    titleResolved = true;
   }
 
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
 
-  const windowConfigJson = (exeNames || hwndClass || titleRegex)
-    ? JSON.stringify({ exe: exeNames, title: titleRegex, hwnd_class: hwndClass })
+  const windowConfigJson = (exeNames?.length || hwndClass || topHwndClass || typeof titleRegex === 'string')
+    ? JSON.stringify({
+      exe: exeNames,
+      title: titleRegex,
+      title_is_regex: typeof titleRegex === 'string' ? titleIsRegex : undefined,
+      title_regex_flags: typeof titleRegex === 'string' ? titleRegexFlags : undefined,
+      title_resolved: titleResolved,
+      target_source: targetSource,
+      hwnd_class: hwndClass,
+      top_hwnd_class: topHwndClass,
+    })
     : undefined;
 
   return runCaptureScript(captureScript, outputPath, titleRegex, windowConfigJson, pythonPath, projectDir || undefined, methodOverride);
@@ -213,15 +268,20 @@ function runCaptureScript(
     || 'auto';
   const worker = getCaptureWorker(pythonPath, scriptPath, projectDir);
   const started = Date.now();
-  const windowConfig = configJson ? JSON.parse(configJson) : { title: titlePattern };
+  const windowConfig = configJson
+    ? JSON.parse(configJson)
+    : { title: titlePattern, title_is_regex: Boolean(titlePattern), title_regex_flags: 0, title_resolved: true, target_source: 'manual' };
   return worker.capture(outputPath, windowConfig, method).then((): CaptureOutcome => {
     captureLogger(`[capture] request_ms=${Date.now() - started}`);
     if (!fs.existsSync(outputPath)) {
       return { ok: false, reason: 'failed', error: tr('Screenshot failed: file not created') };
     }
     return { ok: true };
-  }, (error: Error): CaptureOutcome => {
+  }, (error: NodeJS.ErrnoException): CaptureOutcome => {
     captureLogger(`[capture] ${error.message}`);
-    return { ok: false, reason: 'failed', error: error.message };
+    return { ok: false, reason: 'failed', error: error.code === 'CONFIG_RESOLUTION_FAILED'
+      ? tr('The declared project configuration could not be resolved: {error}', { error: error.message })
+      : error.message === 'WINDOW_TITLE_UNRESOLVED'
+        ? tr('The configured window title or regex flags could not be determined statically. Use a literal title and static regex flags in config.py before connecting or taking screenshots.') : error.message };
   });
 }

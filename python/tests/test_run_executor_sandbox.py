@@ -5,12 +5,14 @@
 不依赖 ok 框架，可直接跑：python python/tests/test_run_executor_sandbox.py
 """
 import importlib.util
+import io
 import json
 import os
 import shutil
 import sys
 from types import ModuleType
 from unittest.mock import patch
+from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 
 from _test_tmp import make_tmp_tempdir
@@ -260,6 +262,131 @@ with make_tmp_tempdir("ok-executor-sandbox") as tmp:
                   "import-time writes remain isolated")
     finally:
         os.chdir(previous_cwd)
+
+# A rejected re-export wrapper must not permanently seed accounts from a folder
+# that runtime validation has not confirmed. Exercise main's real selection,
+# import, initial copy and import-time Config path redirects together.
+for scenario in ("invalid", "invalid_dynamic", "valid", "valid_dynamic", "existing", "existing_dynamic", "store", "pure"):
+    with make_tmp_tempdir("ok-executor-wrapper-accounts") as tmp:
+        project = Path(tmp) / "project"
+        project.mkdir()
+        run_dir = Path(tmp) / "sandbox"
+        target = run_dir / "configs" / "account_scoped_overrides.json"
+        expected_accounts = {"account_registry": {"confirmed": {}}}
+        existing_accounts = {"account_registry": {"plugin-edit": {}}}
+        for folder in ("selected-data", "dynamic-data"):
+            source = project / folder
+            source.mkdir()
+            (source / "early.json").write_text('{"value":"project"}', encoding="utf-8")
+            if not (scenario.endswith("dynamic") and folder == "selected-data"):
+                (source / target.name).write_text(json.dumps(expected_accounts), encoding="utf-8")
+        existing = scenario.startswith("existing")
+        dynamic = scenario.endswith("dynamic")
+        rejected = scenario.startswith("invalid") or dynamic or scenario == "store"
+        if existing:
+            target.parent.mkdir(parents=True)
+            target.write_text(json.dumps(existing_accounts), encoding="utf-8")
+            (target.parent / "early.json").write_text('{"value":"plugin"}', encoding="utf-8")
+        (project / "settings.py").write_text(
+            ("from ok.util.config import Config\n"
+             "early = Config('early', folder='selected-data')\n"
+             "assert early['value'] == 'project'\n" if scenario == "pure" else "")
+            + "config = {'config_folder': 'selected-data', 'windows': {'title': 'Game'}}\n",
+            encoding="utf-8",
+        )
+        dynamic_import = (
+            "from ok.util.config import Config\n"
+            "early = Config('early', folder='dynamic-data')\n"
+        ) if dynamic else ""
+        (project / "config.py").write_text(
+            "import os\nfrom settings import config\n" + dynamic_import
+            + "from ok.util.file import get_relative_path\n"
+              "resource = get_relative_path('assets', 'image.png')\n"
+            + ("store_path = get_relative_path('configs', 'account_scoped_overrides.json')\n"
+               if scenario == "store" else "")
+            + ("assert not os.path.exists(os.path.join(os.environ['OK_TOOLKIT_RUN_DIR'], "
+               "'configs', 'account_scoped_overrides.json')), 'account seed published before validation'\n"
+               if not existing else "")
+            + "assert not os.path.exists(os.path.join(os.environ['OK_TOOLKIT_RUN_DIR'], "
+              "'configs', 'ProbeGroup.json')), 'snapshot published before validation'\n"
+            + "def install(c):\n"
+            + ("    c['config_folder'] = 'changed-data'\n" if scenario.startswith("invalid") else
+               "    c['blur_area'] = lambda w, h: [(0, 0, 1, 1)]\n")
+            + "install(config)\n", encoding="utf-8",
+        )
+        if scenario == "pure":
+            (project / "config.py").write_text("from settings import config\n", encoding="utf-8")
+        fake_ok = ModuleType("ok")
+        fake_util = ModuleType("ok.util")
+        fake_file = ModuleType("ok.util.file")
+        fake_config = ModuleType("ok.util.config")
+        fake_file.get_relative_path = lambda *parts: os.path.join(os.getcwd(), *parts)
+        fake_config.get_relative_path = fake_file.get_relative_path
+
+        class WrapperImportConfig(dict):
+            config_folder = "configs"
+
+            def __init__(self, name, folder=None):
+                path = fake_config.get_relative_path(folder or self.config_folder, name + ".json")
+                super().__init__(json.loads(Path(path).read_text(encoding="utf-8"))
+                                 if os.path.exists(path) else {"value": "default"})
+
+        fake_config.Config = WrapperImportConfig
+        modules = {"ok": fake_ok, "ok.util": fake_util, "ok.util.file": fake_file,
+                   "ok.util.config": fake_config}
+        output = io.StringIO()
+        previous_cwd, previous_path = os.getcwd(), sys.path[:]
+        try:
+            os.chdir(project)
+            with ExitStack() as stack:
+                stack.enter_context(patch.dict(sys.modules, modules))
+                stack.enter_context(patch.dict(os.environ, {"OK_TOOLKIT_RUN_DIR": str(run_dir),
+                    "OK_TOOLKIT_GCONFIG": '{"ProbeGroup":{"confirmed":true}}'}))
+                stack.enter_context(patch.object(sys, "argv", ["run_executor.py", "--config-module", "config"]))
+                for name in ("read_overrides", "run_startup_hooks", "install_override_patch",
+                             "install_trigger_persistence_patch", "install_override_save_patch", "shutdown"):
+                    stack.enter_context(patch.object(mod, name))
+                stack.enter_context(patch.object(mod, "load_project_config", return_value={}))
+                stack.enter_context(patch.object(mod, "discover_pre_config_hooks", return_value=[]))
+                def after_verified(*_args):
+                    late = WrapperImportConfig("early", folder="dynamic-data")
+                    check(late["value"] == "project",
+                          f"{scenario}: confirmed wrapper permits normal dynamic Config baseline reads")
+                    raise RuntimeError("STOP_AFTER_VERIFIED_CONFIG")
+
+                validated = stack.enter_context(patch.object(
+                    mod, "install_project_startup_patches", side_effect=after_verified))
+                with redirect_stdout(output):
+                    mod.main()
+                check(validated.called is not rejected,
+                      f"{scenario}: runtime contract is checked before framework startup")
+        finally:
+            os.chdir(previous_cwd)
+            sys.path[:] = previous_path
+            for name in ("config", "settings"):
+                sys.modules.pop(name, None)
+        if rejected:
+            expected_error = ("wrapper_config_path_requires_runtime_confirmation" if dynamic or scenario == "store"
+                              else "wrapper_changed_static_config: config_folder")
+            check(expected_error in output.getvalue(),
+                  f"{scenario}: unconfirmed contract or import-time read fails explicitly")
+            if existing:
+                check(json.loads(target.read_text(encoding="utf-8")) == existing_accounts
+                      and json.loads((target.parent / "early.json").read_text(encoding="utf-8"))["value"] == "plugin",
+                      f"{scenario}: rejected import preserves existing account and ordinary sandbox edits")
+                check(not (target.parent / "ProbeGroup.json").exists(),
+                      f"{scenario}: rejected source does not publish a global snapshot")
+            else:
+                check(not target.exists(), f"{scenario}: rejected source leaves no permanent account seed")
+                check(not list(target.parent.glob("*.json")),
+                      f"{scenario}: rejected static and dynamic sources leave no baseline or snapshot")
+        else:
+            actual = json.loads(target.read_text(encoding="utf-8")) if target.exists() else None
+            check(actual == (existing_accounts if existing else expected_accounts),
+                  f"{scenario}: verified import seeds accounts and preserves existing edits")
+            check((target.parent / "early.json").exists()
+                  and (target.parent / "ProbeGroup.json").exists(),
+                  f"{scenario}: verified source publishes ordinary baseline and snapshots")
 
 print("\n" + ("全部通过" if not failures else f"失败 {len(failures)} 项"))
 sys.exit(1 if failures else 0)

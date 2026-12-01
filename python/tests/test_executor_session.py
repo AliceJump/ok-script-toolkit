@@ -198,10 +198,10 @@ class SessionTests(unittest.TestCase):
                 }))
                 if pre_hook:
                     original_install = executor.install_config_path_patch
-                    def prerequisite_framework_import(*args):
+                    def prerequisite_framework_import(*args, **kwargs):
                         if os.environ.get("OK_TEST_PREPARED") != "1":
                             raise ImportError("framework import requires the prerequisite environment")
-                        return original_install(*args)
+                        return original_install(*args, **kwargs)
                     stack.enter_context(patch.object(executor, "install_config_path_patch", prerequisite_framework_import))
                 stack.enter_context(patch.object(sys, "argv", ["plugin-helper.py", "--config-module", module_name]))
                 for member in ("install_override_patch", "install_trigger_persistence_patch",

@@ -37,7 +37,9 @@
     input.type = 'checkbox';
     input.dataset.role = 'trigger-toggle';
     input.checked = triggerEnabled(taskKey(task));
+    input.disabled = task.disableOnly === true && !input.checked;
     input.addEventListener('change', () => {
+      if (task.disableOnly === true && input.checked) { input.checked = false; return; }
       post({ type: 'triggerSet', task: { ...task }, enabled: input.checked });
     });
     const text = document.createElement('span');
@@ -112,15 +114,16 @@
   }
 
   /** 卡片头部的快照操作：同步 default（并集扩张）/ 恢复默认（出厂值，孤儿键保留） */
-  function buildSnapshotButtons(key) {
+  function buildSnapshotButtons(task) {
+    const key = taskKey(task);
     const schema = state.schemas[key];
     if (!schema || schema.broken || !schema.fields?.length) return [];
     const sync = createButton('task-card__snap', '⇄', () => {
-      post({ type: 'syncDefault', target: 'task', name: key });
+      post({ type: 'syncDefault', target: 'task', name: key, configSource: task.configSource });
     });
     sync.title = t('syncDefaultBtn');
     const reset = createButton('task-card__snap', '⟲', () => {
-      post({ type: 'resetDefault', target: 'task', name: key });
+      post({ type: 'resetDefault', target: 'task', name: key, configSource: task.configSource });
     });
     reset.title = t('resetDefaultBtn');
     return [sync, reset];
@@ -458,6 +461,7 @@
     card.className = 'task-card';
     card.dataset.taskKey = key;
     card.dataset.kind = kind;
+    card.dataset.disableOnly = String(task.disableOnly === true);
 
     const header = document.createElement('header');
     header.className = 'task-card__header';
@@ -492,17 +496,20 @@
 
     const actions = document.createElement('div');
     actions.className = 'task-card__actions';
-    actions.appendChild(buildConfigButton(task));
-    for (const button of buildSnapshotButtons(key)) actions.appendChild(button);
-    actions.appendChild(kind === 'trigger' ? buildTriggerToggle(task) : buildLaunchButton(task));
+    if (!task.disableOnly) {
+      actions.appendChild(buildConfigButton(task));
+      for (const button of buildSnapshotButtons(task)) actions.appendChild(button);
+    }
+    if (kind === 'trigger') actions.appendChild(buildTriggerToggle(task));
+    else if (!task.disableOnly) actions.appendChild(buildLaunchButton(task));
     header.append(identity, actions);
 
     // 参数表单仍随卡片构建（保持 DOM 契约与测试兼容），但不再就地展开 ——
     // 点击「参数」按钮时由 console.js 把这个节点搬运进抽屉显示。
-    const configPanel = buildConfigPanel(task, schema);
-    card.append(header, configPanel);
+    card.appendChild(header);
+    if (!task.disableOnly) card.appendChild(buildConfigPanel(task, schema));
     // 悬停弹出：有分组层次按组展示，没层次但有字段折叠成「参数」伪组（见 groupPopContent）
-    bindHoverPop(card, task, schema);
+    if (!task.disableOnly) bindHoverPop(card, task, schema);
     return card;
   }
 
@@ -575,9 +582,10 @@
       if (toggle) {
         const enabled = triggerEnabled(card.dataset.taskKey);
         if (toggle.checked !== enabled) toggle.checked = enabled;
+        toggle.disabled = card.dataset.disableOnly === 'true' && !enabled;
       }
       const launch = card.querySelector('[data-role="launch"]');
-      if (launch) launch.disabled = state.executor.projectMismatch || status === 'queued' || status === 'running';
+      if (launch) launch.disabled = card.dataset.disableOnly === 'true' || state.executor.projectMismatch || status === 'queued' || status === 'running';
       // 参数覆盖徽标：全量接管语义——快照值 ≠ 出厂值（或存在孤儿键）时高亮
       const configBtn = card.querySelector('[data-role="config-toggle"]');
       if (configBtn) {

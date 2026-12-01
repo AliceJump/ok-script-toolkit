@@ -83,8 +83,8 @@ PyCharm / IntelliJ IDEA 用户请装 JetBrains 版：[ok-script Toolkit for JetB
 - **模板面板**：通过侧边栏图标或 `Ctrl+Alt+T` 快捷键（需聚焦 Python 编辑器时生效）打开，网格展示工作区全部模板的缩略图，支持按名称实时搜索和过滤。
 - **快速插入**：单击卡片将 `fL.<模板名>` 插入编辑器光标处，双击复制到剪贴板，使用「查看原图」按钮打开来源。VS Code 模板与框图库统一使用 500 ms 的卡片双击窗口；超过窗口的点击分别按单击处理。插入、复制和查看原图按钮立即执行。
 - **模板代码提示**：输入 `fL.` 或 `FeatureList.` 补全模板名称并显示尺寸，悬停显示缩略图预览、尺寸和来源信息。
-- 也可通过命令 **ok-script 工具箱: 在编辑器中打开模板面板** 在编辑器区打开更大的网格视图。
-- 支持侧边栏（模板面板和模板素材两个视图）和编辑器大窗口两种浏览方式。
+- 也可通过命令 **ok-script 工具箱: 在编辑器中打开资源预览** 在编辑器区打开更大的网格视图。
+- 支持侧边栏（资源预览和标注管理两个视图）和编辑器大窗口两种浏览方式。
 - **拆分模板导出**：发布 Template 时可选「拆分模板（推荐）」或原有 COCO 合图。拆分输出到 `assets/templates` 或 `ok_tasks/assets/templates`，每个模板一张 PNG，文件名保存原图尺寸与坐标，与 ok-script 的 Split 格式一致。原图和源 COCO 保留供继续标注、反查及编辑。详见 [模板导出与原图定位](docs/template-export.md)。
 - **交换标注**：在模板素材面板（标注管理）里，缩略图卡片右下角的 **⇄** 按钮可以把这张图与同一列表内另一张图的标注**整套互换** —— 修"标错了图 / 图片顺序反了"用。选择目标时按缩略图挑（模板名多是数字序号，光看名字选不出来）。两张图尺寸不同时，框坐标会**按比例缩放**，并在确认框里写明缩放前后的尺寸；交换是整体写盘、**不可撤销**的，所以落盘前一定会先确认。
 
@@ -159,7 +159,7 @@ self.wait_click_feature(feature=fL.give_gift, time_out=10)
 ### 多语言支持
 
 - 扩展界面（通知、输出频道、hover、模板面板、任务启动器、工具箱和角色技能管理面板）支持简体中文、繁体中文、英文、日文、韩文和西班牙文，默认跟随 VS Code 显示语言。
-- 侧边栏分为 **ok-script 工具**（工具箱 + 任务启动）、**ok-script 模板**（模板面板 + 模板素材）和 **ok-script 临时截图** 三个独立活动栏容器。
+- 侧边栏分为 **ok-script 工具**（控制台）、**ok-script 资源**（资源预览 + 标注管理）和 **ok-script 临时截图** 三个独立活动栏容器。
 - 代码提示中的语言数据始终使用目标项目自身的 locale 和原始协议值，不受插件界面语言影响。
 
 > [!NOTE]
@@ -182,7 +182,7 @@ self.wait_click_feature(feature=fL.give_gift, time_out=10)
 | `src/data/effects.py` | 技能效果 ID 数据源（`EffectType` 枚举 + `EFFECT_DESCRIPTIONS` 中文描述） |
 | `assets/lang/effect_names.json` | 角色技能管理面板中的效果本地化名称；缺失时回退到效果描述和原始 ID |
 
-关于 PO 数据：仅加载 `okScriptToolkit.poDomains` 白名单内的 domain（默认 `ocr`，排除 `ok.po` 等 UI 通用文案）。`msgid`（如 `借 款 金 额`、`体力.*`）作为 key，`msgstr` 作为对应语言的 `string` 值；含空格的 `msgid` 会自动生成去空格副本（`借款金额`）。该数据用于 OCR 函数 `match` 参数的提示，不作为 `self.lang` 模块。
+关于 PO 数据：仅加载 `okScriptToolkit.poDomains` 白名单内的 domain（默认 `ocr`，排除 `ok.po` 等 UI 通用文案），自动跳过 `#, fuzzy` 未确认译文。`msgid`（如 `借 款 金 额`、`体力.*`）作为 key，`msgstr` 作为对应语言的 `string` 值；含空格的 `msgid` 会自动生成去空格副本（`借款金额`）。该数据用于 OCR 函数 `match` 参数的提示，不作为 `self.lang` 模块。
 
 保存 JSON（包括效果名称）、COCO 标注、PNG 或 `effects.py` 后，扩展会自动刷新，无需重启项目。
 
@@ -203,6 +203,8 @@ self.wait_click_feature(feature=fL.give_gift, time_out=10)
 | `okScriptToolkit.featureAliases` | `["fL", "FeatureList", "Labels"]` | 模板别名列表；别名会用于模板补全和 hover 识别 |
 | `okScriptToolkit.labelEnumPath` | 空 | 生成 `LabelEnum.py` 的路径（相对目标项目根，带不带 `.py` 都可以）；留空则跟随项目约定和 `config.py`。对应项目文件的 `labelEnum.path` |
 | `okScriptToolkit.labelEnumName` | 空 | 生成枚举的类名；留空则由文件名推导。对应项目文件的 `labelEnum.name`。⚠️ 项目代码按这个名字 import，改名会让那些 import 失效 —— 覆盖已有文件前会先请你确认 |
+| `okScriptToolkit.positionJsonPath` | `src/scene/positions.json` | Position JSON 发布的项目相对路径；对应项目文件的 `position.jsonPath` |
+| `okScriptToolkit.positionPythonDirectory` | `src/scene` | 生成 `ScreenRatio.py` 和 `PositionMap.py` 的项目相对目录；对应项目文件的 `position.pythonDirectory` |
 | `okScriptToolkit.effectsFile` | `src/data/effects.py` | 技能效果 ID 定义文件（`EffectType` 枚举与 `EFFECT_DESCRIPTIONS`），相对工作区根目录 |
 | `okScriptToolkit.okScriptProjectPath` | 空 | 任务启动器使用的 ok-script 项目根目录；为空时尝试使用当前工作区 |
 | `okScriptToolkit.okScriptPython` | 空 | 任务启动器使用的 Python；为空时优先使用目标项目 `.venv/Scripts/python.exe` |
@@ -212,12 +214,13 @@ self.wait_click_feature(feature=fL.give_gift, time_out=10)
 | `okScriptToolkit.characterSkillsDirectory` | `assets/data/character_skills` | 角色技能 JSON 目录 |
 | `okScriptToolkit.characterLocaleFile` | `assets/lang/characters.json` | 角色名称多语言 JSON |
 | `okScriptToolkit.characterAvatarTemplateRegex` | `^battle[_-]?icon[_-]?` | 角色头像模板名正则；有捕获组时使用第一组，否则使用匹配前缀后的剩余名称，与角色主表英文 slug 匹配；默认兼容 `battleicon`、`battle_icon` 和 `battle-icon` 前缀 |
-| `okScriptToolkit.okTemplatesDirectory` | `ok_templates` | ok_templates 文件夹名（相对工作区根），供模板素材管理器使用 |
-| `okScriptToolkit.annotationKeybindings` | 见默认值 | 标注编辑器的键盘快捷键；值为按键名，支持 `ctrl+z` 等修饰符前缀 |
+| `okScriptToolkit.okTemplatesDirectory` | `ok_templates` | ok_templates 文件夹名（相对工作区根），供标注管理使用 |
+| `okScriptToolkit.copyCoordsSpace` | `true` | 复制框选归一化坐标时在逗号后加空格（`x, y, tox, toy`）；仅全局（application）作用域 |
+| `okScriptToolkit.annotationKeybindings` | 见默认值 | 统一标注编辑器的键盘快捷键；值为按键名，支持 `ctrl+z` 等修饰符前缀 |
 
 ### 项目约定文件 `ok-script-toolkit.json`
 
-把**随项目走**的约定写在被调试项目的**根目录**：枚举文件路径与类名、模板目录、
+把**随项目走**的约定写在被调试项目的**根目录**：枚举文件路径与类名、模板目录、Position 发布路径、
 执行器启动钩子、i18n（语言 / PO 目录与开关）、角色数据位置、效果定义文件等。
 提交进仓库后，团队成员、以及另一个 IDE（JetBrains 插件读同一份）
 都能直接用，不必各自在 IDE 设置里重配一遍。
@@ -236,6 +239,7 @@ self.wait_click_feature(feature=fL.give_gift, time_out=10)
 | `okTemplatesDirectory` | `templates.directory` |
 | `featureAliases` | `labelEnum.aliases` |
 | `labelEnumPath` / `labelEnumName` | `labelEnum.path` / `labelEnum.name`（**同名**：两边语义相同，分名反而要用户多记一个词） |
+| `positionJsonPath` / `positionPythonDirectory` | `position.jsonPath` / `position.pythonDirectory` |
 | `langDirectory` / `poDirectory` / `poDomains` | `i18n.langDirectory` / `i18n.poDirectory` / `i18n.poDomains` |
 | `enablePoData` | `i18n.enabled`（**名字不同是刻意的**：前者是"我这台机器要不要读它"，后者是"这个项目的 i18n 长什么样"） |
 | `characterProjectPath` / `characterMasterFile` / `characterSkillsDirectory` / `characterLocaleFile` / `characterAvatarTemplateRegex` | `characters.projectPath` / `characters.masterFile` / `characters.skillsDirectory` / `characters.localeFile` / `characters.avatarTemplateRegex` |
@@ -299,15 +303,17 @@ self.wait_click_ocr(match=self.lang.zip_line_mixin.k_2f4f4a2f, ...)
 
 | 命令 | 快捷键 | 说明 |
 |---|---|---|
-| `ok-script 工具箱: 打开模板面板` | `Ctrl+Alt+T`（macOS `Cmd+Alt+T`，需聚焦 Python 编辑器） | 聚焦活动栏中的模板侧边栏视图 |
-| `ok-script 工具箱: 在编辑器中打开模板面板` | — | 在编辑器区打开大窗口网格视图 |
-| `ok-script 工具箱: 打开任务启动` | — | 聚焦活动栏中的任务启动器视图 |
+| `ok-script 工具箱: 入门指南` | — | 打开交互式入门引导（加载项目 → 制作视觉资源 → 发布资源 → 运行和调试） |
+| `ok-script 工具箱: 打开资源预览` | `Ctrl+Alt+T`（macOS `Cmd+Alt+T`，需聚焦 Python 编辑器） | 聚焦活动栏中的资源预览侧边栏视图 |
+| `ok-script 工具箱: 在编辑器中打开资源预览` | — | 在编辑器区打开大窗口网格视图 |
+| `ok-script 工具箱: 打开控制台` | — | 聚焦活动栏中的控制台（任务 / 游戏 / 配置 / 账号）视图 |
 | `ok-script 工具箱: 打开角色技能管理面板` | — | 打开角色、技能、效果、强化组和名称本地化管理页 |
-| `ok-script 工具箱: 打开模板素材` | — | 在编辑器区打开模板素材管理大窗口面板 |
-| `ok-script 工具箱: 打开标注编辑器` | — | 提示在模板素材面板中点击图片以进入 COCO 标注编辑器（命令本身不直接打开编辑器） |
+| `ok-script 工具箱: 打开标注管理` | — | 在编辑器区打开标注管理大窗口面板 |
+| `ok-script 工具箱: 打开资源发布` | — | 打开统一资源发布面板（发布 Template / Rect / Point 资源） |
+| `ok-script 工具箱: 打开标注编辑器` | — | 提示在标注管理面板中点击图片以进入统一标注编辑器 |
 | `ok-script 工具箱: 打开临时截图` | — | 聚焦活动栏中的临时截图视图 |
-| `ok-script 工具箱: 截图并打开模板素材` | `Ctrl+Alt+S`（macOS `Cmd+Alt+S`） | 打开模板素材管理面板并立即截图。复用面板自己的截图动作，截图会登记进 COCO。键位可在「键盘快捷方式」里改 |
-| `ok-script 工具箱: 项目约定 vs 我的设置` | — | 列出参与取值链的设置项，显示每一项的**生效值来自哪一层**（我的设置 / 项目约定 / 内置默认）。被个人设置覆盖过的项带一个「恢复」按钮，一键回到项目约定。用于解决"我改过一次就再也看不到团队改了什么" |
+| `ok-script 工具箱: 截图并打开标注管理` | `Ctrl+Alt+S`（macOS `Cmd+Alt+S`） | 打开标注管理面板并立即截图。复用面板自己的截图动作，截图会登记进 COCO。键位可在「键盘快捷方式」里改 |
+| `ok-script 工具箱: 项目约定 vs 我的设置` | — | 列出参与取值链的 16 项设置，显示每一项的**生效值来自哪一层**（我的设置 / 项目约定 / 内置默认）。被个人设置覆盖过的项带一个「恢复」按钮，一键回到项目约定 |
 
 ## 更新后不生效
 

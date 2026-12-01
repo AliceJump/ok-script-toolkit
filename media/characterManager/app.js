@@ -94,15 +94,17 @@ function readonlyControl(value, multiline) {
   return node;
 }
 const SKILL_TYPE_IDS = ['normal_attack', 'skill', 'combo', 'ultimate', 'talent', 'potential'];
-const SKILL_TYPE_I18N_KEYS = {
-  normal_attack: 'skillTypeNormalAttack',
-  skill: 'skillTypeSkill',
-  combo: 'skillTypeCombo',
-  ultimate: 'skillTypeUltimate',
-  talent: 'skillTypeTalent',
-  potential: 'skillTypePotential',
-};
-function skillTypeLabel(id) { return t(SKILL_TYPE_I18N_KEYS[id] || id); }
+function skillTypeLabel(id) {
+  switch (id) {
+    case 'normal_attack': return t('skillTypeNormalAttack');
+    case 'skill': return t('skillTypeSkill');
+    case 'combo': return t('skillTypeCombo');
+    case 'ultimate': return t('skillTypeUltimate');
+    case 'talent': return t('skillTypeTalent');
+    case 'potential': return t('skillTypePotential');
+    default: return text(id);
+  }
+}
 function skillTypeOptions() { return SKILL_TYPE_IDS.map((id) => ({ value: id, label: skillTypeLabel(id) })); }
 
 function selectControl(value, options) {
@@ -229,7 +231,6 @@ function showModal(title, build, onSubmit, saveText) {
 }
 function closeModal() { $('modalBackdrop').classList.remove('show'); $('modalError').textContent = ''; modalSubmit = null; }
 function submitModal() { if (!modalSubmit) return; try { modalSubmit(); } catch (error) { $('modalError').textContent = error.message || String(error); } }
-function skillTypeOptions() { return [t('skillTypeNormalAttack'), t('skillTypeSkill'), t('skillTypeCombo'), t('skillTypeUltimate'), t('skillTypeTalent'), t('skillTypePotential')]; }
 
 function showSkillEditor(character, skill) {
   const editing = !!skill;
@@ -244,7 +245,7 @@ function showSkillEditor(character, skill) {
     if (synced) {
       const notice = element('div', 'locked-notice', `🔒 ${t('syncedSkillLocked')}`);
       notice.setAttribute('role', 'note');
-      form.append(notice, formField(t('skillId'), readonlyControl(value.skillId)), formField(t('skillName'), readonlyControl(value.name)), formField(t('skillType'), readonlyControl(value.skillType)), formField(t('element'), readonlyControl(value.element)));
+      form.append(notice, formField(t('skillId'), readonlyControl(value.skillId)), formField(t('skillName'), readonlyControl(value.name)), formField(t('skillType'), readonlyControl(skillTypeLabel(value.skillType))), formField(t('element'), readonlyControl(value.element)));
     } else {
       form.append(formField(t('skillId'), controls.skillId), formField(t('skillName'), controls.name), formField(t('skillType'), controls.skillType), formField(t('element'), controls.element));
     }
