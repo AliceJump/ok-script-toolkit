@@ -103,6 +103,20 @@ def _validate_data(data):
     return referenced
 
 
+def _validate_native_geometry(data, export_format):
+    for annotation in data["annotations"]:
+        x, y, width, height = annotation["bbox"]
+        if export_format == "packed":
+            output_width, output_height = round(width), round(height)
+        else:
+            output_width = round(x + width) - round(x)
+            output_height = round(y + height) - round(y)
+        if output_width <= 0 or output_height <= 0:
+            raise ExportRequestError(
+                f"Annotation {annotation.get('id', '<unknown>')} has non-positive area after native "
+                f"{export_format} rounding; correct the source annotation before exporting")
+
+
 def _native_exporter(export_format):
     # Match a normal project invocation, including editable/local ok-script.
     cwd = os.getcwd()
@@ -117,6 +131,67 @@ def _native_exporter(export_format):
     if not callable(exporter):
         raise RuntimeError(f"The project's ok-script does not provide {name}")
     return exporter
+
+
+@contextlib.contextmanager
+def _native_image_reader():
+    """Preserve OpenCV decoding flags while supporting Windows Unicode paths."""
+    cv2 = importlib.import_module("cv2")
+    numpy = importlib.import_module("numpy")
+    original = cv2.imread
+
+    def read_image(filename, flags=cv2.IMREAD_COLOR):
+        value = os.fspath(filename)
+        if os.fsdecode(value).isascii():
+            return original(filename, flags)
+        try:
+            encoded = numpy.fromfile(value, dtype=numpy.uint8)
+            return cv2.imdecode(encoded, flags) if encoded.size else None
+        except (OSError, cv2.error):
+            return None
+
+    # This helper runs in its own process. Restore even on native failures so
+    # direct callers and tests never retain a modified global OpenCV function.
+    cv2.imread = read_image
+    try:
+        yield read_image
+    finally:
+        cv2.imread = original
+
+
+def _require_decodable_source(snapshot, filename, read_image):
+    # Packed's native loop can skip unreadable images and still write a white
+    # page. Use its exact default decoder before any output is generated.
+    try:
+        image = read_image(str(snapshot))
+    except Exception as exc:
+        raise ExportRequestError(f"Could not decode template source image: {filename}") from exc
+    if image is None or image.size == 0:
+        raise ExportRequestError(f"Could not decode template source image: {filename}")
+    height, width = image.shape[:2]
+    return width, height
+
+
+def _previous_coco(value):
+    """Keep usable page hints byte-for-byte; damaged old output is not source data."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ExportRequestError("previousCoco must be JSON text")
+    try:
+        data = json.loads(value)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("images"), list):
+        return None
+    identities = set()
+    for info in data["images"]:
+        if (not isinstance(info, dict) or type(info.get("id")) is not int
+                or info["id"] in identities or not isinstance(info.get("file_name"), str)
+                or not info["file_name"]):
+            return None
+        identities.add(info["id"])
+    return value
 
 
 def export_templates(request):
@@ -137,6 +212,7 @@ def export_templates(request):
         raise ExportRequestError("outputDirectory must be an empty private directory")
     data = copy.deepcopy(request.get("data"))
     referenced = _validate_data(data)
+    _validate_native_geometry(data, export_format)
     # Publishing has always excluded unannotated screenshots. In particular,
     # native packed export returns early for zero annotations before filtering
     # its image records, so pass only the IDE's intended publication subset.
@@ -149,20 +225,18 @@ def export_templates(request):
                        for value in hashes.values())
                 or any(str(image_id) not in hashes for image_id in referenced)):
             raise ExportRequestError("sourceHashes must include a SHA-256 for every referenced image")
-    previous = request.get("previousCoco")
-    if previous is not None:
-        if not isinstance(previous, str):
-            raise ExportRequestError("previousCoco must be JSON text")
-        parsed_previous = json.loads(previous)
-        if not isinstance(parsed_previous, dict) or not isinstance(parsed_previous.get("images"), list):
-            raise ExportRequestError("previousCoco must contain a COCO images array")
+    previous = _previous_coco(request.get("previousCoco"))
 
     exporter = _native_exporter(export_format)
     identity = source_stat.st_dev, source_stat.st_ino
+    # The host owns this private parent and removes it after process termination.
+    # A system-temp snapshot could leak full screenshots after a forced cancel.
+    output.parent.mkdir(parents=True, exist_ok=True)
     # Flatten only this input copy: the native API resolves source images by
     # basename. Unique numbered names preserve nested, colliding source names.
-    with tempfile.TemporaryDirectory(prefix="ok-toolkit-export-source-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="ok-toolkit-export-source-", dir=output.parent) as temporary:
         snapshot = Path(temporary)
+        sources = []
         for index, info in enumerate(data["images"]):
             filename = info.get("file_name")
             if not isinstance(filename, str) or not filename:
@@ -175,20 +249,27 @@ def export_templates(request):
                 expected = hashes.get(str(info["id"])) if hashes is not None else None
                 _snapshot_image(source_root / relative, source_root, resolved_root, identity,
                                 snapshot / snapshot_name, expected)
+                sources.append((info, snapshot / snapshot_name, filename))
             info["file_name"] = snapshot_name
-        coco_path = snapshot / "coco_annotations.json"
-        coco_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        # Recheck just before native code can remove staging files.
-        if output.resolve() != resolved_output or output.is_symlink():
-            raise ExportRequestError("Output directory changed during export")
-        if output.exists() and (not output.is_dir() or any(output.iterdir())):
-            raise ExportRequestError("outputDirectory must be an empty private directory")
-        output.mkdir(parents=True, exist_ok=True)
-        if export_format == "packed" and previous is not None:
-            (output / "coco_annotations.json").write_text(previous, encoding="utf-8")
-        exporter(str(coco_path), str(output), str(snapshot), generate_label_enmu=None)
-        if export_format == "packed":
-            (output / "images").mkdir(exist_ok=True)
+        with _native_image_reader() as read_image:
+            if export_format == "packed":
+                for info, image_path, filename in sources:
+                    # Correct only objectively stale dimensions in this input
+                    # copy; native packing trusts width/height from its COCO.
+                    info["width"], info["height"] = _require_decodable_source(image_path, filename, read_image)
+            coco_path = snapshot / "coco_annotations.json"
+            coco_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            # Recheck just before native code can remove staging files.
+            if output.resolve() != resolved_output or output.is_symlink():
+                raise ExportRequestError("Output directory changed during export")
+            if output.exists() and (not output.is_dir() or any(output.iterdir())):
+                raise ExportRequestError("outputDirectory must be an empty private directory")
+            output.mkdir(parents=True, exist_ok=True)
+            if export_format == "packed" and previous is not None:
+                (output / "coco_annotations.json").write_text(previous, encoding="utf-8")
+            exporter(str(coco_path), str(output), str(snapshot), generate_label_enmu=None)
+            if export_format == "packed":
+                (output / "images").mkdir(exist_ok=True)
 
     files = []
     for path in output.rglob("*"):

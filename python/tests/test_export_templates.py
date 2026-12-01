@@ -7,14 +7,17 @@ real native-oracle coverage (with opencv-python-headless, NumPy, and Pillow).
 from __future__ import annotations
 
 import base64
+import contextlib
 import copy
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
@@ -133,6 +136,7 @@ class ExportContractTest(unittest.TestCase):
 
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch.object(bridge, "_native_exporter", side_effect=noisy_import), \
+                patch.object(bridge, "_native_image_reader", return_value=contextlib.nullcontext(None)), \
                 patch.object(sys, "stdout", stdout), patch.object(sys, "stderr", stderr):
             exit_code = bridge.main(["--request", str(request_file)])
         self.assertEqual(exit_code, 0)
@@ -154,6 +158,76 @@ class ExportContractTest(unittest.TestCase):
         payload = json.loads(stdout.getvalue())
         self.assertFalse(payload["success"])
         self.assertIn("absolute", payload["error"])
+
+    def test_invalid_previous_paging_is_ignored_but_valid_text_is_retained(self):
+        for value in ("{", "[]", "null", '{}', '{"images":null}', '{"images":[null]}',
+                      '{"images":[{"id":1}]}', '{"images":[{"id":1,"file_name":3}]}'):
+            with self.subTest(value=value):
+                self.assertIsNone(bridge._previous_coco(value))
+        previous = ' {"images": [{"id":17, "file_name":"images/8.png", "width":24, "height":18}]}\n'
+        self.assertEqual(bridge._previous_coco(previous), previous)
+        self.assertIsNone(bridge._previous_coco(None))
+
+    def test_native_rounding_rejects_collapsed_geometry_without_changing_raw_bbox(self):
+        self.data["annotations"][0]["bbox"] = [0.5, 0, 0.5, 1]
+        original = copy.deepcopy(self.data)
+        with self.assertRaisesRegex(bridge.ExportRequestError, "Annotation 23.*native packed.*source annotation"):
+            bridge._validate_native_geometry(self.data, "packed")
+        bridge._validate_native_geometry(self.data, "split")  # round(1) - round(.5) == 1.
+        self.data["annotations"][0]["bbox"] = [0, 0, 0.5, 1]
+        with self.assertRaisesRegex(bridge.ExportRequestError, "Annotation 23.*native split.*source annotation"):
+            bridge._validate_native_geometry(self.data, "split")
+        self.assertEqual(original["annotations"][0]["bbox"], [0.5, 0, 0.5, 1])
+        self.assertEqual(self.data["annotations"][0]["bbox"], [0, 0, 0.5, 1])
+
+    def test_forced_cancel_leaves_snapshots_only_in_the_host_owned_stage(self):
+        private = self.root / "private-stage"
+        private.mkdir()
+        self.request["outputDirectory"] = str(private / "new")
+        request_file = private / "request.json"
+        request_file.write_text(json.dumps(self.request), encoding="utf-8")
+        project = self.root / "cancel-project"
+        package = project / "ok" / "feature"
+        package.mkdir(parents=True)
+        (package.parent / "__init__.py").write_text("", encoding="utf-8")
+        (package / "__init__.py").write_text("", encoding="utf-8")
+        (package / "FeatureSet.py").write_text(
+            "from pathlib import Path\nimport time\n"
+            "def generate_templates(_source, output, *_args, **_kwargs):\n"
+            "    (Path(output) / 'started').write_text('ready')\n"
+            "    time.sleep(60)\n", encoding="utf-8")
+        # This test exercises process lifetime, not pixels; no image dependencies
+        # are required for the ordinary protocol suite.
+        (project / "cv2.py").write_text(
+            "IMREAD_COLOR = 1\nerror = RuntimeError\ndef imread(*_args): return None\n", encoding="utf-8")
+        (project / "numpy.py").write_text("", encoding="utf-8")
+        source_before = snapshot(self.source)
+        process = subprocess.Popen([sys.executable, str(PYTHON_DIR / "export_templates.py"),
+                                    "--request", str(request_file)], cwd=project,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
+        try:
+            started = private / "new" / "started"
+            deadline = time.monotonic() + 5
+            while not started.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            if not started.exists():
+                process.kill()
+                stdout, stderr = process.communicate(timeout=5)
+                self.fail(f"Native cancellation fixture did not start: {stdout} {stderr}")
+            sources = list(private.glob("ok-toolkit-export-source-*"))
+            self.assertEqual(len(sources), 1)
+            self.assertEqual((sources[0] / "image_00000000.png").read_bytes(), self.source_image.read_bytes())
+            process.kill()
+            process.communicate(timeout=5)
+            self.assertNotEqual(process.returncode, 0)
+            self.assertTrue(sources[0].exists(), "SIGKILL bypasses Python's normal TemporaryDirectory cleanup")
+            shutil.rmtree(private)  # The host's existing finally owns this directory.
+            self.assertFalse(sources[0].exists())
+            self.assertEqual(snapshot(self.source), source_before)
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.communicate(timeout=5)
 
 
 @unittest.skipUnless(os.environ.get("OK_SCRIPT_FRAMEWORK_SOURCE"), "Native oracle source not configured")
@@ -383,6 +457,97 @@ class NativeExportTest(unittest.TestCase):
         self.data["annotations"][0]["bbox"] = [23, 17, 5, 5]
         self.run_bridge("split", expected_error="Invalid feature geometry")
         self.assertEqual(snapshot(published), before)
+
+    def test_corrupt_packed_source_fails_instead_of_publishing_native_white_page(self):
+        self.add_image(7)
+        published = self.assert_native_bytes("packed")
+        before = snapshot(published)
+        image = self.source / "source-7.png"
+        image.write_bytes(image.read_bytes()[:33])  # Valid dimensions, missing PNG image data.
+        hashes = {"7": hashlib.sha256(image.read_bytes()).hexdigest()}
+        # This is the upstream failure mode: known dimensions let it silently
+        # retain annotations and write a completely white packed canvas.
+        native = self.native_reference("packed")
+        native_data = self.read_coco(native)
+        self.assertEqual(len(native_data["annotations"]), 1)
+        white = self.cv2.imread(str(native / native_data["images"][0]["file_name"]))
+        self.assertTrue(self.np.all(white == 255))
+        failed = self.run_bridge("packed", expected_error="Could not decode template source image", hashes=hashes)
+        self.assertFalse(failed.exists())
+        self.assertEqual(snapshot(published), before)
+
+    def test_invalid_previous_packed_output_can_be_regenerated(self):
+        self.add_image(7, boxes=[("box_area", [1, 2, 4, 5])])
+        fresh = self.native_reference("packed")
+        for previous in ("{", '{"images":[null]}'):
+            with self.subTest(previous=previous):
+                result = self.run_bridge("packed", previous=previous)
+                self.assertEqual(snapshot(result), snapshot(fresh))
+                pixels = self.cv2.imread(str(result / self.read_coco(result)["images"][0]["file_name"]))
+                self.assertTrue(self.np.all(pixels == 255), "A valid box_ source still exports white pixels")
+
+    def test_packed_uses_actual_dimensions_without_rewriting_source_metadata(self):
+        self.add_image(7, size=(10, 10))
+        self.data["images"][0].update(width=20, height=20)
+        source_json = self.source / "coco_annotations.json"
+        source_json.write_text(json.dumps(self.data), encoding="utf-8")
+        original = copy.deepcopy(self.data)
+        result = self.run_bridge("packed")
+        self.assertEqual(self.data, original)
+        output_info = self.read_coco(result)["images"][0]
+        self.assertEqual((output_info["width"], output_info["height"]), (10, 10))
+        pixels = self.cv2.imread(str(result / output_info["file_name"]))
+        self.assertEqual(pixels.shape[:2], (10, 10))
+        self.data["images"][0].update(width=10, height=10)
+        self.assertEqual(snapshot(result), snapshot(self.native_reference("packed")))
+        self.assertEqual(json.loads(source_json.read_text()), original)
+
+    def test_half_pixel_packed_bbox_is_rejected_instead_of_silently_becoming_one_pixel(self):
+        self.add_image(7, boxes=[("half_pixel", [0, 0, 0.5, 2])])
+        native = self.native_reference("packed")
+        self.assertEqual(self.read_coco(native)["annotations"][0]["bbox"], [0, 0, 0, 2])
+        failed = self.run_bridge("packed", expected_error="Annotation 500 has non-positive area after native packed rounding")
+        self.assertFalse(failed.exists())
+        self.assertEqual(self.data["annotations"][0]["bbox"], [0, 0, 0.5, 2])
+
+    def test_unicode_path_adapter_uses_same_decoder_and_restores_global_binding(self):
+        self.add_image(7)
+        unicode_path = self.source / "原图.png"
+        unicode_path.write_bytes((self.source / "source-7.png").read_bytes())
+        original = self.cv2.imread
+        expected = original(str(unicode_path))
+
+        def ascii_only(filename, flags=self.cv2.IMREAD_COLOR):
+            return original(filename, flags) if os.fsdecode(filename).isascii() else None
+
+        with patch.object(self.cv2, "imread", ascii_only):
+            with bridge._native_image_reader() as reader:
+                self.np.testing.assert_array_equal(reader(str(unicode_path)), expected)
+                self.assertIs(self.cv2.imread, reader)
+            self.assertIs(self.cv2.imread, ascii_only)
+            with self.assertRaisesRegex(RuntimeError, "fixture native error"):
+                with bridge._native_image_reader():
+                    raise RuntimeError("fixture native error")
+            self.assertIs(self.cv2.imread, ascii_only)
+
+    def test_unicode_staging_matches_native_with_simulated_windows_imread_failure(self):
+        self.add_image(7)
+        unicode_root = self.root / "项目"
+        unicode_root.mkdir()
+        self.source = self.source.rename(unicode_root / "source")
+        self.project = self.project.rename(unicode_root / "project")
+        self.root = unicode_root
+        module_file = self.project / "ok" / "feature" / "FeatureSet.py"
+        with module_file.open("a", encoding="utf-8") as stream:
+            stream.write(
+                "import cv2 as _cv2\n_original_imread = _cv2.imread\n"
+                "def _windows_imread(filename, flags=_cv2.IMREAD_COLOR):\n"
+                "    return _original_imread(filename, flags) if str(filename).isascii() else None\n"
+                "_cv2.imread = _windows_imread\n")
+        for export_format in ("split", "packed"):
+            with self.subTest(format=export_format):
+                self.assert_native_bytes(export_format)
+        self.assertEqual(list(self.root.glob("ok-toolkit-export-source-*")), [])
 
 
 if __name__ == "__main__":
