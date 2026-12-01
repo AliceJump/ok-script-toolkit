@@ -3,11 +3,12 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { PNG } = require('pngjs');
 const { decodeRgba } = require('../out/imageDecode');
 
 /**
- * Transaction fixture only: it does not implement native packing or PNG encoding.
- * Split copies the host's validation crops; Packed emits one source per fixture image.
+ * Transaction fixture only: it does not reproduce native packing or PNG metadata.
+ * Split copies validation crops; Packed emits each source as a genuine fixture PNG.
  * Native generation, metadata, and packing are exercised in the Python oracle tests.
  */
 async function renderTemplateFixture(request) {
@@ -32,8 +33,8 @@ async function renderTemplateFixture(request) {
   const exportedImages = images.map(image => {
     const fileName = `images/${image.id}.png`;
     const source = path.resolve(sourceDirectory, image.file_name);
-    const { width, height } = decodeRgba(fs.readFileSync(source));
-    fs.copyFileSync(source, path.join(outputDirectory, fileName));
+    const { width, height, rgba } = decodeRgba(fs.readFileSync(source));
+    fs.writeFileSync(path.join(outputDirectory, fileName), PNG.sync.write({ width, height, data: rgba }));
     return { ...image, file_name: fileName, width, height };
   });
   fs.writeFileSync(path.join(outputDirectory, 'coco_annotations.json'), JSON.stringify({

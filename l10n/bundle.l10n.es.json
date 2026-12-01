@@ -317,5 +317,6 @@
   "Framework template export timed out. Existing output was kept.": "La exportación de plantillas del framework agotó el tiempo de espera. Se conservó la salida existente.",
   "Framework template export failed: {error}": "Error al exportar plantillas con el framework: {error}",
   "Packed template output is incomplete or inconsistent with the annotation source.": "La salida de plantillas Packed está incompleta o no coincide con el origen de las anotaciones.",
-  "Packed template output must not replace annotation source files: {file}": "La salida de plantillas Packed no debe reemplazar los archivos de origen de las anotaciones: {file}"
+  "Packed template output must not replace annotation source files: {file}": "La salida de plantillas Packed no debe reemplazar los archivos de origen de las anotaciones: {file}",
+  "The annotation source changed during export. Reload it and try again.": "El origen de las anotaciones cambió durante la exportación. Vuelve a cargarlo e inténtalo de nuevo."
 }

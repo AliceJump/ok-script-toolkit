@@ -4,6 +4,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { createHash } from 'crypto';
 import { decodeRgba, encodePngRgb } from './pngCrop';
+import { hasPngSignature } from './imageDecode';
 import { tr } from './localization';
 import { labelEnumNameSetting, templatesDirectory } from './projectConfig';
 import { PYTHON_KEYWORDS, writableClassName } from './labelEnumGuard';
@@ -15,7 +16,7 @@ import { AUTHORING_FILE_NAME, parseBoxCoco } from './boxResourcePure';
 import { exportSplitTemplates, readTemplateSourceImage, SplitTemplateExportCancelledError } from './splitTemplateExport';
 import { TemplateExportFormat } from './splitTemplateFormat';
 import { FrameworkTemplateExportCancelledError, FrameworkTemplateRenderer, renderFrameworkTemplates } from './frameworkTemplateExport';
-import { enumRevisionChanged, readTemplateFileRevision, requireEnumRevision, requireTemplateFileMetadata, requireTemplateFileRevision, TemplateFileRevision } from './templateFileRevision';
+import { enumRevisionChanged, readTemplateFileRevision, readTemplateFileSnapshot, requireEnumRevision, requireTemplateFileMetadata, requireTemplateFileRevision, TemplateFileRevision } from './templateFileRevision';
 import { commitTemplateFile, discardPreparedTemplateFile, prepareTemplateFileMove, prepareTemplateFileWorkspace, probeTemplateFileRestoration, resolveTemplatePhysicalPath, rollbackTemplateFile, templatePathLinkInside, TemplateExportRolledBackError, TemplateFileMove, TemplateRollbackCapture, verifyTemplateBackups } from './templateFileTransaction';
 export { CocoImage, CocoAnnotation, CocoCategory, CocoData, filenameKey } from './cocoAnnotationData';
 
@@ -47,7 +48,11 @@ function validatePackedOutput(source: CocoData, output: CocoData, directory: str
       const file = path.join(directory, image.file_name);
       const stat = fs.lstatSync(file, { throwIfNoEntry: false });
       if (!stat?.isFile() || stat.isSymbolicLink()) throw invalid();
-      try { page = decodeRgba(fs.readFileSync(file)); } catch { throw invalid(); }
+      try {
+        const bytes = fs.readFileSync(file);
+        if (!hasPngSignature(bytes)) throw invalid();
+        page = decodeRgba(bytes);
+      } catch { throw invalid(); }
       pages.set(image.file_name, { width: page.width, height: page.height });
     }
     if (image.width !== page.width || image.height !== page.height) throw invalid();
@@ -176,6 +181,25 @@ export class TemplateAssetData extends CocoAnnotationData {
     const originalEnumRevision = enumFile ? expectedEnumRevision ?? readTemplateFileRevision(enumFile) : undefined;
     if (enumFile && originalEnumRevision) requireEnumRevision(enumFile, originalEnumRevision);
     const approvedEnumClassName = enumFile ? enumClassName ?? writableClassName(labelEnumNameSetting(enumFile, sourceRoot, folderUri).value) : undefined;
+    const sourceCocoPath = this.cocoPath;
+    const physicalSourceCoco = resolveTemplatePhysicalPath(sourceCocoPath);
+    const sourceRevision = this.revision;
+    const sourceState = JSON.stringify(sourceData);
+    const sourceDisk = readTemplateFileSnapshot(physicalSourceCoco);
+    const sourceChanged = () => new Error(tr('The annotation source changed during export. Reload it and try again.'));
+    if ((sourceDisk.revision.exists ? sourceDisk.bytes.toString('utf8') : undefined) !== sourceRevision) throw sourceChanged();
+    const requireSourceUnchanged = () => {
+      if (resolveTemplatePhysicalPath(sourceCocoPath) !== physicalSourceCoco) throw sourceChanged();
+      // Switching the shared editor to another project must not rebind this export.
+      // In-memory edits matter only while it still edits the frozen authoring source.
+      if (resolveTemplatePhysicalPath(this.cocoPath) === physicalSourceCoco
+        && (this.revision !== sourceRevision || JSON.stringify(this.exportSnapshot()) !== sourceState)) throw sourceChanged();
+      requireTemplateFileRevision(physicalSourceCoco, sourceDisk.revision, sourceChanged);
+    };
+    const beforeSourceCommit = async () => {
+      await beforeCommit?.();
+      requireSourceUnchanged();
+    };
     if (format === 'split') {
       try {
         await exportSplitTemplates({
@@ -189,7 +213,7 @@ export class TemplateAssetData extends CocoAnnotationData {
           writeEnum: (stagedFile, labels) => this.generateLabelEnum(stagedFile, labels, folderUri, enumFile, approvedEnumClassName),
           onProgress,
           isCancelled: () => cancellationToken?.isCancellationRequested ?? false,
-          beforeCommit,
+          beforeCommit: beforeSourceCommit,
         });
       } catch (error) {
         if (error instanceof SplitTemplateExportCancelledError || error instanceof FrameworkTemplateExportCancelledError) throw new vscode.CancellationError();
@@ -216,7 +240,7 @@ export class TemplateAssetData extends CocoAnnotationData {
     requireMovableImages();
 
     const cocoTarget = path.join(physicalTargetFolder, COCO_JSON);
-    const sourceFiles = [this.cocoPath, ...sourceData.images.map(image => path.resolve(sourceDirectory, image.file_name.replace(/\\/g, '/')))];
+    const sourceFiles = [sourceCocoPath, ...sourceData.images.map(image => path.resolve(sourceDirectory, image.file_name.replace(/\\/g, '/')))];
     const requireSourceFilesPreserved = () => {
       for (const source of sourceFiles) {
         const physicalSource = resolveTemplatePhysicalPath(source);
@@ -248,7 +272,8 @@ export class TemplateAssetData extends CocoAnnotationData {
         throw new Error(tr('Could not read template source image: {file}', { file: image.file_name }));
       }
     }
-    const previousCoco = fs.existsSync(cocoTarget) ? fs.readFileSync(cocoTarget, 'utf8') : null;
+    const previousOutput = readTemplateFileSnapshot(cocoTarget);
+    const previousCoco = previousOutput.revision.exists ? previousOutput.bytes.toString('utf8') : null;
     fs.mkdirSync(physicalTargetFolder, { recursive: true });
     const stagingRoot = fs.mkdtempSync(path.join(physicalTargetFolder, '.ok-toolkit-export-'));
     let nativeWorkspace: string | undefined;
@@ -280,6 +305,7 @@ export class TemplateAssetData extends CocoAnnotationData {
       throw error;
     }
     if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
+    requireSourceUnchanged();
     const generatedCoco = path.join(generatedDirectory, COCO_JSON);
     const generatedImages = path.join(generatedDirectory, 'images');
     const parsed = parseCocoData(fs.readFileSync(generatedCoco, 'utf8'));
@@ -337,7 +363,7 @@ export class TemplateAssetData extends CocoAnnotationData {
       fs.mkdirSync(path.dirname(move.destination), { recursive: true });
       fs.mkdirSync(path.dirname(move.backup), { recursive: true });
     }
-    await beforeCommit?.();
+    await beforeSourceCommit();
     if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
     if (resolveTemplatePhysicalPath(targetFolder) !== physicalTargetFolder || resolveTemplatePhysicalPath(requestedImagesDir) !== physicalImages) {
       throw new Error(tr('Template publishing options changed. Review the selected resources and publish again.'));

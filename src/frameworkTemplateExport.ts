@@ -32,6 +32,16 @@ export type FrameworkTemplateRenderer = (
 
 export class FrameworkTemplateExportCancelledError extends Error {}
 
+/** Keep a bounded diagnostic tail without retaining a partial UTF-8 character. */
+function diagnosticTail(text: string): string {
+  const bytes = Buffer.from(text, 'utf8');
+  const limit = 1024 * 1024;
+  if (bytes.length <= limit) return text;
+  let start = bytes.length - limit;
+  while ((bytes[start] & 0xc0) === 0x80) start++;
+  return bytes.toString('utf8', start);
+}
+
 function validOutput(request: FrameworkTemplateExportRequest, files: unknown): boolean {
   if (!Array.isArray(files) || files.some(file => typeof file !== 'string') || new Set(files).size !== files.length) return false;
   const root = fs.lstatSync(request.outputDirectory);
@@ -90,7 +100,7 @@ export const renderFrameworkTemplates: FrameworkTemplateRenderer = async (reques
       child.stderr.setEncoding('utf8');
       // stdout is the complete manifest protocol; large Split exports can exceed 1 MiB.
       child.stdout.on('data', chunk => { stdout += chunk; });
-      child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-1024 * 1024); });
+      child.stderr.on('data', chunk => { stderr = diagnosticTail(stderr + chunk); });
       const stop = (error: Error) => {
         if (failure) return;
         failure = error;

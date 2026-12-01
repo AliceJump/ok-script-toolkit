@@ -114,6 +114,28 @@ async function main() {
   assert(!fs.existsSync(requestFile), 'large successful protocol request is cleaned');
   for (const file of files) fs.unlinkSync(path.join(request.outputDirectory, file));
 
+  const diagnostics = Buffer.from('界🙂x'.repeat(400000) + '!!', 'utf8');
+  childProcess.spawn = (_executable, argv) => {
+    requestFile = argv[2];
+    return stubProcess(child => {
+      // Deliberately split multibyte characters between stream chunks.
+      for (let offset = 0; offset < diagnostics.length; offset += 65537) child.stderr.write(diagnostics.subarray(offset, offset + 65537));
+      child.stdout.write(JSON.stringify({ success: false }));
+      child.emit('close', 1);
+    });
+  };
+  await assert.rejects(renderFrameworkTemplates(request, { projectRoot: root, pythonPath: '/fixture/python' }), error => {
+    const prefix = 'Framework template export failed: ';
+    assert(error.message.startsWith(prefix));
+    const tail = error.message.slice(prefix.length);
+    assert.equal(Buffer.byteLength(tail, 'utf8'), 1024 * 1024 - 1, 'the byte boundary drops only the incomplete leading character');
+    assert(tail.startsWith('🙂x') && tail.endsWith('!!'));
+    assert(!tail.includes('\ufffd'), 'UTF-8 stream and tail boundaries preserve complete characters');
+    assert.equal(Buffer.from(tail, 'utf8').toString('utf8'), tail, 'no unpaired UTF-16 surrogate survives');
+    return true;
+  });
+  assert(!fs.existsSync(requestFile), 'large diagnostic request is cleaned');
+
   const symlinksAvailable = supportsFileSymlinks();
   for (const scenario of ['native-error', 'bad-protocol', 'spawn-error', 'wrong-format', 'wrong-files', 'extra-file', 'symlink-output']) {
     if (scenario === 'symlink-output' && !symlinksAvailable) continue;

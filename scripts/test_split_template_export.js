@@ -1130,7 +1130,7 @@ test('a captured regular entry is exclusively restored even when its revision ca
   assert.deepEqual(fs.readdirSync(workspace), []);
 }));
 
-test('final validation runs after all preflight links hashes and prepared copies with only short checks before capture', async () => {
+test('final validation prepares publication before the callback and rechecks only the source before capture', async () => {
   for (const format of ['packed', 'split']) await fixture(async f => {
     const enumFile = path.join(f.assets, 'Labels.py');
     await f.publish({ enumFile, format });
@@ -1140,12 +1140,17 @@ test('final validation runs after all preflight links hashes and prepared copies
     let approved = false;
     let captured = false;
     let probes = 0;
+    let sourceChecks = 0;
+    const sourceFile = fs.realpathSync(f.sourceJson);
     fs.linkSync = (from, to) => {
       if (path.basename(to).startsWith('restore-probe-')) { assert.equal(approved, false); probes++; }
       return link(from, to);
     };
     fs.openSync = (file, flags, ...args) => {
-      if (approved && !captured && isReadFlag(flags)) assert.fail(`full file read after final validation before capture: ${file}`);
+      if (approved && !captured && isReadFlag(flags)) {
+        if (file === sourceFile) sourceChecks++;
+        else assert.fail(`published file read after final validation before capture: ${file}`);
+      }
       return open(file, flags, ...args);
     };
     fs.renameSync = (...args) => { captured ||= isPublishRename(...args); return rename(...args); };
@@ -1160,6 +1165,7 @@ test('final validation runs after all preflight links hashes and prepared copies
       } });
     } finally { fs.linkSync = link; fs.openSync = open; fs.renameSync = rename; }
     assert(approved && captured);
+    assert(sourceChecks > 0, 'the source revision is rechecked after the final callback');
   });
 });
 
@@ -1473,8 +1479,8 @@ test('Packed rejects escaped, absolute, linked and nonregular sources before ope
   });
 });
 
-test('Split publishes exact native bytes and rejects invalid native file sets and geometry', async () => {
-  for (const fault of ['none', 'extra-file', 'dimensions']) await fixture(async f => {
+test('Split publishes exact native PNG bytes and rejects invalid native file sets, formats and geometry', async () => {
+  for (const fault of ['none', 'extra-file', 'dimensions', 'bmp-as-png', 'jpeg-as-png']) await fixture(async f => {
     await f.publish();
     const before = snapshot(f.assets);
     let expected;
@@ -1488,12 +1494,27 @@ test('Split publishes exact native bytes and rejects invalid native file sets an
       fs.writeFileSync(output, expected);
       if (fault === 'extra-file') fs.writeFileSync(path.join(request.outputDirectory, 'extra.txt'), 'invalid extra output');
       if (fault === 'dimensions') fs.writeFileSync(output, encodePngRgb(1, 1, Buffer.from([1, 2, 3, 255])));
+      if (fault === 'bmp-as-png' || fault === 'jpeg-as-png') {
+        let disguised;
+        if (fault === 'bmp-as-png') {
+          const stride = (crop.width * 3 + 3) & ~3;
+          disguised = Buffer.alloc(54 + stride * crop.height);
+          disguised.write('BM'); disguised.writeUInt32LE(disguised.length, 2); disguised.writeUInt32LE(54, 10);
+          disguised.writeUInt32LE(40, 14); disguised.writeInt32LE(crop.width, 18); disguised.writeInt32LE(crop.height, 22);
+          disguised.writeUInt16LE(1, 26); disguised.writeUInt16LE(24, 28);
+        } else {
+          disguised = require('jpeg-js').encode({ width: crop.width, height: crop.height, data: crop.rgba }, 90).data;
+        }
+        const decoded = decodeRgba(disguised);
+        assert.deepEqual([decoded.width, decoded.height], [crop.width, crop.height], 'the non-PNG image is decodable and has the expected dimensions');
+        fs.writeFileSync(output, disguised);
+      }
     };
     if (fault === 'none') {
       await f.publish({ renderer });
       assert.deepEqual(fs.readFileSync(path.join(f.target, '保存 button_1920x1080_10_20_30x20_2_4.png')), expected);
     } else {
-      await assert.rejects(f.publish({ renderer }));
+      await assert.rejects(f.publish({ renderer }), fault.endsWith('-as-png') ? /unsupported file/ : undefined);
       assert.deepEqual(snapshot(f.assets), before);
     }
   });

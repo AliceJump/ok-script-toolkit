@@ -317,5 +317,6 @@
   "Framework template export timed out. Existing output was kept.": "框架範本匯出逾時，已保留原有輸出。",
   "Framework template export failed: {error}": "框架範本匯出失敗：{error}",
   "Packed template output is incomplete or inconsistent with the annotation source.": "Packed 範本輸出不完整，或與標註來源不一致。",
-  "Packed template output must not replace annotation source files: {file}": "Packed 範本輸出不能取代標註來源檔案：{file}"
+  "Packed template output must not replace annotation source files: {file}": "Packed 範本輸出不能取代標註來源檔案：{file}",
+  "The annotation source changed during export. Reload it and try again.": "匯出期間標註來源已變更。請重新載入後再試。"
 }

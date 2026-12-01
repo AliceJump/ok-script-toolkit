@@ -317,5 +317,6 @@
   "Framework template export timed out. Existing output was kept.": "フレームワークのテンプレート書き出しがタイムアウトしました。既存の出力は保持されています。",
   "Framework template export failed: {error}": "フレームワークのテンプレート書き出しに失敗しました: {error}",
   "Packed template output is incomplete or inconsistent with the annotation source.": "Packed テンプレートの出力が不完全か、アノテーションのソースと一致しません。",
-  "Packed template output must not replace annotation source files: {file}": "Packed テンプレートの出力でアノテーションのソースファイルを置き換えることはできません: {file}"
+  "Packed template output must not replace annotation source files: {file}": "Packed テンプレートの出力でアノテーションのソースファイルを置き換えることはできません: {file}",
+  "The annotation source changed during export. Reload it and try again.": "エクスポート中にアノテーションのソースが変更されました。再読み込みしてから、もう一度お試しください。"
 }

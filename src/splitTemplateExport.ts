@@ -6,7 +6,7 @@ import { decodeRgba, encodePngRgb } from './pngCrop';
 import { tr } from './localization';
 import { parseSplitTemplateFilename, roundTemplateCoordinate, splitTemplateFilenameKey } from './splitTemplateFormat';
 import { enumRevisionChanged, readTemplateFileRevision, requireEnumRevision, requireTemplateFileMetadata, TemplateFileRevision, TEMPLATE_FILE_READ_FLAGS } from './templateFileRevision';
-import { requireUnorientedSplitImage } from './imageDecode';
+import { hasPngSignature, requireUnorientedSplitImage } from './imageDecode';
 import { FrameworkTemplateRenderer, renderFrameworkTemplates } from './frameworkTemplateExport';
 import { commitTemplateFile, discardPreparedTemplateFile, prepareTemplateFileMove, prepareTemplateFileWorkspace, probeTemplateFileRestoration, rollbackTemplateFile, TemplateExportRolledBackError, TemplateFileMove, TemplateRollbackCapture, verifyTemplateBackups } from './templateFileTransaction';
 
@@ -216,7 +216,11 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
       const file = path.join(stagedDirectory, expected.filename);
       const stat = fs.lstatSync(file);
       if (!stat.isFile() || stat.isSymbolicLink()) throw outputChanged();
-      const generated = decodeRgba(fs.readFileSync(file));
+      const bytes = fs.readFileSync(file);
+      if (!hasPngSignature(bytes)) {
+        throw new Error(tr('Split template folder contains an unsupported file: {file}', { file: expected.filename }));
+      }
+      const generated = decodeRgba(bytes);
       if (generated.width !== expected.width || generated.height !== expected.height) {
         throw new Error(tr('Invalid split template geometry: {name}', { name: expected.filename }));
       }

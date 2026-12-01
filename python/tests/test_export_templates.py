@@ -17,6 +17,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from unittest.mock import patch
@@ -511,11 +512,10 @@ class NativeExportTest(unittest.TestCase):
         self.assertEqual(self.data["annotations"][0]["bbox"], [0, 0, 0.5, 2])
 
     def test_unicode_path_adapter_uses_same_decoder_and_restores_global_binding(self):
-        self.add_image(7)
+        expected = self.add_image(7)
         unicode_path = self.source / "原图.png"
         unicode_path.write_bytes((self.source / "source-7.png").read_bytes())
         original = self.cv2.imread
-        expected = original(str(unicode_path))
 
         def ascii_only(filename, flags=self.cv2.IMREAD_COLOR):
             return original(filename, flags) if os.fsdecode(filename).isascii() else None
@@ -531,7 +531,29 @@ class NativeExportTest(unittest.TestCase):
             self.assertIs(self.cv2.imread, ascii_only)
 
     def test_unicode_staging_matches_native_with_simulated_windows_imread_failure(self):
+        # Windows TEMP can itself contain a non-ASCII username. The unmodified
+        # native oracle needs an explicitly ASCII input/output root.
+        for parent in (self.root, Path(tempfile.gettempdir()), Path.cwd()):
+            if not str(parent.resolve()).isascii():
+                continue
+            try:
+                temporary = tempfile.TemporaryDirectory(prefix="ok-toolkit-ascii-oracle-", dir=parent)
+            except OSError:
+                continue
+            break
+        else:
+            self.skipTest("Independent native oracle requires a writable ASCII temp or working directory")
+        self.addCleanup(temporary.cleanup)
+        ascii_root = Path(temporary.name).resolve()
+        self.assertTrue(str(ascii_root).isascii())
+        self.source = Path(shutil.move(str(self.source), str(ascii_root / "source")))
+        self.project = Path(shutil.move(str(self.project), str(ascii_root / "project")))
+        self.root = ascii_root
         self.add_image(7)
+        # Run the independent native oracle before moving inputs and outputs
+        # under the Unicode path that needs the production adapter.
+        expected = {export_format: snapshot(self.native_reference(export_format))
+                    for export_format in ("split", "packed")}
         unicode_root = self.root / "项目"
         unicode_root.mkdir()
         self.source = self.source.rename(unicode_root / "source")
@@ -546,7 +568,7 @@ class NativeExportTest(unittest.TestCase):
                 "_cv2.imread = _windows_imread\n")
         for export_format in ("split", "packed"):
             with self.subTest(format=export_format):
-                self.assert_native_bytes(export_format)
+                self.assertEqual(snapshot(self.run_bridge(export_format)), expected[export_format])
         self.assertEqual(list(self.root.glob("ok-toolkit-export-source-*")), [])
 
 

@@ -134,6 +134,144 @@ function teardown() {
   if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
 }
 
+function nativeSourceFixture() {
+  const image = createPng(10, 10, 17, 33, 65);
+  const source = {
+    images: [{ id: 3, file_name: 'source.png', width: 10, height: 10 }],
+    annotations: [{ id: 4, image_id: 3, category_id: 5, bbox: [1, 2, 3, 4], area: 12, iscrowd: 0 }],
+    categories: [{ id: 5, name: 'label', supercategory: '' }],
+  };
+  const coco = path.join(templateDir, 'coco_annotations.json');
+  fs.writeFileSync(path.join(templateDir, 'source.png'), image);
+  fs.writeFileSync(coco, JSON.stringify(source));
+  return { source, image, coco };
+}
+
+function savedFiles(directory) {
+  const result = new Map();
+  if (fs.existsSync(directory)) {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const file = path.join(directory, entry.name);
+      if (entry.isDirectory()) {
+        for (const [name, bytes] of savedFiles(file)) result.set(path.join(entry.name, name), bytes);
+      } else result.set(entry.name, fs.readFileSync(file));
+    }
+  }
+  return result;
+}
+
+async function test_nativePackedRejectsNonPngPages() {
+  setup();
+  try {
+    const fixture = nativeSourceFixture();
+    fs.mkdirSync(path.join(targetDir, 'images'));
+    fs.writeFileSync(path.join(targetDir, 'images', 'previous.png'), 'previous image');
+    fs.writeFileSync(path.join(targetDir, 'coco_annotations.json'), 'previous COCO');
+    const before = savedFiles(targetDir);
+    const jpeg = require('jpeg-js').encode({ width: 10, height: 10, data: Buffer.alloc(10 * 10 * 4, 255) }, 90).data;
+    assert(require('../out/imageDecode').decodeRgba(jpeg).width === 10, 'wrong-container fixture is a decodable matching-size JPEG');
+    const data = new TemplateAssetData(tmpDir, undefined, async request => {
+      await renderTemplateFixture(request);
+      fs.writeFileSync(path.join(request.outputDirectory, 'images', '3.png'), jpeg);
+    });
+    data.load();
+    await require('node:assert/strict').rejects(data.saveToAssets(targetDir), /Packed template output is incomplete/);
+    const after = savedFiles(targetDir);
+    assert(after.size === before.size, 'invalid native container leaves no new public files');
+    for (const [name, bytes] of before) assert(after.get(name)?.equals(bytes), 'invalid native container preserves ' + name);
+    assert(fs.readFileSync(path.join(templateDir, 'source.png')).equals(fixture.image), 'invalid native container preserves the source');
+  } finally { teardown(); }
+}
+
+async function test_nativePackedDoesNotOpenNonRegularHistory() {
+  for (const kind of ['directory', 'fifo']) {
+    if (kind === 'fifo' && process.platform === 'win32') continue;
+    setup();
+    const originalOpen = fs.openSync;
+    try {
+      nativeSourceFixture();
+      const history = path.join(targetDir, 'coco_annotations.json');
+      if (kind === 'directory') fs.mkdirSync(history);
+      else {
+        const result = require('child_process').spawnSync('mkfifo', [history], { timeout: 1000 });
+        assert(result.status === 0, 'create a real FIFO history fixture');
+      }
+      const before = fs.lstatSync(history);
+      let opened = 0, rendered = 0;
+      fs.openSync = function(file, ...args) {
+        if (file === history) { opened++; throw new Error('non-regular history must not be opened'); }
+        return originalOpen.call(fs, file, ...args);
+      };
+      const data = new TemplateAssetData(tmpDir, undefined, async () => { rendered++; });
+      data.load();
+      await require('node:assert/strict').rejects(data.saveToAssets(targetDir), /not a regular file/);
+      assert(opened === 0 && rendered === 0, 'reject non-regular history before open or renderer');
+      assert(fs.lstatSync(history).ino === before.ino, 'preserve the non-regular target instead of replacing it');
+      assert(fs.readdirSync(targetDir).join(',') === 'coco_annotations.json', 'no staging remains after early rejection');
+    } finally { fs.openSync = originalOpen; teardown(); }
+  }
+}
+
+async function test_packedProtectsSourcesRegisteredDuringExport() {
+  for (const phase of ['renderer', 'before-commit', 'memory']) {
+    setup();
+    try {
+      targetDir = path.join(templateDir, 'runtime');
+      fs.mkdirSync(targetDir);
+      const fixture = nativeSourceFixture();
+      const data = new TemplateAssetData(tmpDir, undefined, renderTemplateFixture);
+      data.load();
+      await data.saveToAssets(targetDir, true, 'labels.py');
+      const oldFiles = savedFiles(targetDir);
+      const enumFile = path.join(tmpDir, 'labels.py'), oldEnum = fs.readFileSync(enumFile);
+      const newSource = path.join(targetDir, 'images', '9.png');
+      const newImage = createPng(10, 10, 91, 22, 6);
+      let expectedSource = fs.readFileSync(fixture.coco);
+      const registerSource = () => {
+        fs.writeFileSync(newSource, newImage);
+        const image = { id: 9, file_name: 'runtime/images/9.png', width: 10, height: 10 };
+        if (phase === 'memory') data.data.images.push(image);
+        else {
+          const edited = structuredClone(fixture.source);
+          edited.images.push(image);
+          expectedSource = Buffer.from(JSON.stringify(edited));
+          fs.writeFileSync(fixture.coco, expectedSource);
+        }
+      };
+      data.renderTemplates = async request => {
+        await renderTemplateFixture(request);
+        if (phase !== 'before-commit') registerSource();
+      };
+      await require('node:assert/strict').rejects(data.saveToAssets(targetDir, true, 'labels.py', undefined, undefined, undefined,
+        'packed', undefined, undefined, phase === 'before-commit' ? async () => registerSource() : undefined), /annotation source changed during export/);
+      for (const [name, bytes] of oldFiles) assert(fs.readFileSync(path.join(targetDir, name)).equals(bytes), phase + ': preserve previous ' + name);
+      assert(fs.readFileSync(newSource).equals(newImage), phase + ': keep the newly registered source image');
+      assert(fs.readFileSync(fixture.coco).equals(expectedSource), phase + ': keep the current authoring COCO');
+      assert(fs.readFileSync(enumFile).equals(oldEnum), phase + ': preserve the existing enum');
+      assert(fs.readFileSync(path.join(templateDir, 'source.png')).equals(fixture.image), phase + ': preserve the original source image');
+      assert(!fs.readdirSync(targetDir).some(name => name.startsWith('.ok-')), phase + ': remove private staging');
+    } finally { teardown(); }
+  }
+}
+
+async function test_splitRejectsSourceChangesBeforeCommit() {
+  setup();
+  try {
+    const fixture = nativeSourceFixture();
+    const data = new TemplateAssetData(tmpDir, undefined, renderTemplateFixture);
+    data.load();
+    await data.saveToAssets(targetDir, false, undefined, undefined, undefined, undefined, 'split');
+    const before = savedFiles(targetDir);
+    const changed = Buffer.from(JSON.stringify({ ...fixture.source, info: { editor: 'new revision' } }));
+    await require('node:assert/strict').rejects(data.saveToAssets(targetDir, false, undefined, undefined, undefined, undefined,
+      'split', undefined, undefined, async () => fs.writeFileSync(fixture.coco, changed)), /annotation source changed during export/);
+    const after = savedFiles(targetDir);
+    assert(after.size === before.size, 'source change does not add or remove Split output');
+    for (const [name, bytes] of before) assert(after.get(name)?.equals(bytes), 'source change preserves Split ' + name);
+    assert(fs.readFileSync(fixture.coco).equals(changed), 'keep the newly saved source revision');
+  } finally { teardown(); }
+}
+
 async function test_nativeStagingOwnsPublishedBytesAndPreservesSource() {
   setup();
   try {
@@ -720,6 +858,10 @@ async function test_enumOverwriteKeepsQuotes() {
 }
 
 const tests = [
+  test_nativePackedRejectsNonPngPages,
+  test_nativePackedDoesNotOpenNonRegularHistory,
+  test_packedProtectsSourcesRegisteredDuringExport,
+  test_splitRejectsSourceChangesBeforeCommit,
   test_nativeStagingOwnsPublishedBytesAndPreservesSource,
   test_nativeFailureKeepsPublishedOutput,
   test_enumOverwriteKeepsQuotes,
