@@ -1221,9 +1221,9 @@ test('Split templates and Packed images aliases cannot change physical targets i
   });
 });
 
-test('Split binds source bytes to the validated path and inode across yields and open races', async () => {
-  for (const race of ['alias-after-yield', 'inode-at-open']) await fixture(async f => {
-    await f.publish();
+test('both formats bind source bytes to the validated path and inode across yields and open races', async () => {
+  for (const [format, race] of [['split', 'alias-after-yield'], ['split', 'inode-at-open'], ['packed', 'inode-at-open']]) await fixture(async f => {
+    await f.publish({ format });
     const oldOutput = snapshot(f.assets);
     const source = path.join(f.source, 'screen.png');
     const inside = path.join(f.source, 'inside'), outside = path.join(f.root, 'outside');
@@ -1249,7 +1249,7 @@ test('Split binds source bytes to the validated path and inode across yields and
       }
       return open(file, ...args);
     };
-    try { await assert.rejects(f.publish(), /Could not read template source image/); }
+    try { await assert.rejects(f.publish({ format }), /Could not read template source image/); }
     finally { global.setImmediate = immediate; fs.openSync = open; }
     assert(injected);
     assert.deepEqual(snapshot(f.assets), oldOutput);
@@ -1312,6 +1312,164 @@ test('Packed source and native staging failures preserve old output without a le
     assert.equal(nativeCalls, timing === 'before' && failure === 'missing' ? 0 : 1);
     assert.deepEqual(snapshot(f.assets), before);
     assert.equal(fs.readFileSync(enumFile, 'utf8'), 'approved enum');
+  });
+});
+
+test('Packed rejects incomplete native identities and invalid pages before replacing published output', async () => {
+  for (const failure of ['empty', 'missing-annotation', 'changed-image-id', 'changed-annotation-id', 'changed-category', 'extra-page', 'wrong-dimensions', 'bad-png']) await fixture(async f => {
+    await f.publish({ format: 'packed' });
+    const before = snapshot(f.assets);
+    const renderer = async request => {
+      await renderTemplateFixture(request);
+      const cocoFile = path.join(request.outputDirectory, 'coco_annotations.json');
+      const coco = JSON.parse(fs.readFileSync(cocoFile, 'utf8'));
+      if (failure === 'empty') {
+        coco.images = []; coco.annotations = []; coco.categories = [];
+        fs.unlinkSync(path.join(request.outputDirectory, 'images', '1.png'));
+      } else if (failure === 'missing-annotation') coco.annotations.pop();
+      else if (failure === 'changed-image-id') {
+        coco.images[0].id = 999;
+        for (const annotation of coco.annotations) annotation.image_id = 999;
+      } else if (failure === 'changed-annotation-id') coco.annotations[0].id = 999;
+      else if (failure === 'changed-category') coco.annotations[0].category_id = 2;
+      else if (failure === 'extra-page') fs.copyFileSync(path.join(request.outputDirectory, 'images', '1.png'), path.join(request.outputDirectory, 'images', '99.png'));
+      else if (failure === 'wrong-dimensions') coco.images[0].width++;
+      else fs.writeFileSync(path.join(request.outputDirectory, 'images', '1.png'), 'invalid PNG');
+      fs.writeFileSync(cocoFile, JSON.stringify(coco));
+    };
+    await assert.rejects(f.publish({ format: 'packed', renderer }), /Packed template output is incomplete/);
+    assert.deepEqual(snapshot(f.assets), before, failure);
+  });
+});
+
+test('Packed accepts legitimate empty exports and multiple image identities sharing one native page', async () => {
+  await fixture(async f => {
+    await f.publish({ format: 'packed' });
+    f.data.annotations = [];
+    await f.publish({ format: 'packed' });
+    const coco = JSON.parse(fs.readFileSync(path.join(f.assets, 'coco_annotations.json'), 'utf8'));
+    assert.deepEqual(coco.images, []);
+    assert.deepEqual(coco.annotations, []);
+    assert.deepEqual(coco.categories, f.data.categories);
+    assert.deepEqual(fs.readdirSync(path.join(f.assets, 'images')), []);
+  });
+  await fixture(async f => {
+    fs.copyFileSync(path.join(f.source, 'screen.png'), path.join(f.source, 'second.png'));
+    f.data.images.push({ ...f.data.images[0], id: 2, file_name: 'second.png' });
+    f.data.annotations[1].image_id = 2;
+    await f.publish({ format: 'packed', renderer: async request => {
+      await renderTemplateFixture(request);
+      const file = path.join(request.outputDirectory, 'coco_annotations.json');
+      const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+      data.images[1].file_name = data.images[0].file_name;
+      fs.unlinkSync(path.join(request.outputDirectory, 'images', '2.png'));
+      fs.writeFileSync(file, JSON.stringify(data));
+    } });
+    const coco = JSON.parse(fs.readFileSync(path.join(f.assets, 'coco_annotations.json'), 'utf8'));
+    assert.deepEqual(coco.images.map(image => image.id), [1, 2]);
+    assert.deepEqual(fs.readdirSync(path.join(f.assets, 'images')), ['1.png']);
+  });
+});
+
+test('Packed assets inside the source folder use isolated native staging and local transactional publication', async () => {
+  for (const outcome of ['success', 'native-failure', 'copy-failure', 'cancelled', 'commit-failure']) await fixture(async f => {
+    const assets = path.join(f.source, 'published');
+    await f.publish({ format: 'packed', assets });
+    const before = snapshot(assets);
+    const sourceJson = fs.readFileSync(f.sourceJson);
+    const sourceImage = fs.readFileSync(path.join(f.source, 'screen.png'));
+    let nativeWorkspace, nativeJson, nativePng, cancelled = false;
+    const renderer = async request => {
+      nativeWorkspace = path.dirname(request.outputDirectory);
+      assert(!nativeWorkspace.startsWith(f.source + path.sep), 'native output and its sibling snapshot are outside the source');
+      fs.writeFileSync(path.join(nativeWorkspace, 'snapshot-fixture'), 'helper-owned sibling snapshot');
+      await renderTemplateFixture(request);
+      nativeJson = fs.readFileSync(path.join(request.outputDirectory, 'coco_annotations.json'));
+      nativePng = fs.readFileSync(path.join(request.outputDirectory, 'images', '1.png'));
+      if (outcome === 'native-failure') throw new Error('fixture native failure');
+      cancelled = outcome === 'cancelled';
+    };
+    const rename = fs.renameSync, copy = fs.copyFileSync;
+    fs.renameSync = (from, to) => {
+      if (nativeWorkspace && String(from).startsWith(nativeWorkspace + path.sep)) throw Object.assign(new Error('cross-volume native rename'), { code: 'EXDEV' });
+      return rename(from, to);
+    };
+    fs.copyFileSync = (from, to, ...args) => {
+      if (outcome === 'copy-failure' && nativeWorkspace && String(from).startsWith(nativeWorkspace + path.sep)) throw new Error('fixture copy failure');
+      return copy(from, to, ...args);
+    };
+    try {
+      const pending = f.publish({ format: 'packed', assets, renderer, token: { get isCancellationRequested() { return cancelled; } },
+        beforeCommit: outcome === 'commit-failure' ? async () => { throw new Error('fixture commit failure'); } : undefined });
+      if (outcome === 'success') await pending;
+      else await assert.rejects(pending, outcome === 'cancelled' ? CancellationError : /fixture .* failure/);
+    } finally { fs.renameSync = rename; fs.copyFileSync = copy; }
+    assert(nativeWorkspace && !fs.existsSync(nativeWorkspace), 'native workspace and sibling snapshots are cleaned after every outcome');
+    if (outcome === 'success') {
+      assert.deepEqual(fs.readFileSync(path.join(assets, 'coco_annotations.json')), nativeJson);
+      assert.deepEqual(fs.readFileSync(path.join(assets, 'images', '1.png')), nativePng);
+    } else assert.deepEqual(snapshot(assets), before, outcome);
+    assert.deepEqual(fs.readFileSync(f.sourceJson), sourceJson);
+    assert.deepEqual(fs.readFileSync(path.join(f.source, 'screen.png')), sourceImage);
+    assert(!fs.readdirSync(assets).some(name => name.startsWith('.ok-toolkit-')));
+  });
+});
+
+test('Packed publication rejects destinations that replace source COCO, used or unused images, or an image through the enum', async () => {
+  for (const conflict of ['coco', 'used-image', 'unused-image', 'enum']) await fixture(async f => {
+    let assets = f.assets, enumFile;
+    if (conflict === 'coco') assets = f.source;
+    else if (conflict === 'enum') enumFile = path.join(f.source, 'screen.png');
+    else {
+      assets = path.join(f.source, 'published');
+      fs.mkdirSync(path.join(assets, 'images'), { recursive: true });
+      fs.copyFileSync(path.join(f.source, 'screen.png'), path.join(assets, 'images', 'source.png'));
+      if (conflict === 'used-image') f.data.images[0].file_name = 'published/images/source.png';
+      else f.data.images.push({ ...f.data.images[0], id: 2, file_name: 'published/images/source.png' });
+    }
+    f.write();
+    const before = snapshot(f.source);
+    let called = false;
+    await assert.rejects(f.publish({ format: 'packed', assets, enumFile, renderer: async () => { called = true; } }), /must not replace annotation source files/);
+    assert(!called, 'reject conflicting publication before native rendering');
+    assert.deepEqual(snapshot(f.source), before, conflict);
+  });
+});
+
+test('Packed rejects escaped, absolute, linked and nonregular sources before opening image bytes', async () => {
+  const cases = ['relative-escape', 'absolute', 'windows-drive', 'directory', 'linked-directory'];
+  if (process.platform !== 'win32') cases.push('fifo');
+  for (const kind of cases) await fixture(async f => {
+    await f.publish({ format: 'packed' });
+    const before = snapshot(f.assets);
+    const foreignDirectory = path.join(f.root, 'foreign');
+    fs.mkdirSync(foreignDirectory);
+    const foreign = path.join(foreignDirectory, 'screen.png');
+    fs.copyFileSync(path.join(f.source, 'screen.png'), foreign);
+    let forbidden = foreign;
+    if (kind === 'relative-escape') f.data.images[0].file_name = '../foreign/screen.png';
+    else if (kind === 'absolute') f.data.images[0].file_name = foreign;
+    else if (kind === 'windows-drive') f.data.images[0].file_name = 'C:\\outside.png';
+    else if (kind === 'linked-directory') {
+      fs.symlinkSync(foreignDirectory, path.join(f.source, 'linked'), 'junction');
+      f.data.images[0].file_name = 'linked/screen.png';
+    } else {
+      forbidden = path.join(f.source, 'not-a-file.png');
+      if (kind === 'directory') fs.mkdirSync(forbidden);
+      else require('node:child_process').execFileSync('mkfifo', [forbidden]);
+      f.data.images[0].file_name = 'not-a-file.png';
+    }
+    const open = fs.openSync;
+    let opened = false, rendered = false;
+    fs.openSync = (file, ...args) => {
+      if (String(file) === forbidden) { opened = true; throw new Error('unsafe source opened'); }
+      return open(file, ...args);
+    };
+    try { await assert.rejects(f.publish({ format: 'packed', renderer: async () => { rendered = true; } }), /Could not read template source image/); }
+    finally { fs.openSync = open; }
+    assert(!opened, `${kind}: invalid input was not opened for hashing`);
+    assert(!rendered, `${kind}: renderer was not invoked`);
+    assert.deepEqual(snapshot(f.assets), before, kind);
   });
 });
 

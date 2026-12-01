@@ -88,9 +88,9 @@ export const renderFrameworkTemplates: FrameworkTemplateRenderer = async (reques
       let failure: Error | undefined;
       child.stdout.setEncoding('utf8');
       child.stderr.setEncoding('utf8');
-      const append = (previous: string, chunk: string) => (previous + chunk).slice(-1024 * 1024);
-      child.stdout.on('data', chunk => { stdout = append(stdout, chunk); });
-      child.stderr.on('data', chunk => { stderr = append(stderr, chunk); });
+      // stdout is the complete manifest protocol; large Split exports can exceed 1 MiB.
+      child.stdout.on('data', chunk => { stdout += chunk; });
+      child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-1024 * 1024); });
       const stop = (error: Error) => {
         if (failure) return;
         failure = error;

@@ -315,5 +315,7 @@
   "Restart the executor to use the updated configuration module.": "Restart the executor to use the updated configuration module.",
   "Refresh the task list before starting the executor.": "Refresh the task list before starting the executor.",
   "Framework template export timed out. Existing output was kept.": "Framework template export timed out. Existing output was kept.",
-  "Framework template export failed: {error}": "Framework template export failed: {error}"
+  "Framework template export failed: {error}": "Framework template export failed: {error}",
+  "Packed template output is incomplete or inconsistent with the annotation source.": "Packed template output is incomplete or inconsistent with the annotation source.",
+  "Packed template output must not replace annotation source files: {file}": "Packed template output must not replace annotation source files: {file}"
 }

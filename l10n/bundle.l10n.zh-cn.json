@@ -315,5 +315,7 @@
   "Restart the executor to use the updated configuration module.": "配置模块已更新，请重启执行器后再启用或运行任务。",
   "Refresh the task list before starting the executor.": "请先刷新任务列表，再启动执行器。",
   "Framework template export timed out. Existing output was kept.": "框架模板导出超时，已保留原有输出。",
-  "Framework template export failed: {error}": "框架模板导出失败：{error}"
+  "Framework template export failed: {error}": "框架模板导出失败：{error}",
+  "Packed template output is incomplete or inconsistent with the annotation source.": "Packed 模板输出不完整，或与标注源不一致。",
+  "Packed template output must not replace annotation source files: {file}": "Packed 模板输出不能替换标注源文件：{file}"
 }

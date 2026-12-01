@@ -49,6 +49,25 @@ function stubProcess(behavior) {
   return child;
 }
 
+function supportsFileSymlinks() {
+  const target = path.join(root, 'symlink-probe-target');
+  const link = path.join(root, 'symlink-probe-link');
+  fs.writeFileSync(target, 'fixture');
+  try {
+    fs.symlinkSync(target, link);
+    return true;
+  } catch (error) {
+    if (['EPERM', 'EACCES', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'].includes(error.code)) {
+      console.log('[SKIP] symlink output validation: file symlinks are unavailable');
+      return false;
+    }
+    throw error;
+  } finally {
+    fs.rmSync(link, { force: true });
+    fs.rmSync(target, { force: true });
+  }
+}
+
 async function main() {
   configuredPython = '/configured/project-python';
   assert.equal(frameworkTemplatePython(root), configuredPython);
@@ -79,7 +98,25 @@ async function main() {
   await renderFrameworkTemplates(request, { projectRoot: root, pythonPath: '/explicit/python with spaces' });
   assert(!fs.existsSync(requestFile), 'successful protocol request is cleaned');
 
+  // Many long labels produce a valid manifest larger than the diagnostics limit.
+  const files = Array.from({ length: 12000 }, (_, index) => `${'label'.repeat(16)}_${index}_10x10_1_1.png`);
+  const protocol = JSON.stringify({ success: true, format: 'split', files });
+  assert(Buffer.byteLength(protocol) > 1024 * 1024);
+  for (const file of files) fs.writeFileSync(path.join(request.outputDirectory, file), 'fixture');
+  childProcess.spawn = (_executable, argv) => {
+    requestFile = argv[2];
+    return stubProcess(child => {
+      for (let offset = 0; offset < protocol.length; offset += 65536) child.stdout.write(protocol.slice(offset, offset + 65536));
+      child.emit('close', 0);
+    });
+  };
+  await renderFrameworkTemplates(request, { projectRoot: root, pythonPath: '/fixture/python' });
+  assert(!fs.existsSync(requestFile), 'large successful protocol request is cleaned');
+  for (const file of files) fs.unlinkSync(path.join(request.outputDirectory, file));
+
+  const symlinksAvailable = supportsFileSymlinks();
   for (const scenario of ['native-error', 'bad-protocol', 'spawn-error', 'wrong-format', 'wrong-files', 'extra-file', 'symlink-output']) {
+    if (scenario === 'symlink-output' && !symlinksAvailable) continue;
     childProcess.spawn = (_executable, argv) => {
       requestFile = argv[2];
       return stubProcess(child => {

@@ -31,8 +31,10 @@ async function renderTemplateFixture(request) {
   fs.mkdirSync(path.join(outputDirectory, 'images'));
   const exportedImages = images.map(image => {
     const fileName = `images/${image.id}.png`;
-    fs.copyFileSync(path.resolve(sourceDirectory, image.file_name), path.join(outputDirectory, fileName));
-    return { ...image, file_name: fileName };
+    const source = path.resolve(sourceDirectory, image.file_name);
+    const { width, height } = decodeRgba(fs.readFileSync(source));
+    fs.copyFileSync(source, path.join(outputDirectory, fileName));
+    return { ...image, file_name: fileName, width, height };
   });
   fs.writeFileSync(path.join(outputDirectory, 'coco_annotations.json'), JSON.stringify({
     ...data, images: exportedImages, annotations: data.annotations, categories: data.categories,

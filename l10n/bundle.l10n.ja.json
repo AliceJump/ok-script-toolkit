@@ -315,5 +315,7 @@
   "Restart the executor to use the updated configuration module.": "更新された設定モジュールを使用するには、実行エンジンを再起動してください。",
   "Refresh the task list before starting the executor.": "実行エンジンを起動する前にタスクリストを更新してください。",
   "Framework template export timed out. Existing output was kept.": "フレームワークのテンプレート書き出しがタイムアウトしました。既存の出力は保持されています。",
-  "Framework template export failed: {error}": "フレームワークのテンプレート書き出しに失敗しました: {error}"
+  "Framework template export failed: {error}": "フレームワークのテンプレート書き出しに失敗しました: {error}",
+  "Packed template output is incomplete or inconsistent with the annotation source.": "Packed テンプレートの出力が不完全か、アノテーションのソースと一致しません。",
+  "Packed template output must not replace annotation source files: {file}": "Packed テンプレートの出力でアノテーションのソースファイルを置き換えることはできません: {file}"
 }

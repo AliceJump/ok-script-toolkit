@@ -64,7 +64,7 @@ function sourceVersion(stat: fs.BigIntStats): string {
 }
 
 /** Read the validated inode, rejecting path redirects before touching its bytes. */
-function readSourceImage(source: string, resolved: string, expected: fs.BigIntStats, requestedRoot: string, sourceRoot: string): Buffer {
+export function readTemplateSourceImage(source: string, resolved: string, expected: fs.BigIntStats, requestedRoot: string, sourceRoot: string): Buffer {
   if (physicalPath(requestedRoot) !== sourceRoot || physicalPath(source) !== resolved) throw outputChanged();
   const descriptor = fs.openSync(resolved, TEMPLATE_FILE_READ_FLAGS);
   try {
@@ -146,7 +146,7 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
       let decoded: ReturnType<typeof decodeRgba>;
       let bytes: Buffer;
       try {
-        bytes = readSourceImage(source, resolved, version, sourceDirectory, sourceRoot);
+        bytes = readTemplateSourceImage(source, resolved, version, sourceDirectory, sourceRoot);
       } catch {
         throw new Error(tr('Could not read template source image: {file}', { file: path.basename(source) }));
       }

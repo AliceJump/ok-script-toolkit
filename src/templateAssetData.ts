@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { createHash } from 'crypto';
@@ -11,7 +12,7 @@ import { authoringReadErrors, captureAuthoring, removeImageBoxes, restoreAuthori
 import { capturePointAuthoring, removeImagePoints, restorePointAuthoring } from './pointResourceStore';
 import { CocoAnnotationData, CocoData, filenameKey, parseCocoData } from './cocoAnnotationData';
 import { AUTHORING_FILE_NAME, parseBoxCoco } from './boxResourcePure';
-import { exportSplitTemplates, SplitTemplateExportCancelledError } from './splitTemplateExport';
+import { exportSplitTemplates, readTemplateSourceImage, SplitTemplateExportCancelledError } from './splitTemplateExport';
 import { TemplateExportFormat } from './splitTemplateFormat';
 import { FrameworkTemplateExportCancelledError, FrameworkTemplateRenderer, renderFrameworkTemplates } from './frameworkTemplateExport';
 import { enumRevisionChanged, readTemplateFileRevision, requireEnumRevision, requireTemplateFileMetadata, requireTemplateFileRevision, TemplateFileRevision } from './templateFileRevision';
@@ -19,6 +20,41 @@ import { commitTemplateFile, discardPreparedTemplateFile, prepareTemplateFileMov
 export { CocoImage, CocoAnnotation, CocoCategory, CocoData, filenameKey } from './cocoAnnotationData';
 
 const COCO_JSON = 'coco_annotations.json';
+
+function containsPath(directory: string, file: string): boolean {
+  const relative = path.relative(directory, file);
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+/** Native Packed keeps source identities even when several images share one page. */
+function validatePackedOutput(source: CocoData, output: CocoData, directory: string): void {
+  const invalid = () => new Error(tr('Packed template output is incomplete or inconsistent with the annotation source.'));
+  const usedImages = new Set(source.annotations.map(annotation => annotation.image_id));
+  const annotations = new Map(source.annotations.map(annotation => [annotation.id, annotation]));
+  const categories = new Map(source.categories.map(category => [category.id, category]));
+  if (output.images.length !== usedImages.size || output.images.some(image => !usedImages.has(image.id))
+    || output.annotations.length !== annotations.size || output.annotations.some(annotation => {
+      const original = annotations.get(annotation.id);
+      return !original || original.image_id !== annotation.image_id || original.category_id !== annotation.category_id;
+    }) || output.categories.length !== categories.size || output.categories.some(category => categories.get(category.id)?.name !== category.name)) {
+    throw invalid();
+  }
+  const pages = new Map<string, { width: number; height: number }>();
+  for (const image of output.images) {
+    if (!/^images\/[0-9]+\.png$/.test(image.file_name)) throw invalid();
+    let page = pages.get(image.file_name);
+    if (!page) {
+      const file = path.join(directory, image.file_name);
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!stat?.isFile() || stat.isSymbolicLink()) throw invalid();
+      try { page = decodeRgba(fs.readFileSync(file)); } catch { throw invalid(); }
+      pages.set(image.file_name, { width: page.width, height: page.height });
+    }
+    if (image.width !== page.width || image.height !== page.height) throw invalid();
+  }
+  const entries = fs.readdirSync(path.join(directory, 'images'), { withFileTypes: true });
+  if (entries.length !== pages.size || entries.some(entry => !entry.isFile() || entry.isSymbolicLink() || !pages.has(`images/${entry.name}`))) throw invalid();
+}
 
 export class TemplateAssetData extends CocoAnnotationData {
   constructor(root: vscode.WorkspaceFolder | string | undefined, fileName = 'coco_annotations.json',
@@ -163,6 +199,7 @@ export class TemplateAssetData extends CocoAnnotationData {
     }
     const requestedImagesDir = path.join(targetFolder, 'images');
     const physicalTargetFolder = resolveTemplatePhysicalPath(targetFolder);
+    const physicalSourceDirectory = resolveTemplatePhysicalPath(sourceDirectory);
     const targetImagesDir = path.join(physicalTargetFolder, 'images');
     const physicalImages = resolveTemplatePhysicalPath(targetImagesDir);
     const enumTarget = enumFile ? resolveTemplatePhysicalPath(enumFile) : undefined;
@@ -178,23 +215,43 @@ export class TemplateAssetData extends CocoAnnotationData {
     };
     requireMovableImages();
 
+    const cocoTarget = path.join(physicalTargetFolder, COCO_JSON);
+    const sourceFiles = [this.cocoPath, ...sourceData.images.map(image => path.resolve(sourceDirectory, image.file_name.replace(/\\/g, '/')))];
+    const requireSourceFilesPreserved = () => {
+      for (const source of sourceFiles) {
+        const physicalSource = resolveTemplatePhysicalPath(source);
+        if ([targetImagesDir, physicalImages].some(directory => containsPath(directory, source) || containsPath(directory, physicalSource))
+          || [cocoTarget, enumTarget].some(file => file && resolveTemplatePhysicalPath(file) === physicalSource)
+          || templatePathLinkInside(source, targetImagesDir)) {
+          throw new Error(tr('Packed template output must not replace annotation source files: {file}', { file: source }));
+        }
+      }
+    };
+    requireSourceFilesPreserved();
+
     // Read the approved source bytes once and require the Python snapshot to match them.
     const usedImageIds = new Set(sourceData.annotations.map(annotation => annotation.image_id));
     const sourceHashes: Record<string, string> = {};
     for (const image of sourceData.images) {
       if (!usedImageIds.has(image.id)) continue;
       try {
+        const relative = image.file_name.replace(/\\/g, '/');
+        if (path.isAbsolute(relative) || path.win32.parse(image.file_name).root) throw new Error();
+        const source = path.resolve(sourceDirectory, relative);
+        const resolved = resolveTemplatePhysicalPath(source);
+        if (!containsPath(path.resolve(sourceDirectory), source) || !containsPath(physicalSourceDirectory, resolved)) throw new Error();
+        const version = fs.lstatSync(resolved, { bigint: true });
+        if (!version.isFile()) throw new Error();
         sourceHashes[String(image.id)] = createHash('sha256')
-          .update(fs.readFileSync(path.resolve(sourceDirectory, image.file_name))).digest('hex');
+          .update(readTemplateSourceImage(source, resolved, version, sourceDirectory, physicalSourceDirectory)).digest('hex');
       } catch {
         throw new Error(tr('Could not read template source image: {file}', { file: image.file_name }));
       }
     }
-    const cocoTarget = path.join(physicalTargetFolder, COCO_JSON);
     const previousCoco = fs.existsSync(cocoTarget) ? fs.readFileSync(cocoTarget, 'utf8') : null;
     fs.mkdirSync(physicalTargetFolder, { recursive: true });
     const stagingRoot = fs.mkdtempSync(path.join(physicalTargetFolder, '.ok-toolkit-export-'));
-    const generatedDirectory = path.join(stagingRoot, 'native');
+    let nativeWorkspace: string | undefined;
     const stagedImagesDir = path.join(stagingRoot, 'images');
     const stagedCoco = path.join(stagingRoot, COCO_JSON);
     let enumStagingRoot: string | undefined;
@@ -202,6 +259,17 @@ export class TemplateAssetData extends CocoAnnotationData {
     let protectedEnum: TemplateFileMove | undefined;
     let preserveStaging = false;
     try {
+    if (containsPath(physicalSourceDirectory, stagingRoot) || containsPath(stagingRoot, physicalSourceDirectory)) {
+      // A legal assets subdirectory must not make Python snapshot its own output.
+      // This workspace owns the helper's sibling snapshots as well as its output.
+      const temporaryParent = resolveTemplatePhysicalPath(os.tmpdir());
+      const parent = containsPath(physicalSourceDirectory, temporaryParent) ? path.dirname(physicalSourceDirectory) : temporaryParent;
+      if (containsPath(physicalSourceDirectory, parent)) {
+        throw new Error(tr('Packed template output must not replace annotation source files: {file}', { file: sourceDirectory }));
+      }
+      nativeWorkspace = fs.mkdtempSync(path.join(parent, '.ok-toolkit-native-'));
+    }
+    const generatedDirectory = path.join(nativeWorkspace ?? stagingRoot, 'native');
     try {
       await this.renderTemplates({ format: 'packed', sourceDirectory, outputDirectory: generatedDirectory,
         data: sourceData, previousCoco, sourceHashes }, {
@@ -220,18 +288,17 @@ export class TemplateAssetData extends CocoAnnotationData {
       throw new Error(tr('The annotation source is invalid. Fix the source file before saving or exporting.'));
     }
     const croppedCoco = parsed.data;
-    // Native file names are relative to the staged COCO; reject redirects before publication.
-    for (const image of croppedCoco.images) {
-      const file = path.resolve(generatedDirectory, image.file_name);
-      const relative = path.relative(generatedImages, file);
-      if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)
-        || !fs.lstatSync(file).isFile() || fs.lstatSync(file).isSymbolicLink()) {
-        throw new Error(tr('Could not read template source image: {file}', { file: image.file_name }));
-      }
-    }
+    validatePackedOutput(sourceData, croppedCoco, generatedDirectory);
     // Keep the existing transaction layout: only validated images and the exact native JSON move.
-    fs.renameSync(generatedImages, stagedImagesDir);
-    fs.renameSync(generatedCoco, stagedCoco);
+    if (nativeWorkspace) {
+      // Native staging may be on another volume; publication still uses local renames.
+      fs.mkdirSync(stagedImagesDir);
+      for (const file of fs.readdirSync(generatedImages)) fs.copyFileSync(path.join(generatedImages, file), path.join(stagedImagesDir, file), fs.constants.COPYFILE_EXCL);
+      fs.copyFileSync(generatedCoco, stagedCoco, fs.constants.COPYFILE_EXCL);
+    } else {
+      fs.renameSync(generatedImages, stagedImagesDir);
+      fs.renameSync(generatedCoco, stagedCoco);
+    }
     const total = new Set(croppedCoco.images.map(image => image.file_name)).size;
     onProgress?.(total, total);
 
@@ -277,6 +344,7 @@ export class TemplateAssetData extends CocoAnnotationData {
     }
     if (enumFile && resolveTemplatePhysicalPath(enumFile) !== enumTarget) throw enumRevisionChanged(enumFile);
     requireMovableImages();
+    requireSourceFilesPreserved();
     if (enumTarget && originalEnumRevision) requireTemplateFileMetadata(enumTarget, originalEnumRevision, () => enumRevisionChanged(enumFile!));
     try {
       for (const move of moves) {
@@ -337,6 +405,9 @@ export class TemplateAssetData extends CocoAnnotationData {
     catch (error) { preserveStaging = true; throw error; }
     } finally {
       if (protectedEnum) discardPreparedTemplateFile(protectedEnum);
+      if (nativeWorkspace) {
+        try { fs.rmSync(nativeWorkspace, { recursive: true, force: true }); } catch { /* Native staging holds no publication backups. */ }
+      }
       // 回滚不完整时保留旧产物备份，供人工恢复。
       if (!preserveStaging) {
         try { fs.rmSync(stagingRoot, { recursive: true, force: true }); } catch { /* 清理失败不改变提交结果 */ }
