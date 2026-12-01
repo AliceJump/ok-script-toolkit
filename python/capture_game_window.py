@@ -771,7 +771,8 @@ def main():
             exe_names = exe_names or cfg.get("exe")
             hwnd_class = hwnd_class or cfg.get("hwnd_class")
             top_hwnd_class = top_hwnd_class or cfg.get("top_hwnd_class")
-            if title_resolved is None:
+            # A manual title cannot override an explicitly failed config probe.
+            if title_resolved is None or cfg.get("title_resolved") is False:
                 title_resolved = cfg.get("title_resolved")
             if title is None and isinstance(cfg.get("title"), str):
                 title = cfg.get("title")
@@ -785,7 +786,7 @@ def main():
             exe_names = exe_names or cfg.get("exe")
             hwnd_class = hwnd_class or cfg.get("hwnd_class")
             top_hwnd_class = top_hwnd_class or cfg.get("top_hwnd_class")
-            if title_resolved is None:
+            if title_resolved is None or cfg.get("title_resolved") is False:
                 title_resolved = cfg.get("title_resolved")
             if title is None and isinstance(cfg.get("title"), str):
                 title = cfg.get("title")

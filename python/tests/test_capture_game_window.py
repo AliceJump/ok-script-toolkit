@@ -577,6 +577,57 @@ class CaptureTest(unittest.TestCase):
                     load.assert_not_called()
                     cv2.imwrite.assert_not_called()
 
+    def test_cli_manual_title_cannot_override_explicit_unresolved_config(self):
+        Path(self.output).write_bytes(b'existing screenshot')
+        for config_arg in ('--config-json', '--config-file'):
+            payload = json.dumps({'title': 'Old Game', 'title_resolved': False})
+            if config_arg == '--config-file':
+                request_path = Path(self.output).with_suffix('.json')
+                request_path.write_text(payload, encoding='utf-8')
+                payload = str(request_path)
+            for manual_title in ([], ['^Manual Game$']):
+                argv = ['capture_game_window.py', self.output, *manual_title, config_arg, payload]
+                error = io.StringIO()
+                window.find_hwnd.reset_mock()
+                cv2.imwrite.reset_mock()
+                with self.subTest(config_arg=config_arg, manual_title=manual_title), \
+                     patch.object(sys, 'argv', argv), patch.object(sys, 'stderr', error), \
+                     patch.object(sys, 'stdout', io.StringIO()), \
+                     patch.object(capture, '_capture_wgc', return_value=Frame()) as frame:
+                    with self.assertRaises(SystemExit) as stopped:
+                        capture.main()
+                    self.assertEqual(stopped.exception.code, 1)
+                    self.assertIn('WINDOW_TITLE_UNRESOLVED', error.getvalue())
+                    window.find_hwnd.assert_not_called()
+                    frame.assert_not_called()
+                    cv2.imwrite.assert_not_called()
+                    self.assertEqual(Path(self.output).read_bytes(), b'existing screenshot')
+
+    def test_cli_legacy_targets_preserve_manual_title_precedence(self):
+        for config_arg in ('--config-json', '--config-file'):
+            for resolved in ({}, {'title_resolved': True}):
+                payload = json.dumps({'title': 'Legacy [Game]', 'title_is_regex': False, **resolved})
+                if config_arg == '--config-file':
+                    request_path = Path(self.output).with_suffix('.json')
+                    request_path.write_text(payload, encoding='utf-8')
+                    payload = str(request_path)
+                for manual_title in ([], ['^Manual Game$']):
+                    argv = ['capture_game_window.py', self.output, *manual_title, config_arg, payload]
+                    window.find_hwnd.reset_mock()
+                    cv2.imwrite.reset_mock()
+                    with self.subTest(config_arg=config_arg, resolved=resolved, manual_title=manual_title), \
+                         patch.object(sys, 'argv', argv), patch.object(sys, 'stdout', io.StringIO()), \
+                         patch.object(capture, '_capture_wgc', return_value=Frame()):
+                        capture.main()
+                        matcher = window.find_hwnd.call_args.args[0]
+                        if manual_title:
+                            self.assertIsInstance(matcher, re.Pattern)
+                            self.assertEqual(matcher.pattern, manual_title[0])
+                        else:
+                            self.assertEqual(matcher, 'Legacy [Game]')
+                        window.find_hwnd.assert_called_once()
+                        cv2.imwrite.assert_called_once()
+
     def test_explicit_exe_only_configuration_still_captures(self):
         from probe_window_config import probe_project_config
 
