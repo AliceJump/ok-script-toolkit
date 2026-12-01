@@ -25,8 +25,8 @@ sys.stderr.reconfigure(encoding="utf-8")
 
 # 需要从 config dict 中提取的窗口匹配相关字段
 # config["windows"] 下的键
-# args 是启动参数：插件自己拉起游戏时直接带上（框架 start_device() 没有 args 入口）
-WINDOWS_SUB_KEYS = ("exe", "title", "hwnd_class", "top_hwnd_class", "capture_method", "args")
+# launch_arguments 与框架一致；args 只兼容工具此前使用的字段。
+WINDOWS_SUB_KEYS = ("exe", "title", "hwnd_class", "top_hwnd_class", "capture_method", "launch_arguments", "args")
 
 # config["template_matching"] 下的键。
 # `coco_feature_json` 是 ok 框架加载的**运行时模板库**（ok/__init__.py 里

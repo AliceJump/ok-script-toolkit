@@ -54,13 +54,10 @@ stdout 标记行（宿主按行扫描）:
 一个漏洞：`Config.save_file()` 是整个字典 dump，任务自己写任意一个 config 键时会把
 内存里的覆盖值一起写盘 —— 那个补丁在写盘前把被覆盖的键换回磁盘当前值。
 
-游戏启动参数：执行器**不替框架处理** `config['windows']['args']`。启动参数属于目标项目
-自己的事 —— 项目在 `main.py` 里怎么补，执行器就怎么补（经
-`install_project_startup_patches()` 装同一套补丁）。工具箱的 `connect_game.py` 是插件
-自己的启动实现，仍自己读 `windows.args`。
-
-注意执行器走的是框架 `start_device()`，只有 ok-script 313b28e（2026-09-16）之后才原生
-支持 `windows.args`；更早的框架版本上，需要启动参数的项目必须自己补这一环。
+游戏启动参数：执行器沿用框架对 `config['windows']['launch_arguments']` 的处理，
+不重复拼接参数。项目自己的启动补丁仍通过 `install_project_startup_patches()` 安装。
+工具箱的 `connect_game.py` 独立拉起游戏时也优先读取 `launch_arguments`，支持字符串
+和无参回调；仅此字段缺省时兼容工具此前使用的 `windows.args`。
 
 配置沙箱：调试插件绝不允许改动目标项目的 `configs/`。宿主经
 `OK_TOOLKIT_RUN_DIR` 传入沙箱根目录（如 `<workspace>/.vscode/ok-script-toolkit`），
