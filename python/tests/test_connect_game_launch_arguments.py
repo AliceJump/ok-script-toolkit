@@ -140,6 +140,20 @@ class ConnectGameLaunchArgumentsTest(unittest.TestCase):
         self.write_config("'launch_arguments': '--native', 'args': '--legacy'")
         self.assert_launch("--native")
 
+    def test_final_configuration_arguments_replace_initial_declaration(self):
+        for initial, amendment in (
+            ("", "config['windows']['launch_arguments'] = '--later'\n"),
+            ("'launch_arguments': '--initial'",
+             "config['windows'].update({'launch_arguments': '--later'})\n"),
+            ("'launch_arguments': '--initial'",
+             "config = {'windows': {'exe': 'game.exe', 'launch_arguments': '--later'}}\n"),
+        ):
+            with self.subTest(amendment=amendment):
+                self.write_config(initial)
+                with (self.project / "config.py").open("a", encoding="utf-8") as stream:
+                    stream.write(amendment)
+                self.assert_launch("--later")
+
     def test_explicit_empty_native_field_does_not_restore_legacy_args(self):
         for value in ("None", "''"):
             with self.subTest(value=value):

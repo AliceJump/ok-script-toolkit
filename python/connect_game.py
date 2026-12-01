@@ -53,7 +53,7 @@ def _plain(value):
 
 
 def _launch_arguments(project_dir, config_path):
-    """读取真实启动参数；字面量不导入项目，动态配置只在实际启动前求值。"""
+    """读取真实启动参数；确定的字面量不导入项目，其余仅在实际启动前求值。"""
     import ast
     import importlib
     import tokenize
@@ -61,7 +61,12 @@ def _launch_arguments(project_dir, config_path):
     from probe_window_config import _find_config_dict, _static_dict_item, _STATIC_MISSING
 
     with tokenize.open(config_path) as stream:
-        config_dict = _find_config_dict(ast.parse(stream.read(), filename=config_path))
+        tree = ast.parse(stream.read(), filename=config_path)
+    config_dict = _find_config_dict(tree)
+    # 后续语句可能修改、重建或把 config 交给其他函数；不能把初始字面量当最终值。
+    if not (tree.body and isinstance(tree.body[-1], ast.Assign)
+            and tree.body[-1].value is config_dict):
+        config_dict = None
     windows = _static_dict_item(config_dict, "windows")
     if windows is _STATIC_MISSING:
         return None
