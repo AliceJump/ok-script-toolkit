@@ -286,6 +286,14 @@ check(both.get("exe") == ["a.exe", "b.exe"], "exe 列表照旧提取")
 check(both.get("title") == "^Game", "title 照旧提取")
 check("coco_feature_json" in both, "同一份 config 里两组键**一次调用**都取到（共用一个探针的理由）")
 
+launch = probe('raise RuntimeError("probe must not import config")\n'
+               'config = {"windows": {"exe": "a.exe", "launch_arguments": "--native", "args": "--legacy"}}\n')
+check(launch.get("launch_arguments") == "--native" and launch.get("args") == "--legacy",
+      "探针保留正式启动参数与旧字段，不导入项目配置")
+callback = probe('config = {"windows": {"exe": "a.exe", "launch_arguments": lambda: "--dynamic"}}\n')
+check(callback.get("ok") is True and callback.get("exe") == "a.exe" and callback.get("launch_arguments") is None,
+      "动态启动参数不在窗口探针中求值，也不影响窗口匹配字段")
+
 whitelist = probe('config = {"windows": {"exe": ["a.exe"], "unknown_key": 1}}\n')
 check(whitelist.get("unknown_key") is None, "windows 下不在白名单里的键仍然被丢掉（与改动前一致）")
 

@@ -10,9 +10,9 @@ selected_exe / selected_hwnd / pc_full_path（DeviceManager 启动时原生优�
 pc_full_path 记录的游戏（与 StartController.start_device 同源），然后轮询等待
 窗口出现再连接。pc_full_path 在每次连接成功后回写，因此首次成功后即可始终自动启动。
 
-拉起时会把 config['windows']['args'] 一并传给 execute()。框架 start_device() 只认
-全局配置 "Launch with DX11"，没有读 windows.args 的入口；项目以往靠 main.py 里的
-猴子补丁补这一步，而插件不走 main.py —— 所以由插件自己读、自己带上。
+拉起时与框架一致读取 config['windows']['launch_arguments']，字符串原样传给
+execute()，无参回调只在实际启动前求值。仅新字段缺省时兼容旧 windows.args。
+窗口探测仍使用 AST；动态启动参数在需要拉起游戏时才导入所选配置模块。
 
 用法:
     python connect_game.py <project_dir>               # 连接（未运行则自动启动）
@@ -52,6 +52,57 @@ def _plain(value):
     return value
 
 
+def _launch_arguments(project_dir, config_path):
+    """读取真实启动参数；确定的字面量不导入项目，其余仅在实际启动前求值。"""
+    import ast
+    import importlib
+    import tokenize
+
+    from probe_window_config import _find_config_dict, _static_dict_item, _STATIC_MISSING
+
+    with tokenize.open(config_path) as stream:
+        tree = ast.parse(stream.read(), filename=config_path)
+    config_dict = _find_config_dict(tree)
+    # 后续语句可能修改、重建或把 config 交给其他函数；不能把初始字面量当最终值。
+    if not (tree.body and isinstance(tree.body[-1], ast.Assign)
+            and tree.body[-1].value is config_dict):
+        config_dict = None
+    windows = _static_dict_item(config_dict, "windows")
+    if windows is _STATIC_MISSING:
+        return None
+    node = _static_dict_item(windows, "launch_arguments")
+    legacy = node is _STATIC_MISSING
+    if legacy:
+        node = _static_dict_item(windows, "args")
+    if node is _STATIC_MISSING:
+        return None
+    try:
+        value = ast.literal_eval(node)
+    except (ValueError, TypeError):
+        # 使用项目真实模块名以保留相对导入、模块单例和回调的全局变量。
+        relative = os.path.relpath(config_path, project_dir)
+        parts = os.path.splitext(relative)[0].split(os.sep)
+        if parts[-1] == "__init__":
+            parts.pop()
+        if not parts or any(not part.isidentifier() for part in parts):
+            raise ValueError("WINDOWS_LAUNCH_CONFIG_MODULE_INVALID")
+        module = importlib.import_module(".".join(parts))
+        module_path = getattr(module, "__file__", None)
+        if not module_path or os.path.normcase(os.path.realpath(module_path)) != os.path.normcase(os.path.realpath(config_path)):
+            raise ValueError("WINDOWS_LAUNCH_CONFIG_SOURCE_MISMATCH")
+        windows = module.config.get("windows") or {}
+        legacy = "launch_arguments" not in windows
+        value = windows.get("args" if legacy else "launch_arguments")
+
+    if callable(value):
+        value = value()
+    if value is None or isinstance(value, str):
+        return value or None
+    if legacy and isinstance(value, list):
+        return " ".join(str(item) for item in value if _plain(item) is not None) or None
+    raise TypeError("WINDOWS_LAUNCH_ARGUMENTS_INVALID")
+
+
 def _extract_start_timeout(config_path):
     """AST 读取项目 config.py 顶层 start_timeout（框架启动等待的超时秒数）。"""
     import ast
@@ -81,7 +132,7 @@ def _emit_error(message):
 def main():
     if len(sys.argv) < 2:
         _emit_error("缺少 project_dir 参数")
-    project_dir = sys.argv[1]
+    project_dir = os.path.abspath(sys.argv[1])
     disconnect = "--disconnect" in sys.argv[2:]
 
     sys.path.insert(0, project_dir)
@@ -99,19 +150,6 @@ def main():
     title = _plain(win.get("title")) if isinstance(win.get("title"), str) else None
     hwnd_class = _plain(win.get("hwnd_class")) if isinstance(win.get("hwnd_class"), str) else None
     top_hwnd_class = _plain(win.get("top_hwnd_class")) if isinstance(win.get("top_hwnd_class"), str) else None
-
-    # 游戏启动参数：插件自己读 config 的 windows.args，拉起 exe 时直接带上。
-    # 框架 StartController.start_device() 拼启动命令时只认全局配置 "Launch with DX11"，
-    # **没有读 windows.args 的入口**；项目以往靠 main.py 里的猴子补丁补这一步，而插件
-    # 不走 main.py —— 所以这条启动路径必须由插件自己读、自己传，否则启动器类游戏
-    # （需要 -start=xxx_launcher 之类参数）根本起不来。
-    raw_args = win.get("args")
-    if isinstance(raw_args, str):
-        launch_args = _plain(raw_args) or ""
-    elif isinstance(raw_args, list):
-        launch_args = " ".join(str(a) for a in raw_args if _plain(a) is not None)
-    else:
-        launch_args = ""
 
     from ok.util.config import Config
 
@@ -147,7 +185,14 @@ def main():
         if not exe_path or str(exe_path).lower() == "none" or not os.path.isfile(str(exe_path)):
             _emit_error("游戏未运行，且没有可用的游戏路径（configs/devices.json 的 pc_full_path）。"
                         "请先手动运行一次游戏并连接，或在该文件中填写游戏完整路径。")
-        if not execute(str(exe_path), arguments=launch_args or None,
+        # 项目资源助手按 argv[0] 定位文件；导入和回调都必须看到项目入口。
+        saved_argv = sys.argv
+        try:
+            sys.argv = [os.path.join(project_dir, "main.py")]
+            launch_args = _launch_arguments(project_dir, config_path)
+        finally:
+            sys.argv = saved_argv
+        if not execute(str(exe_path), arguments=launch_args,
                        start_method=WINDOWS_START_METHOD_START):
             _emit_error(f"游戏启动失败：{exe_path}")
         print(f"已启动游戏：{exe_path}" + (f" {launch_args}" if launch_args else ""), flush=True)

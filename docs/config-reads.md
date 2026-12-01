@@ -23,7 +23,7 @@
 | ----- | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | --------------------------------------------- | ---------------------------------------------------------------------- |
 | **甲** | **① ② ④**                           | 枚举 3 项 + 模板目录 1 项 + i18n 4 项 + 角色 5 项 + 效果 1 项 + Position 发布路径 2 项                                                                                                        | **16**                 | 能被团队约定，也能被我覆盖；**不碰 `config.py`**              | `projectConfig.ts` 的 `xxxSetting()`；子仓 `OkScriptToolkitSettings.xxx()` |
 | **乙** | **② ③ ④** | `templates.cocoAnnotations` | **1** | 项目约定或 `config.py`；没有个人偏好层 | `cocoFeaturePath.ts` / 子仓 `core/CocoFeaturePath.kt` |
-| **丙** | **③**                               | `windows.{exe, title, hwnd_class, args}`                                                                                                              | **4**（另有 2 项是死字段，见 §9） | 只有 `config.py` 这一层；探不到时**交互式兜底**（让用户手输窗口标题正则） | `python/probe_window_config.py`                                        |
+| **丙** | **③**                               | `windows.{exe, title, hwnd_class, launch_arguments, args}`                                                                                            | **5**（另有 2 项是死字段，见 §9） | 只有 `config.py` 这一层；探不到时**交互式兜底**（让用户手输窗口标题正则） | `python/probe_window_config.py`                                        |
 | **丁** | **① ④**                             | `displayLocale` / `enableInlayHints` / `annotationKeybindings` / `enableTemplateGallery` / `okScriptProjectPath` / `okScriptPython` / `captureMethod` | **7**（任一端 6）           | 只属于**我这台机器 / 我个人**；**不碰项目文件**                 | `getConfiguration().get()`；子仓直接读 `SettingsState`                       |
 | **戊** | 独立探测链（`okScriptProjectPath` → 自动探测） | 项目根解析                                                                                                                                                 | **2 条**                | "到哪儿去找这个项目"                                   | 父仓 `resolveProjectDir()`；子仓 `core/ProjectDirResolution.kt`             |
 | **己** | **② ④**                             | `executor.startupHooks.{before,after}ConfigImport`                                                                                                    | **2**                  | 约定文件 + 内置兜底；**没有 IDE 设置**，且**只由执行器读**（插件不读）   | `python/run_executor.py`                                               |
@@ -195,9 +195,12 @@
 | `title`                | 窗口标题**正则**                          | 同上                                                                                                                                                               |
 | `hwnd_class`           | 窗口类名                                | 同上                                                                                                                                                               |
 | `top_hwnd_class`       | **顶层**窗口类名（游戏被嵌在别的窗口里时用）            | ⚠️ 见 §9                                                                                                                                                          |
-| `args`（`windows.args`） | **游戏启动参数**（如 `-start=xxx_launcher`） | **只有 `connect_game.py`** —— 框架 `start_device()` 拼启动命令时只认全局配置 "Launch with DX11"，**没有读 `windows.args` 的入口**；项目以往靠 `main.py` 里的猴子补丁补这一步，而插件不走 `main.py`，所以必须自己读自己传 |
+| `launch_arguments`（`windows.launch_arguments`） | **游戏启动参数**（如 `-start=xxx_launcher`） | `connect_game.py` 与框架使用同一字段：字符串，或返回字符串 / `None` 的无参回调 |
+| `args`（`windows.args`） | 工具旧版启动参数，支持字符串或列表 | 只有 `launch_arguments` 缺省时才由 `connect_game.py` 回退读取；显式空字符串或 `None` 不回退 |
 | `capture_method`       | 项目声明的截图方式                           | ⚠️ 见 §9                                                                                                                                                          |
 | `coco_feature_json`    | **运行时模板库路径**                        | 作为 §3 那条链的**中间层**                                                                                                                                                |
+
+窗口搜索和探针仍保持静态解析。只有确实需要启动游戏时，`connect_game.py` 才求值启动参数：字面量字符串保留引号和内部空格；动态值或声明后仍有其他语句时，按所选配置模块的真实包名导入，因此也能读取初始字典之后赋值或更新的参数。回调每次实际启动调用一次；已有窗口或断开连接不会导入配置、执行回调。导入或回调异常会中止启动，不会静默丢掉参数。连接辅助脚本不为回调初始化完整框架运行时；需要应用服务的回调应走框架任务启动链。执行器本来就沿用该链路，不会再重复拼接参数。
 
 **解析能力的边界**（`_extract_value`）：
 

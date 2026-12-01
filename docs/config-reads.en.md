@@ -21,7 +21,7 @@
 |---|---|---|---|---|---|
 | **A** | **① ② ④** | Enum 3 + template directory 1 + i18n 4 + characters 5 + effects 1 + Position publication paths 2 | **16** | Team conventions plus personal overrides; no `config.py` in ordinary accessors | `projectConfig.ts` `xxxSetting()`; child `OkScriptToolkitSettings.xxx()` |
 | **B** | **② ③ ④** | `templates.cocoAnnotations` | **1** | Project convention or `config.py`; no personal preferences | `cocoFeaturePath.ts` / child `core/CocoFeaturePath.kt` |
-| **C** | **③** | `windows.{exe, title, hwnd_class, args}` | **4**, plus 2 unused fields (§9) | `config.py` only; interactive title-regex fallback | `python/probe_window_config.py` |
+| **C** | **③** | `windows.{exe, title, hwnd_class, launch_arguments, args}` | **5**, plus 2 unused fields (§9) | `config.py` only; interactive title-regex fallback | `python/probe_window_config.py` |
 | **D** | **① ④** | `displayLocale` / `enableInlayHints` / `annotationKeybindings` / `enableTemplateGallery` / `okScriptProjectPath` / `okScriptPython` / `captureMethod` | **7**, 6 per host | Personal/machine preferences; no project files | `getConfiguration().get()`; child `SettingsState` |
 | **E** | Independent discovery (`okScriptProjectPath` → detection) | Project root resolution | **2 paths** | Where to find the project | Parent `resolveProjectDir()`; child `core/ProjectDirResolution.kt` |
 | **F** | **② ④** | `executor.startupHooks.{before,after}ConfigImport` | **2** | Convention + built-in fallback; no IDE setting; executor only | `python/run_executor.py` |
@@ -162,9 +162,12 @@ Window and template matching share a probe because each Python process costs rou
 | `title` | Window-title regex | Same |
 | `hwnd_class` | Window class | Same |
 | `top_hwnd_class` | Top-level class for embedded windows | See §9 |
-| `args` (`windows.args`) | Game startup arguments such as `-start=xxx_launcher` | `connect_game.py` only; framework `start_device()` uses Launch with DX11, not `windows.args`. Projects formerly patched this in `main.py`, which the plugin does not execute, so it reads/passes arguments itself |
+| `launch_arguments` (`windows.launch_arguments`) | Game startup arguments such as `-start=xxx_launcher` | `connect_game.py` follows the framework field: a string or a zero-argument callback returning a string or `None` |
+| `args` (`windows.args`) | Legacy toolkit startup arguments, as a string or list | `connect_game.py` uses this only when `launch_arguments` is absent; an explicit empty string or `None` does not fall back |
 | `capture_method` | Project-declared capture backend | See §9 |
 | `coco_feature_json` | Runtime template path | Intermediate layer in §3 |
+
+Window discovery and the probe remain static. Only when the game needs to be started does `connect_game.py` resolve its arguments: literal strings retain their quotes and internal spaces, while dynamic values or declarations followed by further statements load the selected config module under its real package name. This also honors arguments assigned or updated after the initial dictionary. A callback runs once per actual launch; an existing window or a disconnect does not import the config or invoke it. Import and callback errors stop the launch instead of silently dropping arguments. The connection helper does not initialize a full framework runtime for callbacks; callbacks that require application services should use the framework task-start path. The executor already uses that path and does not append arguments a second time.
 
 **Static parsing boundaries (`_extract_value`):**
 
