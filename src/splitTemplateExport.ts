@@ -24,6 +24,7 @@ interface SplitTemplateExportOptions {
   onProgress?: (done: number, total: number) => void;
   isCancelled?: () => boolean;
   beforeCommit?: () => Promise<void>;
+  validateSource?: () => void;
 }
 
 /** Resolve existing ancestors as well as the missing suffix, so symlink aliases cannot overlap sources. */
@@ -82,7 +83,7 @@ export function readTemplateSourceImage(source: string, resolved: string, expect
 
 /** Stage every crop and the optional enum before replacing any existing published file. */
 export async function exportSplitTemplates(options: SplitTemplateExportOptions): Promise<void> {
-  const { data, sourceDirectory, projectRoot, renderTemplates = renderFrameworkTemplates, targetDirectory: requestedDirectory, enumFile: requestedEnum, expectedEnumRevision, writeEnum, onProgress, isCancelled, beforeCommit } = options;
+  const { data, sourceDirectory, projectRoot, renderTemplates = renderFrameworkTemplates, targetDirectory: requestedDirectory, enumFile: requestedEnum, expectedEnumRevision, writeEnum, onProgress, isCancelled, beforeCommit, validateSource } = options;
   // Keep staging and cleanup anchored even if a requested alias is redirected while rendering.
   const targetDirectory = physicalPath(requestedDirectory);
   const enumFile = requestedEnum ? physicalPath(requestedEnum) : undefined;
@@ -280,6 +281,8 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
     }
     await beforeCommit?.();
     cancelled();
+    // An async validation wrapper would leave another microtask gap before capture.
+    validateSource?.();
     if (physicalPath(requestedDirectory) !== targetDirectory) throw outputChanged();
     if (requestedEnum && physicalPath(requestedEnum) !== enumFile) throw enumRevisionChanged(requestedEnum);
     // Only short checks remain before capture; each captured backup is then fully hashed.

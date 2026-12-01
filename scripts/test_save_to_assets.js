@@ -213,7 +213,7 @@ async function test_nativePackedDoesNotOpenNonRegularHistory() {
 }
 
 async function test_packedProtectsSourcesRegisteredDuringExport() {
-  for (const phase of ['renderer', 'before-commit', 'memory']) {
+  for (const phase of ['renderer', 'before-commit', 'memory', 'after-source-guard']) {
     setup();
     try {
       targetDir = path.join(templateDir, 'runtime');
@@ -240,10 +240,16 @@ async function test_packedProtectsSourcesRegisteredDuringExport() {
       };
       data.renderTemplates = async request => {
         await renderTemplateFixture(request);
-        if (phase !== 'before-commit') registerSource();
+        if (phase === 'renderer' || phase === 'memory') registerSource();
       };
-      await require('node:assert/strict').rejects(data.saveToAssets(targetDir, true, 'labels.py', undefined, undefined, undefined,
-        'packed', undefined, undefined, phase === 'before-commit' ? async () => registerSource() : undefined), /annotation source changed during export/);
+      const beforeCommit = phase === 'before-commit' ? async () => registerSource()
+        : phase === 'after-source-guard' ? async () => { queueMicrotask(() => queueMicrotask(registerSource)); } : undefined;
+      const publication = data.saveToAssets(targetDir, true, 'labels.py', undefined, undefined, undefined,
+        'packed', undefined, undefined, beforeCommit);
+      // With no async boundary after the source guard, this registration runs after
+      // the synchronous commit and must survive the old-images backup cleanup.
+      if (phase === 'after-source-guard') await publication;
+      else await require('node:assert/strict').rejects(publication, /annotation source changed during export/);
       for (const [name, bytes] of oldFiles) assert(fs.readFileSync(path.join(targetDir, name)).equals(bytes), phase + ': preserve previous ' + name);
       assert(fs.readFileSync(newSource).equals(newImage), phase + ': keep the newly registered source image');
       assert(fs.readFileSync(fixture.coco).equals(expectedSource), phase + ': keep the current authoring COCO');
@@ -251,6 +257,67 @@ async function test_packedProtectsSourcesRegisteredDuringExport() {
       assert(fs.readFileSync(path.join(templateDir, 'source.png')).equals(fixture.image), phase + ': preserve the original source image');
       assert(!fs.readdirSync(targetDir).some(name => name.startsWith('.ok-')), phase + ': remove private staging');
     } finally { teardown(); }
+  }
+}
+
+async function test_sourceDirectoryAliasesStayBoundWithSharedCoco() {
+  for (const format of ['packed', 'split']) for (const phase of ['snapshot-read', 'renderer-start', 'before-commit']) {
+    setup();
+    const originalOpen = fs.openSync;
+    try {
+      const fixture = nativeSourceFixture();
+      const first = path.join(tmpDir, 'first-source'), second = path.join(tmpDir, 'second-source');
+      const sharedCoco = path.join(tmpDir, 'shared-coco.json');
+      fs.renameSync(templateDir, first);
+      fs.mkdirSync(second);
+      fs.renameSync(path.join(first, 'coco_annotations.json'), sharedCoco);
+      try {
+        for (const directory of [first, second]) fs.symlinkSync(sharedCoco, path.join(directory, 'coco_annotations.json'));
+      } catch (error) {
+        if (['EPERM', 'EACCES', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'].includes(error.code)) {
+          console.log('[SKIP] shared-COCO source alias regression: file symlinks are unavailable');
+          return;
+        }
+        throw error;
+      }
+      const otherImage = createPng(10, 10, 91, 22, 6);
+      fs.writeFileSync(path.join(second, 'source.png'), otherImage);
+      fs.symlinkSync(first, templateDir, 'junction');
+      const data = new TemplateAssetData(tmpDir, undefined, renderTemplateFixture);
+      data.load();
+      // A stable source-directory alias remains supported in both formats.
+      await data.saveToAssets(targetDir, false, undefined, undefined, undefined, undefined, format);
+      const before = savedFiles(targetDir), sourceBytes = fs.readFileSync(sharedCoco);
+      const physicalFirst = fs.realpathSync.native(first), physicalCoco = fs.realpathSync.native(sharedCoco);
+      let redirected = false, renderedSource;
+      const redirect = () => {
+        fs.unlinkSync(templateDir);
+        fs.symlinkSync(second, templateDir, 'junction');
+        redirected = true;
+        assert(fs.realpathSync.native(path.join(templateDir, 'coco_annotations.json')) === physicalCoco,
+          'COCO identity stays exactly the same while the screenshot directory changes');
+      };
+      if (phase === 'snapshot-read') fs.openSync = function(file, ...args) {
+        const descriptor = originalOpen.call(fs, file, ...args);
+        if (file === physicalCoco && !redirected) redirect();
+        return descriptor;
+      };
+      data.renderTemplates = async request => {
+        if (phase === 'renderer-start') redirect();
+        renderedSource = request.sourceDirectory;
+        await renderTemplateFixture(request);
+      };
+      await require('node:assert/strict').rejects(data.saveToAssets(targetDir, false, undefined, undefined, undefined, undefined,
+        format, undefined, undefined, phase === 'before-commit' ? async () => redirect() : undefined), /annotation source changed during export/);
+      assert(redirected, phase + ': exercise the source-directory retarget');
+      assert(renderedSource === physicalFirst, phase + ': native rendering uses the initially bound physical directory');
+      const after = savedFiles(targetDir);
+      assert(after.size === before.size, phase + ': source retarget leaves no extra output');
+      for (const [name, bytes] of before) assert(after.get(name)?.equals(bytes), phase + ': preserve published ' + name);
+      assert(fs.readFileSync(path.join(first, 'source.png')).equals(fixture.image), phase + ': preserve the original source pixels');
+      assert(fs.readFileSync(path.join(second, 'source.png')).equals(otherImage), phase + ': preserve the replacement source pixels');
+      assert(fs.readFileSync(sharedCoco).equals(sourceBytes), phase + ': preserve shared source metadata');
+    } finally { fs.openSync = originalOpen; teardown(); }
   }
 }
 
@@ -861,6 +928,7 @@ const tests = [
   test_nativePackedRejectsNonPngPages,
   test_nativePackedDoesNotOpenNonRegularHistory,
   test_packedProtectsSourcesRegisteredDuringExport,
+  test_sourceDirectoryAliasesStayBoundWithSharedCoco,
   test_splitRejectsSourceChangesBeforeCommit,
   test_nativeStagingOwnsPublishedBytesAndPreservesSource,
   test_nativeFailureKeepsPublishedOutput,

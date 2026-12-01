@@ -170,7 +170,8 @@ export class TemplateAssetData extends CocoAnnotationData {
     if (this.readErrors.length) throw new Error(tr('The annotation source is invalid. Fix the source file before saving or exporting.'));
     if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
     const sourceData = this.exportSnapshot();
-    const sourceDirectory = this.templateFolder;
+    const requestedSourceDirectory = this.templateFolder;
+    const sourceDirectory = resolveTemplatePhysicalPath(requestedSourceDirectory);
     const sourceRoot = this.rootDir;
     const enumFile = generateEnum
       ? path.resolve(sourceRoot, enumPath || path.join(targetFolder, 'LabelEnum.py'))
@@ -189,16 +190,13 @@ export class TemplateAssetData extends CocoAnnotationData {
     const sourceChanged = () => new Error(tr('The annotation source changed during export. Reload it and try again.'));
     if ((sourceDisk.revision.exists ? sourceDisk.bytes.toString('utf8') : undefined) !== sourceRevision) throw sourceChanged();
     const requireSourceUnchanged = () => {
-      if (resolveTemplatePhysicalPath(sourceCocoPath) !== physicalSourceCoco) throw sourceChanged();
+      if (resolveTemplatePhysicalPath(requestedSourceDirectory) !== sourceDirectory
+        || resolveTemplatePhysicalPath(sourceCocoPath) !== physicalSourceCoco) throw sourceChanged();
       // Switching the shared editor to another project must not rebind this export.
       // In-memory edits matter only while it still edits the frozen authoring source.
       if (resolveTemplatePhysicalPath(this.cocoPath) === physicalSourceCoco
         && (this.revision !== sourceRevision || JSON.stringify(this.exportSnapshot()) !== sourceState)) throw sourceChanged();
       requireTemplateFileRevision(physicalSourceCoco, sourceDisk.revision, sourceChanged);
-    };
-    const beforeSourceCommit = async () => {
-      await beforeCommit?.();
-      requireSourceUnchanged();
     };
     if (format === 'split') {
       try {
@@ -213,7 +211,8 @@ export class TemplateAssetData extends CocoAnnotationData {
           writeEnum: (stagedFile, labels) => this.generateLabelEnum(stagedFile, labels, folderUri, enumFile, approvedEnumClassName),
           onProgress,
           isCancelled: () => cancellationToken?.isCancellationRequested ?? false,
-          beforeCommit: beforeSourceCommit,
+          beforeCommit,
+          validateSource: requireSourceUnchanged,
         });
       } catch (error) {
         if (error instanceof SplitTemplateExportCancelledError || error instanceof FrameworkTemplateExportCancelledError) throw new vscode.CancellationError();
@@ -363,7 +362,9 @@ export class TemplateAssetData extends CocoAnnotationData {
       fs.mkdirSync(path.dirname(move.destination), { recursive: true });
       fs.mkdirSync(path.dirname(move.backup), { recursive: true });
     }
-    await beforeSourceCommit();
+    await beforeCommit?.();
+    // Keep source validation and publication in the same synchronous continuation.
+    requireSourceUnchanged();
     if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
     if (resolveTemplatePhysicalPath(targetFolder) !== physicalTargetFolder || resolveTemplatePhysicalPath(requestedImagesDir) !== physicalImages) {
       throw new Error(tr('Template publishing options changed. Review the selected resources and publish again.'));
