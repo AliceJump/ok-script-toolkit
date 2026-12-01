@@ -352,6 +352,109 @@ class CaptureTest(unittest.TestCase):
                 capture.capture(self.output, processor=processor)
         self.assertEqual(len(cv2.imwrite.call_args.args[1].zeroed_slices), 1)
 
+    def test_reexport_wrappers_install_masks_and_processors_before_publication(self):
+        for layout in ('root', 'explicit', 'package', 'module_alias', 'package_module'):
+            with self.subTest(layout=layout):
+                project = Path(make_tmp_dir('capture-privacy-wrapper'))
+                package = project / 'capture_wrapper'
+                if layout in ('package', 'package_module'):
+                    package.mkdir()
+                    wrapper = package / '__init__.py'
+                    leaf = package / ('config.py' if layout == 'package_module' else 'settings.py')
+                    statement = 'from . import config' if layout == 'package_module' else 'from .settings import config'
+                    (project / 'main.py').write_text('from capture_wrapper import config\nraise AssertionError("do not execute main")\n')
+                else:
+                    wrapper = project / ('capture_wrapper.py' if layout == 'explicit' else 'config.py')
+                    leaf = project / 'capture_leaf.py'
+                    statement = 'import capture_leaf as config' if layout == 'module_alias' else 'from capture_leaf import config'
+                    if layout == 'explicit':
+                        (project / 'main.py').write_text('from capture_wrapper import config\nraise AssertionError("do not execute main")\n')
+                leaf.write_text("config = {'windows': {'title': 'Game'}}\n", encoding='utf-8')
+                wrapper.write_text(statement + '\n'
+                    'def process(frame):\n    assert frame.zeroed_slices\n    frame.wrapper_processed = True\n    return frame\n'
+                    'def install_mask(c):\n    c["blur_area"] = lambda w, h: [(0, 0, 1, 1)]\n'
+                    '    c["screenshot_processor"] = process\n'
+                    + ('install_mask(config.config)\n' if layout in ('module_alias', 'package_module') else 'install_mask(config)\n'),
+                    encoding='utf-8')
+                cv2.imwrite.reset_mock()
+                request = {'id': 1, 'project_dir': str(project), 'output_path': self.output,
+                           'window_config': {'target_source': 'project'}}
+                with patch.object(sys, 'path', list(sys.path)), patch.dict(sys.modules), \
+                     patch.object(capture, '_capture_wgc', return_value=MutableFrame()):
+                    reply = self._serve_requests([json.dumps(request) + '\n'])[0]
+                self.assertTrue(reply['ok'], reply)
+                saved = cv2.imwrite.call_args.args[1]
+                self.assertEqual(len(saved.zeroed_slices), 1)
+                self.assertTrue(saved.wrapper_processed)
+
+    def test_wrapper_changes_to_static_contract_stop_before_capture(self):
+        for mutation in ("c['windows']['title'] = 'Other'", "c['config_folder'] = 'other-data'",
+                         "c['onetime_tasks'] = [('other.task', 'Task')]", "globals()['config'] = None",
+                         "globals().pop('config')"):
+            with self.subTest(mutation=mutation):
+                project = Path(make_tmp_dir('capture-wrapper-contract'))
+                (project / 'capture_leaf.py').write_text("config = {'windows': {'title': 'Game'}}\n")
+                (project / 'config.py').write_text('from capture_leaf import config\ndef change(c):\n    '
+                                                  + mutation + '\nchange(config)\n')
+                window.find_hwnd.reset_mock()
+                cv2.imwrite.reset_mock()
+                request = {'id': 1, 'project_dir': str(project), 'output_path': self.output,
+                           'window_config': {'target_source': 'project'}}
+                with patch.object(sys, 'path', list(sys.path)), patch.dict(sys.modules):
+                    reply = self._serve_requests([json.dumps(request) + '\n'])[0]
+                self.assertFalse(reply['ok'], reply)
+                self.assertEqual(reply.get('error_code'), 'CONFIG_RESOLUTION_FAILED', reply)
+                window.find_hwnd.assert_not_called()
+                cv2.imwrite.assert_not_called()
+
+    def test_warmup_and_repeated_shots_reload_helpers_with_the_config_dictionary(self):
+        project = Path(make_tmp_dir('capture-wrapper-helper-cache'))
+        (project / 'capture_leaf.py').write_text("config = {'windows': {'title': 'Game'}}\n")
+        (project / 'capture_mask_helper.py').write_text(
+            'from capture_leaf import config\n'
+            'def install_mask():\n    config["blur_area"] = lambda w, h: [(0, 0, 1, 1)]\n')
+        (project / 'config.py').write_text(
+            'from capture_leaf import config\nfrom capture_mask_helper import install_mask\ninstall_mask()\n')
+        requests = [{'id': 1, 'op': 'warmup', 'project_dir': str(project)}]
+        requests.extend({'id': number, 'project_dir': str(project), 'output_path': self.output,
+                         'window_config': {'target_source': 'project'}} for number in (2, 3))
+        with patch.object(sys, 'path', list(sys.path)), patch.dict(sys.modules), \
+             patch.object(capture, '_capture_wgc', side_effect=lambda *_args, **_kwargs: MutableFrame()):
+            replies = self._serve_requests([json.dumps(request) + '\n' for request in requests])
+        self.assertTrue(all(reply['ok'] for reply in replies), replies)
+        self.assertEqual(cv2.imwrite.call_count, 2)
+        self.assertEqual([len(call.args[1].zeroed_slices) for call in cv2.imwrite.call_args_list], [1, 1])
+
+    def test_wrapper_only_changes_and_new_same_leaf_wrapper_prevent_publication(self):
+        for change in ('same_size_source', 'higher_priority_wrapper'):
+            with self.subTest(change=change):
+                project = Path(make_tmp_dir('capture-wrapper-publication'))
+                (project / 'capture_leaf.py').write_text("config = {'windows': {'title': 'Game'}}\n")
+                wrapper = project / 'config.py'
+                if change == 'higher_priority_wrapper':
+                    wrapper = project / 'src' / 'config' / '__init__.py'
+                    wrapper.parent.mkdir(parents=True)
+                wrapper.write_text('from capture_leaf import config\n# version A\n')
+                Path(self.output).write_bytes(b'previous masked screenshot')
+                def encode(path, frame):
+                    Path(path).write_bytes(b'new temporary image')
+                    if change == 'same_size_source':
+                        stamp = wrapper.stat()
+                        wrapper.write_text(wrapper.read_text().replace('version A', 'version B'))
+                        capture.os.utime(wrapper, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                    else:
+                        (project / 'config.py').write_text('from capture_leaf import config\n')
+                    return True
+                request = {'id': 1, 'project_dir': str(project), 'output_path': self.output,
+                           'window_config': {'target_source': 'project'}}
+                with patch.object(sys, 'path', list(sys.path)), patch.dict(sys.modules), \
+                     patch.object(capture, '_capture_wgc', return_value=Frame()), \
+                     patch.object(cv2, 'imwrite', side_effect=encode):
+                    reply = self._serve_requests([json.dumps(request) + '\n'])[0]
+                self.assertFalse(reply['ok'], reply)
+                self.assertTrue(reply.get('restart'), reply)
+                self.assertEqual(Path(self.output).read_bytes(), b'previous masked screenshot')
+
     def test_selected_child_config_initializes_its_parent_once(self):
         for reexport in (False, True):
             with self.subTest(reexport=reexport):
@@ -388,7 +491,8 @@ class CaptureTest(unittest.TestCase):
         (package / 'settings.py').write_text('config = {}\n', encoding='utf-8')
         unrelated = module('capture_parent_contract', __path__=[str(project / 'other')])
         with patch.object(sys, 'path', list(sys.path)), patch.dict(sys.modules, {'capture_parent_contract': unrelated}):
-            with self.assertRaisesRegex(RuntimeError, 'parent package'):
+            from probe_window_config import ConfigResolutionError
+            with self.assertRaisesRegex(ConfigResolutionError, 'imported_config_source_mismatch'):
                 capture.load_screenshot_processor(str(project))
         cv2.imwrite.assert_not_called()
 
@@ -458,7 +562,8 @@ class CaptureTest(unittest.TestCase):
         (package / '__init__.py').write_text(
             '__path__.insert(0, ' + repr(str(alternative)) + ')\nfrom .settings import config\n', encoding='utf-8')
         with patch.object(sys, 'path', list(sys.path)), patch.dict(sys.modules):
-            with self.assertRaisesRegex(RuntimeError, 'another file'):
+            from probe_window_config import ConfigResolutionError
+            with self.assertRaisesRegex(ConfigResolutionError, 'imported_config_source_mismatch'):
                 capture.load_screenshot_processor(str(project))
         cv2.imwrite.assert_not_called()
 
@@ -466,9 +571,8 @@ class CaptureTest(unittest.TestCase):
         import probe_window_config
 
         project = Path(make_tmp_dir('capture-config-disappeared'))
-        with patch.object(probe_window_config, '_resolve_config_path', return_value=str(project / 'selected.py')):
-            with self.assertRaises(probe_window_config.ConfigResolutionError):
-                capture.load_screenshot_processor(str(project))
+        with self.assertRaises(probe_window_config.ConfigResolutionError):
+            capture.load_screenshot_processor(str(project), str(project / 'selected.py'))
         cv2.imwrite.assert_not_called()
 
     def test_project_without_config_declaration_keeps_explicit_manual_capture(self):
@@ -808,8 +912,7 @@ class CaptureTest(unittest.TestCase):
         for file in (config, local, dependency):
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text('version = 1', encoding='utf-8')
-        probe = module('probe_window_config', _resolve_config_path=lambda _: str(config))
-        with patch.dict(sys.modules, {'probe_window_config': probe,
+        with patch.dict(sys.modules, {
               'local_processor': module('local_processor', __file__=str(local)),
               'dependency': module('dependency', __file__=str(dependency))}):
             sources = capture._project_sources(str(root))

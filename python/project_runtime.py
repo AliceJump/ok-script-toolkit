@@ -8,17 +8,30 @@ the VS Code and JetBrains packages ship one implementation.
 
 import ast
 import importlib
+import importlib.machinery
 import os
+import re
 import sys
+import types
 
 from probe_window_config import (
+    ConfigSelection,
+    ConfigResolutionError,
+    WINDOWS_SUB_KEYS,
     _ImportedBinding,
+    _STATIC_MISSING,
+    _config_path_to_module,
+    _extract_sub_dict,
     _find_config_dict,
+    _include_parent_config_exports,
     _module_binding,
     _module_statements,
     _parse_source,
+    _regex_flag_constants,
     _resolve_config_path,
+    _resolve_config_selection,
     _resolve_imported_config,
+    _resolve_imported_config_selection,
     _resolve_module_source,
     _static_dict_item,
     _written_names,
@@ -31,6 +44,211 @@ ACCOUNT_STORE_FALLBACK_MODULES = (
 )
 RUN_DIR_ENV = "OK_TOOLKIT_RUN_DIR"
 LEGACY_RUN_DIR_PARTS = (".vscode", "ok-script-toolkit")
+
+
+def select_runtime_config_module(project_dir, module):
+    source = _resolve_module_source(project_dir, module)
+    if source is None:
+        raise ConfigResolutionError(f"{module}: missing_config_module")
+    if isinstance(_module_binding(_parse_source(source), "config"), _ImportedBinding):
+        selected = _resolve_imported_config_selection(project_dir, module, allow_submodule=False)
+    else:
+        selected = ConfigSelection(source, source, (source,))
+    return _include_parent_config_exports(project_dir, selected)
+
+
+def config_selection_paths(project_dir, selection):
+    paths = set(selection.source_paths) if selection else set()
+    if selection:
+        root = os.path.normcase(os.path.abspath(project_dir))
+        for source in selection.source_paths:
+            parent = os.path.dirname(os.path.abspath(source))
+            while os.path.normcase(parent) != root and os.path.commonpath((root, parent)) == root:
+                paths.add(os.path.join(parent, "__init__.py"))
+                parent = os.path.dirname(parent)
+    return tuple(sorted(paths))
+
+
+def read_config_selection_sources(project_dir, selection):
+    sources = {}
+    for path in config_selection_paths(project_dir, selection):
+        try:
+            with open(path, "rb") as stream:
+                sources[path] = stream.read()
+        except FileNotFoundError as error:
+            if path in selection.source_paths:
+                raise ConfigResolutionError(f"{path}: selected_config_source_missing") from error
+            sources[path] = None  # A missing namespace __init__ must remain missing.
+        except OSError as error:
+            raise ConfigResolutionError(f"{path}: {error}") from error
+    return sources
+
+
+def require_static_config_folder(selection):
+    """Account seeding cannot execute wrappers before installing its sandbox."""
+    for path in selection.wrapper_paths if selection else ():
+        tree = _parse_source(path)
+        binding = _module_binding(tree, "config")
+        for statement in _module_statements(tree.body):
+            if isinstance(statement, ast.Pass) or (isinstance(statement, ast.Expr)
+                    and isinstance(statement.value, ast.Constant) and isinstance(statement.value.value, str)):
+                continue
+            if isinstance(binding, _ImportedBinding) and statement is binding.statement:
+                continue
+            raise ConfigResolutionError(f"{path}: wrapper_config_folder_requires_runtime_confirmation")
+
+
+def validate_runtime_config(project_dir, selection, config):
+    if not isinstance(config, dict):
+        raise ConfigResolutionError("runtime_config_is_not_a_dictionary")
+    if not selection.wrapper_paths:
+        return
+    tree = _parse_source(selection.source_path)
+    declared = _find_config_dict(tree)
+    if declared is None:
+        raise ConfigResolutionError("unresolved_config_binding")
+    expected = _extract_sub_dict(declared, "windows", WINDOWS_SUB_KEYS,
+                                 _regex_flag_constants(tree, declared))
+    actual = config.get("windows") or {}
+    if not isinstance(actual, dict) or expected.get("title_resolved") is False:
+        raise ConfigResolutionError("wrapper_windows_cannot_be_confirmed")
+    for key in WINDOWS_SUB_KEYS:
+        left, right = expected.get(key), actual.get(key)
+        if key == "title" and expected.get("title_is_regex"):
+            left = (left, re.compile(left, expected.get("title_regex_flags", 0)).flags)
+            right = (right.pattern, right.flags) if isinstance(right, re.Pattern) else right
+        if isinstance(left, (list, tuple)):
+            left = tuple(left)
+        if isinstance(right, (list, tuple)):
+            right = tuple(right)
+        if left != right:
+            raise ConfigResolutionError(f"wrapper_changed_static_config: windows.{key}")
+    for key in ("onetime_tasks", "trigger_tasks"):
+        node = _static_dict_item(declared, key)
+        try:
+            expected_tasks = [] if node is _STATIC_MISSING else ast.literal_eval(node)
+            actual_tasks = config.get(key) or []
+            if [tuple(item) for item in expected_tasks or []] != [tuple(item) for item in actual_tasks]:
+                raise ValueError("task registrations changed")
+        except (TypeError, ValueError, SyntaxError) as error:
+            raise ConfigResolutionError(f"wrapper_changed_static_config: {key}") from error
+    folder = detect_config_folder(project_dir, config_path=selection.source_path)
+    expected_folder = os.path.normcase(os.path.abspath(os.path.join(project_dir, folder)))
+    try:
+        actual_folder = os.path.normcase(os.path.abspath(os.path.join(project_dir, config.get("config_folder") or "configs")))
+    except TypeError as error:
+        raise ConfigResolutionError("wrapper_changed_static_config: config_folder") from error
+    if actual_folder != expected_folder:
+        raise ConfigResolutionError("wrapper_changed_static_config: config_folder")
+
+
+def import_config_selection(project_dir, selection, source_bytes=None, *, replace_cached=False):
+    """Execute the runtime export and its parents from one verified source snapshot."""
+    if selection is None:
+        raise ConfigResolutionError("missing_config_module")
+    source_bytes = source_bytes if source_bytes is not None else read_config_selection_sources(project_dir, selection)
+    module_name = _config_path_to_module(project_dir, selection.runtime_path)
+    if not module_name:
+        raise ConfigResolutionError("missing_config_module")
+    normalized = lambda path: os.path.normcase(os.path.realpath(path))
+    modules = {_config_path_to_module(project_dir, path): (path, value)
+               for path, value in source_bytes.items()}
+    modules.pop(None, None)
+    used = set()
+
+    class CheckedSourceLoader(importlib.machinery.SourceFileLoader):
+        def get_code(self, fullname):
+            path, value = modules[fullname]
+            try:
+                with open(path, "rb") as stream:
+                    if stream.read() != value:
+                        raise ConfigResolutionError("config_changed_during_import")
+            except OSError as error:
+                raise ConfigResolutionError("config_changed_during_import") from error
+            used.add(normalized(path))
+            return self.source_to_code(value, path)
+
+    class CheckedConfigFinder:
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname not in modules:
+                return None
+            source, value = modules[fullname]
+            spec = importlib.machinery.PathFinder.find_spec(fullname, path)
+            if value is None:
+                if spec is not None and spec.origin:
+                    raise ConfigResolutionError(f"{fullname}: config_parent_changed")
+                return spec
+            if spec is None or not spec.origin or normalized(spec.origin) != normalized(source):
+                raise ConfigResolutionError(f"{fullname}: imported_config_source_mismatch")
+            spec.loader = CheckedSourceLoader(fullname, source)
+            return spec
+
+    previous = {}
+    for name, (source, value) in modules.items():
+        cached = sys.modules.get(name)
+        if cached is None:
+            continue
+        actual = getattr(cached, "__file__", None)
+        if (value is not None and (not actual or normalized(actual) != normalized(source))
+                and not (replace_cached and source in selection.source_paths)):
+            raise ConfigResolutionError(f"{name}: imported_config_source_mismatch")
+        previous[name] = cached
+    if replace_cached:
+        # Helpers can close over the selected dictionary. Reload the project as
+        # one unit after checking parent provenance, or a later capture could
+        # install its mask on an old dictionary through a cached helper.
+        root = normalized(project_dir)
+        environments = tuple(os.path.join(root, name) + os.sep for name in (".venv", "venv"))
+        for name, cached in list(sys.modules.items()):
+            filename = getattr(cached, "__file__", None)
+            locations = [filename] if filename else getattr(cached, "__path__", ())
+            for location in locations:
+                location = normalized(location)
+                try:
+                    if not location.startswith(environments) and os.path.commonpath((root, location)) == root:
+                        previous[name] = cached
+                        break
+                except ValueError:
+                    continue
+    for name in previous:
+        sys.modules.pop(name, None)
+    parent_attributes = []
+    for name, cached in previous.items():
+        parent_name, _, child = name.rpartition(".")
+        parent = sys.modules.get(parent_name)
+        if parent is not None and getattr(parent, child, None) is cached:
+            parent_attributes.append((parent, child, cached))
+            delattr(parent, child)
+    finder = CheckedConfigFinder()
+    sys.meta_path.insert(0, finder)
+    try:
+        module = importlib.import_module(module_name)
+        if not {normalized(selection.runtime_path), normalized(selection.source_path)} <= used:
+            raise ConfigResolutionError("unverified_config_source")
+        config = getattr(module, "config", None)
+        seen = set()
+        allowed = {normalized(path) for path in selection.source_paths}
+        while isinstance(config, types.ModuleType):
+            path = getattr(config, "__file__", None)
+            if id(config) in seen or not path or normalized(path) not in allowed:
+                raise ConfigResolutionError("unresolved_runtime_config_export")
+            seen.add(id(config))
+            config = getattr(config, "config", None)
+        if read_config_selection_sources(project_dir, selection) != source_bytes:
+            raise ConfigResolutionError("config_changed_during_import")
+        validate_runtime_config(project_dir, selection, config)
+        if read_config_selection_sources(project_dir, selection) != source_bytes:
+            raise ConfigResolutionError("config_changed_during_import")
+        return config, module_name
+    except BaseException:
+        for name in modules:
+            sys.modules.pop(name, None)
+        sys.modules.update(previous)
+        for parent, child, cached in parent_attributes:
+            setattr(parent, child, cached)
+        raise
+    finally:
+        sys.meta_path.remove(finder)
 
 
 def resolve_run_dir(project_dir):

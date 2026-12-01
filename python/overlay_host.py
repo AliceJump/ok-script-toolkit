@@ -8,7 +8,6 @@
 stdin 收到 quit / exit 或 EOF 时退出。启动完成后向 stdout 打印就绪标记行
 OK_TOOLKIT_OVERLAY_HOST_READY。
 """
-import importlib
 import os
 import shutil
 import sys
@@ -19,16 +18,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.stdout.reconfigure(encoding="utf-8")
 sys.stderr.reconfigure(encoding="utf-8")
 
-from project_runtime import detect_config_folder  # noqa: E402
-from probe_window_config import _config_path_to_module, _resolve_config_path  # noqa: E402
+from project_runtime import detect_config_folder, import_config_selection, read_config_selection_sources  # noqa: E402
+from probe_window_config import ConfigResolutionError, _resolve_config_selection  # noqa: E402
 
 READY_MARKER = "OK_TOOLKIT_OVERLAY_HOST_READY"
 
 
 def _load_project_config(project_dir: str) -> dict:
-    config_path = _resolve_config_path(project_dir)
-    module_name = _config_path_to_module(project_dir, config_path)
-    return importlib.import_module(module_name).config
+    return import_config_selection(project_dir, _resolve_config_selection(project_dir))[0]
 
 
 def main():
@@ -39,9 +36,11 @@ def main():
     sys.path.insert(0, project_dir)
     os.chdir(project_dir)
 
-    config_path = _resolve_config_path(project_dir)
-    config_module = _config_path_to_module(project_dir, config_path)
-    source_config_folder = detect_config_folder(project_dir, config_module)
+    selection = _resolve_config_selection(project_dir)
+    if selection is None:
+        raise ConfigResolutionError("missing_config_module")
+    sources = read_config_selection_sources(project_dir, selection)
+    source_config_folder = detect_config_folder(project_dir, config_path=selection.source_path)
 
     # 沙箱 configs + screenshots（避免读写用户配置或被 OK 初始化清空项目 screenshots/）
     temp_dir = tempfile.TemporaryDirectory(prefix="ok-overlay-host-")
@@ -73,7 +72,9 @@ def main():
     ok_config_mod.get_relative_path = sandboxed_get_relative_path
     Config.config_folder = temp_config_folder
 
-    config = _load_project_config(project_dir)
+    config = import_config_selection(project_dir, selection, sources)[0]
+    if _resolve_config_selection(project_dir) != selection:
+        raise ConfigResolutionError("config_changed_during_overlay_startup")
 
     from ok import OK, og
 

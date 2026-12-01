@@ -210,6 +210,7 @@
   let selectedMapAccount = '';
   let accountStorePath = '';
   let accountConfigSource;
+  let accountConfigIdentity;
   const mapDrafts = new Map();
 
   function recordMapDraft(store, username, text) {
@@ -251,17 +252,25 @@
   function renderMultiAccount(info, store, storeError) {
     const host = $('accountList');
     const nextStorePath = info?.storePath || '';
-    if (accountConfigSource !== state.configSource
-      || (accountStorePath && nextStorePath && accountStorePath !== nextStorePath)) {
+    const nextConfigIdentity = state.configIdentity;
+    const changedConfig = nextConfigIdentity && accountConfigIdentity && nextConfigIdentity !== accountConfigIdentity;
+    const changedIdentity = changedConfig || (accountStorePath && nextStorePath && accountStorePath !== nextStorePath);
+    if (changedIdentity) {
       accountSelection = { account: '', target: '' };
       accountListDraft = null;
       selectedMapAccount = '';
       mapDrafts.clear();
-      if (store === state.accountStore) store = null;
     } else if (host) {
+      // A refresh renews write authority but does not change who owns these drafts.
+      // Retain the last confirmed identity while AST/schema data is unavailable.
       captureAccountDrafts(host, state.accountStore);
     }
+    if (changedIdentity || accountConfigSource !== state.configSource) {
+      if (store === state.accountStore) store = null;
+    }
     accountConfigSource = state.configSource;
+    if (changedConfig) accountStorePath = '';
+    if (nextConfigIdentity) accountConfigIdentity = nextConfigIdentity;
     if (nextStorePath) accountStorePath = nextStorePath;
     state.multiAccount = info || { available: false };
     state.accountStore = store || null;

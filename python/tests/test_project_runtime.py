@@ -2,6 +2,8 @@
 """The schema probe and account gateway share one project/store resolver."""
 
 import os
+import json
+import subprocess
 import sys
 from contextlib import redirect_stdout
 from io import StringIO
@@ -18,6 +20,7 @@ from project_runtime import (  # noqa: E402
     load_account_store_module,
 )
 import account_store  # noqa: E402
+from probe_window_config import ConfigResolutionError  # noqa: E402
 
 
 def write(path, contents):
@@ -57,6 +60,29 @@ for module in ("src.config", "config"):
         sandbox = os.path.join(root, "sandbox")
         account_store.initialize_sandbox_account_file(root, sandbox)
         with open(os.path.join(sandbox, "configs", account_store.ACCOUNT_FILE), encoding="utf-8") as stream:
+            assert stream.read() == contents
+
+for mutation in ("c['config_folder'] = 'other-data'", "c['blur_area'] = lambda w, h: [(0, 0, 1, 1)]"):
+    with make_tmp_tempdir("ok-account-runtime-wrapper") as root:
+        write(os.path.join(root, "settings.py"), "config = {'config_folder': 'game-data'}\n")
+        write(os.path.join(root, "config.py"), "from settings import config\n"
+              "def install(c):\n    " + mutation + "\ninstall(config)\n"
+              "raise AssertionError('account discovery must not execute the wrapper')\n")
+        source = os.path.join(root, "game-data", account_store.ACCOUNT_FILE)
+        contents = '{"account_registry": {"unconfirmed": {}}}'
+        write(source, contents)
+        sandbox = os.path.join(root, "sandbox")
+        try:
+            account_store.initialize_sandbox_account_file(root, sandbox)
+            raise AssertionError("nontransparent wrapper must be rejected before copying")
+        except ConfigResolutionError as error:
+            assert "wrapper_config_folder_requires_runtime_confirmation" in str(error)
+        command = subprocess.run([sys.executable, account_store.__file__, root, "get", "--run-dir", sandbox],
+                                 capture_output=True, text=True, encoding="utf-8", check=False)
+        payload = json.loads(command.stdout.splitlines()[-1])
+        assert command.returncode == 1 and payload.get("error_code") == "CONFIG_RESOLUTION_FAILED", payload
+        assert not os.path.exists(sandbox), "rejected source must not create or seed a sandbox"
+        with open(source, encoding="utf-8") as stream:
             assert stream.read() == contents
 
 with make_tmp_tempdir("ok-account-selected-config") as root:

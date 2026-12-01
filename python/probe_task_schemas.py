@@ -10,8 +10,6 @@
 """
 import ast
 import importlib
-import importlib.machinery
-import importlib.util
 import json
 import os
 import shutil
@@ -22,8 +20,10 @@ from enum import Enum
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import project_store  # noqa: E402
-from project_runtime import detect_config_folder, load_account_store_module, resolve_run_dir  # noqa: E402
-from probe_window_config import ConfigResolutionError, _config_path_to_module, _resolve_config_path  # noqa: E402
+from project_runtime import (detect_config_folder, import_config_selection, load_account_store_module,
+                             read_config_selection_sources, resolve_run_dir)  # noqa: E402
+from probe_window_config import (ConfigResolutionError, _config_path_to_module,
+                                 _resolve_config_path, _resolve_config_selection)  # noqa: E402
 
 sys.stdout.reconfigure(encoding="utf-8")
 sys.stderr.reconfigure(encoding="utf-8")
@@ -719,62 +719,8 @@ def force_headless(cfg):
     return cfg
 
 
-def _import_project_config(project_dir, *, config_path=None, config_source=None):
-    if config_path is None:
-        config_path = _resolve_config_path(project_dir)
-    module_name = _config_path_to_module(project_dir, config_path)
-    if not module_name:
-        raise ConfigResolutionError("missing_config_module")
-    selected = os.path.normcase(os.path.realpath(config_path))
-    if config_source is None:
-        with open(config_path, "rb") as stream:
-            config_source = stream.read()
-
-    class CheckedSourceLoader(importlib.machinery.SourceFileLoader):
-        used = False
-
-        def get_code(self, fullname):
-            # Timestamp/size-valid bytecode may still describe older source.
-            self.used = True
-            return self.source_to_code(config_source, self.path)
-
-    loader = CheckedSourceLoader(module_name, os.fspath(config_path))
-
-    class CheckedConfigFinder:
-        def find_spec(self, fullname, path=None, target=None):
-            if fullname != module_name:
-                return None
-            spec = importlib.machinery.PathFinder.find_spec(fullname, path)
-            if (spec is None or not spec.origin
-                    or os.path.normcase(os.path.realpath(spec.origin)) != selected):
-                raise ConfigResolutionError(f"{module_name}: imported_config_source_mismatch")
-            spec.loader = loader
-            return spec
-
-    previous = sys.modules.get(module_name)
-    if previous is not None:
-        previous_path = getattr(previous, "__file__", None)
-        if not previous_path or os.path.normcase(os.path.realpath(previous_path)) != selected:
-            raise ConfigResolutionError(f"{module_name}: imported_config_source_mismatch")
-        sys.modules.pop(module_name)
-    finder = CheckedConfigFinder()
-    sys.meta_path.insert(0, finder)
-    try:
-        # Normal imports initialize parents and preserve relative imports. The
-        # exact selected module also uses this loader if a parent imports it first.
-        module = importlib.import_module(module_name)
-        imported_path = getattr(module, "__file__", None)
-        if (not loader.used or not imported_path
-                or os.path.normcase(os.path.realpath(imported_path)) != selected):
-            raise ConfigResolutionError(f"{module_name}: unverified_config_source")
-        return module.config, module_name
-    except BaseException:
-        sys.modules.pop(module_name, None)
-        if previous is not None:
-            sys.modules[module_name] = previous
-        raise
-    finally:
-        sys.meta_path.remove(finder)
+def _import_project_config(project_dir, *, selection=None, source_bytes=None):
+    return import_config_selection(project_dir, selection or _resolve_config_selection(project_dir), source_bytes)
 
 
 def main():
@@ -790,25 +736,17 @@ def main():
     sys.path.insert(0, project_dir)
     os.chdir(project_dir)
 
-    config_path = _resolve_config_path(project_dir)
-    config_module_name = _config_path_to_module(project_dir, config_path)
+    selection = _resolve_config_selection(project_dir)
+    config_path = selection.source_path if selection else None
+    config_module_name = _config_path_to_module(project_dir, selection.runtime_path) if selection else None
     if not config_module_name:
         raise ConfigResolutionError("missing_config_module")
 
-    def selected_source():
-        try:
-            with open(config_path, "rb") as stream:
-                return stream.read()
-        except OSError as error:
-            raise ConfigResolutionError(f"{config_path}: {error}") from error
-
-    config_source = selected_source()
+    config_sources = read_config_selection_sources(project_dir, selection)
 
     def ensure_selection_unchanged():
-        current_path = _resolve_config_path(project_dir)
-        if (not current_path
-                or os.path.normcase(os.path.realpath(current_path)) != os.path.normcase(os.path.realpath(config_path))
-                or selected_source() != config_source):
+        if (_resolve_config_selection(project_dir) != selection
+                or read_config_selection_sources(project_dir, selection) != config_sources):
             raise ConfigResolutionError("config_changed_during_schema_probe: refresh_to_retry")
 
     temp_dir = tempfile.TemporaryDirectory(prefix="ok-script-toolkit-probe-")
@@ -843,8 +781,8 @@ def main():
     Config.config_folder = temp_config_folder
 
     ensure_selection_unchanged()
-    config, config_module_name = _import_project_config(project_dir, config_path=config_path,
-                                                       config_source=config_source)
+    config, config_module_name = _import_project_config(project_dir, selection=selection,
+                                                       source_bytes=config_sources)
     ensure_selection_unchanged()
 
     from ok import OK

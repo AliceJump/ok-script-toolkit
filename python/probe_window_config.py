@@ -22,6 +22,7 @@ import os
 import re
 import sys
 import tokenize
+from dataclasses import dataclass
 from pathlib import PurePath, PurePosixPath, PureWindowsPath
 
 sys.stdout.reconfigure(encoding="utf-8")
@@ -60,6 +61,21 @@ class _ImportedBinding:
         self.statement = statement
         self.alias = alias
         self.previous = previous
+
+
+@dataclass(frozen=True)
+class ConfigSelection:
+    """Keep the runtime export separate from the dictionary read by AST probes."""
+
+    source_path: str
+    runtime_path: str
+    source_paths: tuple
+    wrapper_paths: tuple = ()
+
+    def through(self, path, *, runtime=False, wrapper=True):
+        return ConfigSelection(self.source_path, path if runtime else self.runtime_path,
+                               tuple(dict.fromkeys((path, *self.source_paths))),
+                               tuple(dict.fromkeys((path, *self.wrapper_paths))) if wrapper else self.wrapper_paths)
 
 
 def _module_scope_nodes(node):
@@ -208,7 +224,7 @@ def _import_from_module(statement, module, source):
     return ".".join(parts)
 
 
-def _resolve_imported_config(project_dir, module, visited=(), allow_submodule=True):
+def _resolve_imported_config_selection(project_dir, module, visited=(), allow_submodule=True):
     """Respect a module's exported config before considering a config submodule."""
     if module in visited:
         raise ConfigResolutionError(f"{module}: circular_config_reexport")
@@ -217,14 +233,15 @@ def _resolve_imported_config(project_dir, module, visited=(), allow_submodule=Tr
         tree = _parse_source(source)
         binding = _module_binding(tree, "config")
         if isinstance(binding, ast.Dict):
-            return source
+            return ConfigSelection(source, source, (source,))
         if isinstance(binding, _ImportedBinding):
             statement, alias = binding.statement, binding.alias
             if isinstance(statement, ast.Import):
                 imported = alias.name if alias.asname else alias.name.split(".")[0]
                 candidate = _resolve_module_source(project_dir, imported)
                 if candidate:
-                    return _resolve_imported_config(project_dir, imported, (*visited, module), allow_submodule=False)
+                    return _resolve_imported_config_selection(
+                        project_dir, imported, (*visited, module), allow_submodule=False).through(source, runtime=True)
             elif alias.name == "config":
                 imported = _import_from_module(statement, module, source)
                 # `from . import config` in __init__.py imports its child module.
@@ -234,9 +251,11 @@ def _resolve_imported_config(project_dir, module, visited=(), allow_submodule=Tr
                         raise ConfigResolutionError(f"{module}: unresolved_self_config_reexport")
                     candidate = _resolve_module_source(project_dir, module + ".config")
                     if candidate:
-                        return _resolve_imported_config(project_dir, module + ".config", (*visited, module), allow_submodule=False)
+                        return _resolve_imported_config_selection(
+                            project_dir, module + ".config", (*visited, module), allow_submodule=False).through(source, runtime=True)
                 else:
-                    return _resolve_imported_config(project_dir, imported, (*visited, module))
+                    return _resolve_imported_config_selection(
+                        project_dir, imported, (*visited, module)).through(source, runtime=True)
             raise ConfigResolutionError(f"{module}: unresolved_config_reexport")
         if binding is not _STATIC_MISSING or _module_binding(tree, "__getattr__") is not _STATIC_MISSING:
             raise ConfigResolutionError(f"{module}: unresolved_config_binding")
@@ -244,8 +263,14 @@ def _resolve_imported_config(project_dir, module, visited=(), allow_submodule=Tr
             raise ConfigResolutionError(f"{module}: missing_config_binding")
     # An unbound regular or namespace package may expose its config submodule.
     if allow_submodule and _resolve_module_source(project_dir, module + ".config"):
-        return _resolve_imported_config(project_dir, module + ".config", (*visited, module), allow_submodule=False)
+        selected = _resolve_imported_config_selection(
+            project_dir, module + ".config", (*visited, module), allow_submodule=False)
+        return selected.through(source) if source else selected
     raise ConfigResolutionError(f"{module}: missing_config_module")
+
+
+def _resolve_imported_config(project_dir, module, visited=(), allow_submodule=True):
+    return _resolve_imported_config_selection(project_dir, module, visited, allow_submodule).source_path
 
 
 def _is_project_spec(spec, project_dir, module):
@@ -326,7 +351,83 @@ def _is_external_module(project_dir, module, from_config=False, visited=()):
         raise ConfigResolutionError(f"{module}: {error}") from error
 
 
-def _resolve_config_path_from_main(project_dir):
+def _validate_entrypoint_config_use(tree, imports, path):
+    """Do not silently omit setup that changes config only inside an entrypoint."""
+    references = set()
+
+    def reference(node):
+        if isinstance(node, ast.Name):
+            return (node.id,)
+        if isinstance(node, ast.Attribute):
+            parent = reference(node.value)
+            return (*parent, node.attr) if parent else ()
+        if isinstance(node, ast.Subscript):
+            return reference(node.value)
+        return ()
+
+    def framework_constructor(node):
+        parts = reference(node.func)
+        if not parts:
+            return False
+        binding = _module_binding(tree, parts[0])
+        if (not isinstance(binding, _ImportedBinding)
+                or (binding.statement.lineno, binding.statement.col_offset) >= (node.lineno, node.col_offset)):
+            return False
+        statement, alias = binding.statement, binding.alias
+        return ((isinstance(statement, ast.ImportFrom) and statement.module == "ok"
+                 and not statement.level and alias.name == "OK" and len(parts) == 1)
+                or (isinstance(statement, ast.Import) and alias.name == "ok"
+                    and parts == (alias.asname or "ok", "OK")))
+
+    def contains_config(node):
+        parts = reference(node)
+        if parts and any(parts[:len(item)] == item for item in references):
+            return True
+        # OK owns the config during normal startup; its returned app is not a
+        # configuration alias. Nested argument calls are checked separately.
+        if isinstance(node, ast.Call) and framework_constructor(node):
+            return False
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            return False
+        return any(contains_config(child) for child in ast.iter_child_nodes(node))
+
+    reachable = {id(node) for node in _reachable_nodes(tree)}
+    unconditional = {id(statement) for statement in _module_statements(tree.body)}
+    nodes = sorted((node for node in _module_scope_nodes(tree)
+                    if id(node) in reachable and hasattr(node, "lineno")),
+                   key=lambda node: (node.lineno, node.col_offset))
+    primary = set()
+    for node in nodes:
+        if id(node) in imports:
+            primary.update(imports[id(node)])
+            references.update(imports[id(node)])
+            continue
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr, ast.Delete)):
+            targets = (node.targets if isinstance(node, (ast.Assign, ast.Delete)) else [node.target])
+            value = getattr(node, "value", None)
+            for target in targets:
+                parts = reference(target)
+                if parts and any(parts[:len(item)] == item for item in primary):
+                    raise ConfigResolutionError(f"{path}:{node.lineno}: entrypoint_changes_config")
+                if not isinstance(target, ast.Name) and contains_config(target):
+                    raise ConfigResolutionError(f"{path}:{node.lineno}: entrypoint_changes_config")
+                if value is not None and contains_config(value):
+                    if not isinstance(target, ast.Name):
+                        raise ConfigResolutionError(f"{path}:{node.lineno}: entrypoint_config_escapes")
+                    references.add((target.id,))
+                elif isinstance(target, ast.Name) and id(node) in unconditional:
+                    references.discard((target.id,))
+        if isinstance(node, ast.Call) and not framework_constructor(node):
+            receiver = node.func.value if isinstance(node.func, ast.Attribute) else node.func
+            read_only = (isinstance(node.func, ast.Attribute)
+                         and node.func.attr in {"get", "keys", "values", "items", "copy"})
+            if ((contains_config(receiver) and not read_only)
+                    or any(contains_config(argument) for argument in node.args)
+                    or any(contains_config(keyword.value) for keyword in node.keywords)):
+                raise ConfigResolutionError(f"{path}:{node.lineno}: entrypoint_config_escapes")
+
+
+def _resolve_config_selection_from_main(project_dir):
     """Resolve explicit entrypoint declarations; never hide a broken declaration."""
     for main_name in ("main.py", "run.py", "run_task.py"):
         main_path = os.path.join(project_dir, main_name)
@@ -334,6 +435,7 @@ def _resolve_config_path_from_main(project_dir):
             continue
         tree = _parse_source(main_path)
         selected = None
+        imports = {}
         # A deferred import is still an explicit declaration; ignoring it could
         # turn a broken config into an apparently configuration-free project.
         for node in _reachable_nodes(tree):
@@ -344,7 +446,8 @@ def _resolve_config_path_from_main(project_dir):
                     raise ConfigResolutionError(f"{main_path}: unresolved_relative_config_import")
                 if _is_external_module(project_dir, node.module, from_config=True):
                     continue
-                source = _resolve_imported_config(project_dir, node.module)
+                source = _resolve_imported_config_selection(project_dir, node.module)
+                imports[id(node)] = [(alias.asname or alias.name,) for alias in node.names if alias.name == "config"]
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     name = alias.name
@@ -352,7 +455,8 @@ def _resolve_config_path_from_main(project_dir):
                         continue
                     if _is_external_module(project_dir, name):
                         continue
-                    source = _resolve_imported_config(project_dir, name, allow_submodule=False)
+                    source = _resolve_imported_config_selection(project_dir, name, allow_submodule=False)
+                    imports.setdefault(id(node), []).append((alias.asname,) if alias.asname else tuple(name.split(".")))
                     if selected and source != selected:
                         raise ConfigResolutionError(f"{main_path}: ambiguous_config_imports")
                     selected = source
@@ -361,15 +465,51 @@ def _resolve_config_path_from_main(project_dir):
                     raise ConfigResolutionError(f"{main_path}: ambiguous_config_imports")
                 selected = source
         if selected:
-            return selected
+            _validate_entrypoint_config_use(tree, imports, main_path)
+            return selected.through(main_path, wrapper=False)
     return None
 
 
-def _resolve_config_path(project_dir):
+def _resolve_config_path_from_main(project_dir):
+    selected = _resolve_config_selection_from_main(project_dir)
+    return selected.source_path if selected else None
+
+
+def _include_parent_config_exports(project_dir, selection):
+    """Track parents that verifiably re-export the same selected dictionary."""
+    root = os.path.abspath(project_dir)
+    pending = list(selection.source_paths)
+    checked = set()
+    while pending:
+        parent = os.path.dirname(os.path.abspath(pending.pop()))
+        while parent != root and os.path.commonpath((root, parent)) == root:
+            path = os.path.join(parent, "__init__.py")
+            parent = os.path.dirname(parent)
+            if path in checked:
+                continue
+            checked.add(path)
+            if not os.path.isfile(path) or not isinstance(_module_binding(_parse_source(path), "config"), _ImportedBinding):
+                continue
+            module = _config_path_to_module(project_dir, path)
+            try:
+                exported = _resolve_imported_config_selection(project_dir, module, allow_submodule=False)
+            except ConfigResolutionError:
+                continue  # An unrelated parent export does not select this config.
+            if os.path.realpath(exported.source_path) != os.path.realpath(selection.source_path):
+                continue
+            new_paths = set(exported.source_paths) - set(selection.source_paths)
+            selection = ConfigSelection(selection.source_path, selection.runtime_path,
+                tuple(dict.fromkeys((*selection.source_paths, *exported.source_paths))),
+                tuple(dict.fromkeys((*selection.wrapper_paths, *exported.wrapper_paths))))
+            pending.extend(new_paths)
+    return selection
+
+
+def _resolve_config_selection(project_dir):
     """综合查找 config.py：先 main.py 解析，再常规路径。"""
-    found = _resolve_config_path_from_main(project_dir)
+    found = _resolve_config_selection_from_main(project_dir)
     if found:
-        return found
+        return _include_parent_config_exports(project_dir, found)
     for module, candidate in (
         ("src.config", os.path.join(project_dir, "src", "config.py")),
         ("config", os.path.join(project_dir, "config.py")),
@@ -382,10 +522,17 @@ def _resolve_config_path(project_dir):
             source = _resolve_module_source(project_dir, module)
             if source:
                 if isinstance(_module_binding(_parse_source(source), "config"), _ImportedBinding):
-                    return _resolve_imported_config(project_dir, module, allow_submodule=False)
-                return source
+                    selected = _resolve_imported_config_selection(project_dir, module, allow_submodule=False)
+                else:
+                    selected = ConfigSelection(source, source, (source,))
+                return _include_parent_config_exports(project_dir, selected)
             raise ConfigResolutionError(f"{module}: missing_config_module")
     return None
+
+
+def _resolve_config_path(project_dir):
+    selected = _resolve_config_selection(project_dir)
+    return selected.source_path if selected else None
 
 
 def _config_path_to_module(project_dir, config_path):
@@ -669,7 +816,8 @@ def _clean(value):
 def probe_project_config(project_dir):
     """仅解析当前源码，可在截图进程中调用，不执行项目配置。"""
     try:
-        config_path = _resolve_config_path(project_dir)
+        selection = _resolve_config_selection(project_dir)
+        config_path = selection.source_path if selection else None
         tree = _parse_source(config_path) if config_path else None
     except ConfigResolutionError as error:
         return {"ok": False, "error_code": error.error_code, "error": str(error)}
@@ -705,6 +853,8 @@ def probe_project_config(project_dir):
     return {
         "ok": True,
         "config_path": config_path,
+        "config_runtime_path": selection.runtime_path,
+        "config_source_paths": list(selection.source_paths),
         **window_config,
         "coco_feature_json": coco_feature_json,
         "template_folder": template_folder,

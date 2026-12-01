@@ -8,6 +8,7 @@
     taskConfigs: {},
     currentTasks: [],
     configSource: undefined,
+    configIdentity: undefined,
     configWriteSequence: 0,
     // UI 折叠状态（落盘于插件项目存储，重开面板复用）：键 -> 值
     uiState: {},

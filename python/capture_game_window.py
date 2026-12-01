@@ -28,7 +28,8 @@ import sys
 import os
 import re
 import json
-import importlib.util
+import hashlib
+import importlib
 import importlib.machinery
 from contextlib import contextmanager, nullcontext
 import tempfile
@@ -113,6 +114,8 @@ def _complete_window_config(config, project_dir):
         _require_resolved_config(probed)
         _require_resolved_title(probed.get('title_resolved'))
         config['config_path'] = probed.get('config_path')
+        config['config_runtime_path'] = probed.get('config_runtime_path')
+        config['config_source_paths'] = probed.get('config_source_paths')
         if probed.get('ok'):
             # Without a source marker an older title-only automatic request is
             # indistinguishable from manual input. Never guess after its project
@@ -279,7 +282,8 @@ def _record_project_imports(project_dir, sources):
             sys.meta_path.remove(finder)
 
 
-def load_screenshot_processor(project_dir, config_path=_CONFIG_PATH_UNSET, source_signatures=None):
+def load_screenshot_processor(project_dir, config_path=_CONFIG_PATH_UNSET, source_signatures=None,
+                              *, runtime_path=_CONFIG_PATH_UNSET):
     """从项目的 config.py 动态加载 blur_area 与 screenshot_processor。
 
     复用 probe_window_config 的路径解析逻辑定位 config.py，
@@ -288,80 +292,31 @@ def load_screenshot_processor(project_dir, config_path=_CONFIG_PATH_UNSET, sourc
 
     返回 callable 或 None；配置导入失败时中止截图，避免跳过隐私处理后保存原图。
     """
-    module_name = 'project_config'
-    try:
-        from probe_window_config import _config_path_to_module, _resolve_config_path
-        if config_path is _CONFIG_PATH_UNSET:
-            config_path = _resolve_config_path(project_dir)
-        module_name = _config_path_to_module(project_dir, config_path) or module_name
-    except ImportError:
-        # fallback: 直接尝试常见路径
-        for candidate in (
-            os.path.join(project_dir, 'src', 'config.py'),
-            os.path.join(project_dir, 'config.py'),
-        ):
-            if os.path.isfile(candidate):
-                config_path = candidate
-                break
-        else:
-            return None
-
-    if not config_path:
+    from probe_window_config import ConfigResolutionError, _resolve_config_selection
+    from project_runtime import config_selection_paths
+    selection = _resolve_config_selection(project_dir)
+    if config_path is not _CONFIG_PATH_UNSET and config_path != (selection.source_path if selection else None):
+        raise ConfigResolutionError('Screenshot static configuration selection changed')
+    if runtime_path is not _CONFIG_PATH_UNSET and runtime_path != (selection.runtime_path if selection else None):
+        raise ConfigResolutionError('Screenshot runtime configuration selection changed')
+    if selection is None:
         return None
-    if not os.path.isfile(config_path):
-        from probe_window_config import ConfigResolutionError
-        raise ConfigResolutionError(f'Selected screenshot configuration no longer exists: {config_path}')
 
     sources = source_signatures if source_signatures is not None else {}
+    for filename in config_selection_paths(project_dir, selection):
+        sources.setdefault(os.path.normcase(os.path.abspath(filename)), _source_signature(filename))
+    _assert_sources_unchanged(sources)
     with _record_project_imports(project_dir, sources):
-        return _load_selected_processor(project_dir, config_path, module_name, sources)
+        return _load_selected_processor(project_dir, selection, sources)
 
 
-def _load_selected_processor(project_dir, config_path, module_name, sources):
+def _load_selected_processor(project_dir, selection, sources):
     try:
         if project_dir not in sys.path:
             sys.path.insert(0, project_dir)
-        previous = sys.modules.get(module_name)
-        parent_name, _, child_name = module_name.rpartition('.')
-        parent = None
-        if parent_name:
-            # A real import initializes parent packages first; config may rely on
-            # their side effects even without making a relative import itself.
-            parent = importlib.import_module(parent_name)
-            parent_dir = os.path.dirname(config_path)
-            if os.path.basename(config_path) == '__init__.py':
-                parent_dir = os.path.dirname(parent_dir)
-            expected = os.path.normcase(os.path.realpath(parent_dir))
-            if not any(os.path.normcase(os.path.realpath(directory)) == expected
-                       for directory in getattr(parent, '__path__', ())):
-                raise ImportError(f'Selected configuration parent package resolves to another directory: {parent_name}')
-
-        initialized = sys.modules.get(module_name)
-        if initialized is not None and initialized is not previous:
-            # Parent __init__ may have imported/re-exported this exact child.
-            # Reuse that fresh import instead of executing its side effects twice.
-            actual = getattr(initialized, '__file__', None)
-            if not actual or os.path.normcase(os.path.realpath(actual)) != os.path.normcase(os.path.realpath(config_path)):
-                raise ImportError(f'Selected configuration module resolves to another file: {module_name}')
-            mod = initialized
-        else:
-            loader = _RecordedSourceLoader(module_name, config_path, sources)
-            spec = importlib.util.spec_from_file_location(module_name, config_path, loader=loader)
-            mod = importlib.util.module_from_spec(spec)
-            sys.modules[module_name] = mod
-            try:
-                spec.loader.exec_module(mod)
-            except BaseException:
-                if previous is None:
-                    sys.modules.pop(module_name, None)
-                else:
-                    sys.modules[module_name] = previous
-                raise
-            if parent is not None:
-                setattr(parent, child_name, mod)
-        cfg_dict = getattr(mod, 'config', {})
-        if not isinstance(cfg_dict, dict):
-            return None
+        from project_runtime import import_config_selection
+        cfg_dict, _ = import_config_selection(project_dir, selection, replace_cached=True)
+        _assert_sources_unchanged(sources)
         processor = cfg_dict.get('screenshot_processor')
         if not callable(processor):
             processor = None
@@ -380,6 +335,7 @@ def _load_selected_processor(project_dir, config_path, module_name, sources):
             print("Loaded blur_area" + (f" + {processor_name}" if processor else ""))
             return _combined_processor
     except Exception as e:
+        _assert_sources_unchanged(sources)
         if isinstance(e, _ProjectSourcesChanged) or getattr(e, 'error_code', None) == 'CONFIG_RESOLUTION_FAILED':
             raise
         raise RuntimeError(f"Failed to load screenshot processing configuration: {e}") from e
@@ -817,10 +773,12 @@ def main():
 
 def _project_sources(project_dir, config_path=_CONFIG_PATH_UNSET):
     """Snapshot source before use; callers retain these signatures after saving."""
+    from probe_window_config import _resolve_config_selection
+    from project_runtime import config_selection_paths
+    selection = _resolve_config_selection(project_dir)
     if config_path is _CONFIG_PATH_UNSET:
-        from probe_window_config import _resolve_config_path
-        config_path = _resolve_config_path(project_dir)
-    paths = {config_path}
+        config_path = selection.source_path if selection else None
+    paths = {config_path, *config_selection_paths(project_dir, selection)}
     root = os.path.normcase(os.path.abspath(project_dir))
     paths.update(os.path.join(root, name) for name in ('main.py', 'run.py', 'run_task.py'))
     if config_path:
@@ -839,7 +797,9 @@ def _project_sources(project_dir, config_path=_CONFIG_PATH_UNSET):
 def _source_signature(filename):
     try:
         stat = os.stat(filename)
-        return stat.st_mtime_ns, stat.st_size
+        with open(filename, 'rb') as stream:
+            digest = hashlib.sha256(stream.read()).digest()
+        return stat.st_mtime_ns, stat.st_size, digest
     except OSError:
         return None
 
@@ -854,18 +814,20 @@ def _prepare_capture(config, project_dir, sources=None):
     _assert_sources_unchanged(sources)
     processor = None
     if project_dir:
-        processor = load_screenshot_processor(project_dir, config.get('config_path'), sources)
+        processor = load_screenshot_processor(project_dir, config.get('config_path'), sources,
+                                              runtime_path=config.get('config_runtime_path'))
         for filename, signature in _project_sources(project_dir, config.get('config_path')).items():
             sources.setdefault(filename, signature)
         _assert_sources_unchanged(sources)
     return config, processor, sources
 
 
-def _validate_capture_sources(project_dir, config_path, sources):
-    from probe_window_config import _resolve_config_path
+def _validate_capture_sources(project_dir, config_path, sources, runtime_path=None, source_paths=None):
+    from probe_window_config import _resolve_config_selection
     _assert_sources_unchanged(sources)
     try:
-        current_path = _resolve_config_path(project_dir)
+        selected = _resolve_config_selection(project_dir)
+        current_path = selected.source_path if selected else None
     except Exception as exc:
         if getattr(exc, 'error_code', None) == 'CONFIG_RESOLUTION_FAILED':
             raise _ProjectSourcesChanged(
@@ -875,7 +837,8 @@ def _validate_capture_sources(project_dir, config_path, sources):
     # replace the selected file, without editing any previously loaded source.
     expected = os.path.normcase(os.path.abspath(config_path)) if config_path else None
     current = os.path.normcase(os.path.abspath(current_path)) if current_path else None
-    if current != expected:
+    if (current != expected or (selected.runtime_path if selected else None) != runtime_path
+            or tuple(selected.source_paths if selected else ()) != tuple(source_paths or ())):
         raise _ProjectSourcesChanged(
             'Screenshot configuration selection changed; screenshot was not saved')
     _assert_sources_unchanged(sources)
@@ -893,7 +856,8 @@ def _capture_prepared(output_path, config, processor, method, project_dir, sourc
             title_regex_flags=config.get('title_regex_flags'),
             title_resolved=config.get('title_resolved'),
             validate_sources=(lambda: _validate_capture_sources(
-                project_dir, config.get('config_path'), sources)) if project_dir else None,
+                project_dir, config.get('config_path'), sources,
+                config.get('config_runtime_path'), config.get('config_source_paths'))) if project_dir else None,
         )
 
 
@@ -904,7 +868,8 @@ def warm_capture_session(project_dir, method='auto', load_project=True, source_s
     _require_resolved_config(config)
     _require_resolved_title(config.get('title_resolved'))
     if load_project:
-        load_screenshot_processor(project_dir, config.get('config_path'), source_signatures)
+        load_screenshot_processor(project_dir, config.get('config_path'), source_signatures,
+                                  runtime_path=config.get('config_runtime_path'))
     if method not in ('auto', 'wgc'):
         return False
     # 即使游戏尚未打开，也先完成 WGC 依赖导入。

@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import probe_task_schemas as schemas  # noqa: E402
 import probe_window_config as probe  # noqa: E402
+import project_runtime as runtime  # noqa: E402
 from project_runtime import detect_config_folder  # noqa: E402
 
 
@@ -113,6 +114,114 @@ class ConfigAstBindingsTest(unittest.TestCase):
                 self.write(project, {"main.py": "from app.settings import config\n" + body,
                                      "app/settings.py": "config = {}\n"})
                 self.assert_resolution_error(project)
+
+    def test_entrypoint_config_changes_are_rejected_without_running_main(self):
+        mutations = (
+            "install_mask(config)\n",
+            "alias = config\ninstall_mask(alias)\n",
+            "config['blur_area'] = mask\n",
+            "alias = config\nalias['blur_area'] = mask\n",
+            "config.update(blur_area=mask)\n",
+            "def OK(value):\n    install_mask(value)\nOK(config)\n",
+        )
+        for mutation in mutations:
+            with self.subTest(mutation=mutation), make_tmp_tempdir("config-entry-mutation") as tmp:
+                project = Path(tmp)
+                self.write(project, {"settings.py": "config = {'windows': {'title': 'Game'}}\n",
+                    "main.py": "from settings import config\n"
+                    "mask = lambda w, h: [(0, 0, 1, 1)]\n"
+                    "def install_mask(value):\n    value['blur_area'] = mask\n" + mutation})
+                self.assertTrue(self.actual(project, "import main", "callable(main.config['blur_area'])"))
+                self.assert_resolution_error(project)
+
+    def test_entrypoint_allows_verified_framework_calls_and_unrelated_setup(self):
+        startups = (
+            "from ok import OK\napp = OK(config)\napp.start()\n",
+            "from ok import OK as Application\nApplication(config).start()\n",
+            "import ok as framework\nframework.OK(config=config).start()\n",
+            "from ok import OK\nif __name__ == '__main__':\n    OK(config).start()\n",
+        )
+        for startup in startups:
+            with self.subTest(startup=startup), make_tmp_tempdir("config-entry-startup") as tmp:
+                project = Path(tmp)
+                self.write(project, {"settings.py": "config = {'windows': {'title': 'Game'}}\n",
+                    "main.py": "from settings import config\n"
+                    "def unused():\n    install_mask(config)\n"
+                    "prepare_unrelated_resources()\nalias = config\nalias = 1\nprint(alias)\n" + startup
+                    + "raise AssertionError('entrypoint must not execute')\n"})
+                code, result = self.cli(project)
+                self.assertEqual(code, 0, result)
+                self.assertEqual(result['title'], 'Game')
+
+    def test_runtime_module_reexport_reloads_cached_parent_and_child_together(self):
+        with make_tmp_tempdir("config-runtime-parent") as tmp:
+            project = Path(tmp)
+            self.write(project, {"config/__init__.py": "from . import config\n",
+                                "config/config.py": "config = {'windows': {'title': 'Game'}}\n"})
+            result = self.actual(project,
+                f"sys.path.insert(0, {str(ROOT)!r})\n"
+                "import config\nold_child = config.config\nold_child.config['windows']['title'] = 'Cached'\n"
+                "from probe_window_config import _resolve_config_selection\n"
+                "from project_runtime import import_config_selection\n"
+                f"selection = _resolve_config_selection({str(project)!r})\n"
+                f"value, identity = import_config_selection({str(project)!r}, selection)\n",
+                "{'title': value['windows']['title'], 'identity': identity, "
+                "'child_replaced': sys.modules['config'].config is not old_child, "
+                "'same_dict': sys.modules['config'].config.config is value}")
+            self.assertEqual(result, {'title': 'Game', 'identity': 'config',
+                                      'child_replaced': True, 'same_dict': True})
+
+    def test_namespace_parent_added_after_selection_is_rejected_before_execution(self):
+        with make_tmp_tempdir("config-runtime-namespace") as tmp:
+            project = Path(tmp)
+            self.write(project, {"main.py": "from namespace_settings.settings import config\n"
+                                           "raise AssertionError('main must not run')\n",
+                                "namespace_settings/settings.py": "config = {'windows': {'title': 'Game'}}\n"})
+            result = self.actual(project,
+                f"sys.path.insert(0, {str(ROOT)!r})\n"
+                "from pathlib import Path\n"
+                "from probe_window_config import _resolve_config_selection, ConfigResolutionError\n"
+                "from project_runtime import import_config_selection, read_config_selection_sources\n"
+                f"project = {str(project)!r}\nselection = _resolve_config_selection(project)\n"
+                "sources = read_config_selection_sources(project, selection)\n"
+                "Path('namespace_settings/__init__.py').write_text(\"from pathlib import Path\\nPath('executed').touch()\\n\")\n"
+                "try:\n    import_config_selection(project, selection, sources)\n    rejected = False\n"
+                "except ConfigResolutionError:\n    rejected = True\n",
+                "{'rejected': rejected, 'executed': Path('executed').exists()}")
+            self.assertEqual(result, {'rejected': True, 'executed': False})
+
+    def test_same_dictionary_parent_exports_are_verified_without_changing_runtime_identity(self):
+        for change in ('mask', 'window', 'folder', 'unrelated'):
+            with self.subTest(change=change), make_tmp_tempdir("config-parent-contract") as tmp:
+                project = Path(tmp)
+                mutation = {"mask": "c['blur_area'] = lambda w, h: [(0, 0, 1, 1)]",
+                            "window": "c['windows']['title'] = 'Other'",
+                            "folder": "c['config_folder'] = 'other-data'"}.get(change)
+                parent = ("from .settings import config\ndef setup(c):\n    " + mutation + "\nsetup(config)\n"
+                          if mutation else "from .helper import marker\n")
+                self.write(project, {"main.py": "from parent_config.settings import config\n"
+                                               "raise AssertionError('main must not execute')\n",
+                    "parent_config/__init__.py": parent, "parent_config/helper.py": "marker = 1\n",
+                    "parent_config/settings.py": "config = {'windows': {'title': 'Game'}, 'config_folder': 'data'}\n"})
+                result = self.actual(project,
+                    f"sys.path.insert(0, {str(ROOT)!r})\n"
+                    "from probe_window_config import _resolve_config_selection, ConfigResolutionError\n"
+                    "from project_runtime import import_config_selection, require_static_config_folder\n"
+                    f"selection = _resolve_config_selection({str(project)!r})\n"
+                    "try:\n    require_static_config_folder(selection)\n    folder_confirmed = True\n"
+                    "except ConfigResolutionError:\n    folder_confirmed = False\n"
+                    "try:\n"
+                    f"    value, identity = import_config_selection({str(project)!r}, selection)\n"
+                    "    result = {'identity': identity, 'mask': callable(value.get('blur_area'))}\n"
+                    "except ConfigResolutionError as error:\n    result = {'error': str(error)}\n"
+                    "result['folder_confirmed'] = folder_confirmed\n",
+                    "result")
+                self.assertEqual(result['folder_confirmed'], change == 'unrelated')
+                if change in ('window', 'folder'):
+                    self.assertIn('wrapper_changed_static_config', result['error'])
+                else:
+                    self.assertEqual(result['identity'], 'parent_config.settings')
+                    self.assertEqual(result['mask'], change == 'mask')
 
     def test_direct_module_reexports_follow_final_binding_without_child_fallback(self):
         for wrapper, relative_import in (("app/config.py", "from .settings import config\n"),
@@ -403,7 +512,7 @@ class ConfigAstBindingsTest(unittest.TestCase):
                 self.assertEqual(Path(result["config_path"]), selected)
                 code, tasks = self.cli(project, "parse_config_tasks.py")
                 self.assertEqual(code, 0, tasks)
-                self.assertEqual(tasks["config_module"], prefix.replace('/', '.') + ".settings")
+                self.assertEqual(tasks["config_module"], prefix.replace('/', '.'))
                 self.assertEqual(detect_config_folder(project, config_path=selected), "game-data")
 
     def test_default_config_candidates_use_python_same_module_package_priority(self):
@@ -567,6 +676,9 @@ modules['ok.util.config'].Config = type('Config', (), {})
 modules['task_visibility'].install_all_registered_tasks = lambda locale: None
 class OK:
     def __init__(self, config):
+        if switch in ('wrapper', 'wrapper_module'):
+            assert config['blur_area'](10, 10) == [(0, 0, 1, 1)]
+            assert callable(config['screenshot_processor'])
         tasks = [getattr(importlib.import_module(module), name)() for module, name in config['onetime_tasks']]
         saved = json.loads(Path(config['config_folder'], 'saved.json').read_text(encoding='utf-8'))
         for task in tasks:
@@ -585,6 +697,9 @@ def change_entrypoint():
     elif switch == 'source':
         path = Path(project, 'app', 'old_settings.py')
         path.write_text(path.read_text(encoding='utf-8').replace("'old-data'", "'new-data'"), encoding='utf-8')
+    elif switch == 'wrapper_source':
+        path = Path(project, 'app', 'wrapper.py')
+        path.write_text(path.read_text(encoding='utf-8').replace('version A', 'version B'), encoding='utf-8')
     else:
         Path(project, 'main.py').write_text('from app.new_settings import config\\n', encoding='utf-8')
 if switch == 'sandbox':
@@ -594,7 +709,7 @@ if switch == 'sandbox':
             super().__init__(*args, **kwargs)
             change_entrypoint()
     tempfile.TemporaryDirectory = SwitchAtSandboxCreation
-elif switch in ('copy', 'source', 'deleted_default'):
+elif switch in ('copy', 'source', 'deleted_default', 'wrapper_source'):
     original_copy = shutil.copytree
     def switch_after_copy(*args, **kwargs):
         result = original_copy(*args, **kwargs)
@@ -609,7 +724,8 @@ elif switch == 'cached_source':
 sys.argv = [script, project]
 runpy.run_path(script, run_name='__main__')
 '''
-        for switch in ('old', 'new', 'sandbox', 'copy', 'source', 'deleted_default', 'cached_source', 'framework', 'stale_bytecode'):
+        for switch in ('old', 'new', 'sandbox', 'copy', 'source', 'deleted_default', 'cached_source', 'framework',
+                       'stale_bytecode', 'wrapper', 'wrapper_module', 'wrapper_folder', 'wrapper_source'):
             with self.subTest(switch=switch), make_tmp_tempdir("schema-actual-module") as tmp:
                 project = Path(tmp)
                 selected = 'new' if switch == 'new' else 'old'
@@ -621,6 +737,15 @@ runpy.run_path(script, run_name='__main__')
                     "old-data/saved.json": '{"delay": 11}', "new-data/saved.json": '{"delay": 22}',
                     "old-data/account_scoped_overrides.json": '{"account_registry": {"a": {}}}',
                     "new-data/account_scoped_overrides.json": '{"account_registry": {"a": {}, "b": {}}}'})
+                if switch.startswith('wrapper'):
+                    prefix = ('import app.old_settings as config\n' if switch == 'wrapper_module'
+                              else 'from .old_settings import config\n')
+                    statement = "c['config_folder'] = 'new-data'" if switch == 'wrapper_folder' else (
+                        "c['blur_area'] = lambda w, h: [(0, 0, 1, 1)]\n"
+                        "    c['screenshot_processor'] = lambda frame: frame")
+                    self.write(project, {'main.py': 'from app.wrapper import config\n',
+                        'app/wrapper.py': prefix + '# version A\ndef install(c):\n    ' + statement + '\n'
+                        + ('install(config.config)\n' if switch == 'wrapper_module' else 'install(config)\n')})
                 if switch == 'deleted_default':
                     (project / 'main.py').unlink()
                     (project / 'app/old_settings.py').rename(project / 'config.py')
@@ -641,7 +766,8 @@ runpy.run_path(script, run_name='__main__')
                                             str(project), switch],
                                            capture_output=True, text=True, encoding="utf-8", timeout=15)
                 result = json.loads(completed.stdout.strip().splitlines()[-1])
-                if switch in ('sandbox', 'copy', 'source', 'deleted_default', 'cached_source', 'framework'):
+                if switch in ('sandbox', 'copy', 'source', 'deleted_default', 'cached_source', 'framework',
+                              'wrapper_folder', 'wrapper_source'):
                     self.assertEqual(completed.returncode, 1, result)
                     self.assertEqual(result.get('error_code'), 'CONFIG_RESOLUTION_FAILED')
                     self.assertNotIn('schemas', result)
@@ -649,7 +775,11 @@ runpy.run_path(script, run_name='__main__')
                     continue
                 self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
                 expected = 'new' if switch == 'stale_bytecode' else selected
-                self.assertEqual(result.get("config_module"), f"app.{selected}_settings")
+                identity = 'app.wrapper' if switch.startswith('wrapper') else f"app.{selected}_settings"
+                self.assertEqual(result.get("config_module"), identity)
+                code, tasks = self.cli(project, 'parse_config_tasks.py')
+                self.assertEqual(code, 0, tasks)
+                self.assertEqual(tasks['config_module'], identity)
                 self.assertEqual(set(result["schemas"]), {f"app.{expected}_task::Task"})
                 field = result["schemas"][f"app.{expected}_task::Task"]["fields"][0]
                 self.assertEqual(field["default"], 2 if expected == 'new' else 1)

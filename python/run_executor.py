@@ -96,7 +96,10 @@ sys.stdout.reconfigure(encoding="utf-8")
 sys.stderr.reconfigure(encoding="utf-8")
 
 import project_store  # noqa: E402 — 必须在 sys.path 调整之后
-from project_runtime import RUN_DIR_ENV, detect_config_folder, resolve_run_dir  # noqa: E402
+from project_runtime import (RUN_DIR_ENV, detect_config_folder, import_config_selection,
+                             read_config_selection_sources, require_static_config_folder, resolve_run_dir,
+                             select_runtime_config_module)  # noqa: E402
+from probe_window_config import ConfigResolutionError  # noqa: E402
 from executor_runtime import copy_config_containers, start_framework_runtime  # noqa: E402
 from executor_input import iter_command_lines  # noqa: E402
 
@@ -181,7 +184,34 @@ def copy_account_file_once(source: str, target: str) -> None:
         os.unlink(temporary)
 
 
-def apply_config_sandbox(config: dict) -> str:
+class _DeferredConfigSeeds:
+    """Publish wrapper baselines only after its runtime contract is confirmed."""
+
+    def __init__(self):
+        self.sources = []
+
+    @property
+    def pending(self):
+        return self.sources is not None
+
+    def defer(self, source):
+        if not self.pending:
+            return False
+        if source not in self.sources:
+            self.sources.append(source)
+        return True
+
+    def require_confirmed(self):
+        if self.pending:
+            raise ConfigResolutionError("wrapper_config_path_requires_runtime_confirmation")
+
+    def confirm(self):
+        sources, self.sources = self.sources, None
+        for source in sources or ():
+            apply_config_sandbox({"config_folder": source})
+
+
+def apply_config_sandbox(config: dict, *, deferred_seeds=None) -> str:
     """把 ok 框架的配置读写改道到沙箱目录，避免污染目标项目的 configs/。
 
     main() 在导入项目之前调用：项目模块也可能创建 Config，任务在 `OK()` 内部
@@ -235,6 +265,9 @@ def apply_config_sandbox(config: dict) -> str:
     # 截图目录必须一起改道：ok 启动时会清空它（会真的删文件）。
     config["screenshots_folder"] = screenshots_folder
 
+    if deferred_seeds is not None and deferred_seeds.defer(source_configs):
+        return run_dir
+
     if os.path.isdir(source_configs):
         try:
             account_file = "account_scoped_overrides.json"
@@ -273,7 +306,7 @@ def apply_config_sandbox(config: dict) -> str:
 # 账号存储（account_scoped_overrides.json）同样进沙箱：插件编辑不落项目文件，
 # 与「项目 GUI 与插件独立」的语义一致（代价：GUI 写的账号数据执行器侧不可见，
 # 以执行器/插件侧为准）。
-def install_config_path_patch(source_folder="configs"):
+def install_config_path_patch(source_folder="configs", *, deferred_seeds=None):
     """把 get_relative_path("configs", ...) 的相对调用改道到沙箱 configs。
 
     必须在 import 项目 config 之前安装（store 模块在导入期就用该函数固定路径）。
@@ -311,7 +344,7 @@ def install_config_path_patch(source_folder="configs"):
             if contains(sandbox_real, resolved) or any(contains(root, resolved) for root in seeded):
                 return
             # Copy once before Config captures its filename or verifies defaults.
-            apply_config_sandbox({"config_folder": path})
+            apply_config_sandbox({"config_folder": path}, deferred_seeds=deferred_seeds)
             seeded.add(resolved)
             if resolved not in sources:
                 sources.insert(0, resolved)
@@ -321,12 +354,18 @@ def install_config_path_patch(source_folder="configs"):
         if path is None:
             return path
         resolved = os.path.normcase(os.path.realpath(path))
+        if deferred_seeds is not None and contains(sandbox_real, resolved):
+            deferred_seeds.require_confirmed()
         for source in sources:
             if contains(source, resolved):
+                if deferred_seeds is not None:
+                    deferred_seeds.require_confirmed()
                 return os.path.normpath(os.path.join(sandbox_configs, os.path.relpath(resolved, source)))
         return path
 
     def sandboxed_config_path(folder, *files):
+        if deferred_seeds is not None:
+            deferred_seeds.require_confirmed()
         add_source_folder(folder)
         return sandboxed_get_relative_path(folder, *files)
 
@@ -1104,9 +1143,18 @@ def main() -> None:
 
         # Seed resolvable paths and redirect before importing project modules,
         # including Config/store instances created during config imports.
-        source_folder = detect_config_folder(project_dir, args.config_module)
+        selection = select_runtime_config_module(project_dir, args.config_module)
+        config_sources = read_config_selection_sources(project_dir, selection)
+        source_folder = detect_config_folder(project_dir, config_path=selection.source_path)
+        deferred_seeds = None
+        try:
+            require_static_config_folder(selection)
+        except ConfigResolutionError:
+            # A nontransparent wrapper can change its folder only at runtime.
+            # Do not seed its provisional static folder or read a stale baseline.
+            deferred_seeds = _DeferredConfigSeeds()
         sandbox_config = {"config_folder": source_folder}
-        apply_config_sandbox(sandbox_config)
+        apply_config_sandbox(sandbox_config, deferred_seeds=deferred_seeds)
 
         project_config = load_project_config(project_dir)
         declared_before = startup_hooks(project_config, "beforeConfigImport")
@@ -1115,13 +1163,18 @@ def main() -> None:
             "import config 之前",
         )
         # Environment preparation must precede the first framework import.
-        add_config_source = install_config_path_patch(source_folder)
+        add_config_source = install_config_path_patch(source_folder, deferred_seeds=deferred_seeds)
         install_override_patch()
         install_trigger_persistence_patch()
         install_override_save_patch()
 
-        config_module = importlib.import_module(args.config_module)
-        config = copy_config_containers(config_module.config)
+        runtime_config, runtime_module = import_config_selection(project_dir, selection, config_sources)
+        if (select_runtime_config_module(project_dir, args.config_module) != selection
+                or runtime_module != args.config_module):
+            raise ConfigResolutionError("config_changed_during_executor_startup")
+        if deferred_seeds is not None:
+            deferred_seeds.confirm()
+        config = copy_config_containers(runtime_config)
         # Already-opened Config instances have seeded their folders. Do not
         # overwrite their sandbox writes when reconciling the imported value.
         add_config_source(str(config.get("config_folder") or "configs"))

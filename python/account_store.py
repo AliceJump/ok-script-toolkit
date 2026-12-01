@@ -26,7 +26,8 @@ import shutil
 import sys
 import tempfile
 
-from project_runtime import RUN_DIR_ENV, detect_config_folder, load_account_store_module
+from project_runtime import RUN_DIR_ENV, detect_config_folder, load_account_store_module, require_static_config_folder
+from probe_window_config import _resolve_config_selection
 
 sys.stdout.reconfigure(encoding="utf-8")
 sys.stderr.reconfigure(encoding="utf-8")
@@ -36,7 +37,9 @@ ACCOUNT_FILE = "account_scoped_overrides.json"
 
 def initialize_sandbox_account_file(project_dir: str, run_dir: str) -> None:
     """首次编辑时导入项目账号文件，不覆盖已有沙箱文件。"""
-    source_folder = detect_config_folder(project_dir)
+    selection = _resolve_config_selection(project_dir)
+    require_static_config_folder(selection)
+    source_folder = detect_config_folder(project_dir, config_path=selection.source_path if selection else None)
     source_configs = (
         source_folder if os.path.isabs(source_folder)
         else os.path.join(project_dir, source_folder)
@@ -141,7 +144,10 @@ def main() -> None:
             payload = {"cleared": True}
         print(json.dumps({"ok": True, **payload}, ensure_ascii=False))
     except Exception as e:  # noqa: BLE001 — 错误回传给宿主展示
-        print(json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"}, ensure_ascii=False))
+        payload = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        if getattr(e, "error_code", None):
+            payload["error_code"] = e.error_code
+        print(json.dumps(payload, ensure_ascii=False))
         sys.exit(1)
 
 

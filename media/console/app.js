@@ -19,6 +19,9 @@
     if (['tasks', 'schemas', 'taskConfigs', 'globalGroups'].includes(message.type)) {
       state.configSource = message.configSource;
     }
+    if (message.type === 'tasks' || message.type === 'schemas') {
+      state.configIdentity = message.configIdentity;
+    }
     switch (message.type) {
       case 'tasks':
         state.schemas = message.schemas || state.schemas;

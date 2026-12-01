@@ -146,15 +146,17 @@ def main():
             devices_folder = os.path.join(project_dir, "configs")
     else:
         # 在把项目放进 sys.path 前导入工具自身的解析器。
-        from project_runtime import detect_config_folder
+        from project_runtime import detect_config_folder, require_static_config_folder
         from probe_window_config import (
             _config_path_to_module,
             _extract_config_dict_keys,
-            _resolve_config_path,
+            _resolve_config_selection,
         )
 
-        config_path = _resolve_config_path(project_dir)
-        config_module = _config_path_to_module(project_dir, config_path)
+        selection = _resolve_config_selection(project_dir)
+        require_static_config_folder(selection)
+        config_path = selection.source_path if selection else None
+        config_module = _config_path_to_module(project_dir, selection.runtime_path) if selection else None
         config_folder = detect_config_folder(project_dir, config_module, config_path=config_path)
         devices_folder = config_folder if os.path.isabs(config_folder) else os.path.join(project_dir, config_folder)
 

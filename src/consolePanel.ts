@@ -731,6 +731,7 @@ export class ConsoleViewProvider implements vscode.WebviewViewProvider {
     const editable = this.isCurrentSnapshotStore();
     return view.webview.postMessage({
       type, configSource: editable ? this.configSourceId : '', tasks: this.publishedTasks(), schemas: editable ? this.schemas : {},
+      configIdentity: editable ? JSON.stringify([this.currentProjectDir, this.configModule]) : null,
       globalGroups: editable ? this.globalGroups : [], globalSnapshots: editable ? this.globalSnapshots : {},
       multiAccount: editable ? this.multiAccount : { available: false },
     });

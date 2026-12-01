@@ -914,10 +914,10 @@ async function review0aRegressions() {
     assert.equal(replies().at(-1).ok, false);
   });
 
-  for (const transition of ['module', 'project']) {
+  for (const transition of ['module', 'project', 'store path']) {
     await check(`every account write retains its card source after a ${transition} switch`, async f => {
-      const accountSchema = module => ({ ...schemaFor(module), multiAccount: {
-        available: true, hasStoreModule: true, storePath: 'same-account-store-path',
+      const accountSchema = (module, storePath = 'same-account-store-path') => ({ ...schemaFor(module), multiAccount: {
+        available: true, hasStoreModule: true, storePath,
         enabledTasks: { [taskKey]: { storageName: 'Once', keys: ['retries'] },
           Global: { global: true, storageName: 'Global', keys: ['retries'] } },
       } });
@@ -952,7 +952,9 @@ async function review0aRegressions() {
         oldList.querySelector('textarea').value = 'account-A unsaved list';
         oldMap.querySelector('textarea').value = 'account-A unsaved map';
         if (transition === 'project') f.state.projectDir = f.projects[1];
-        await f.refresh(astSuccess('second.settings'), accountSchema('second.settings'));
+        const nextModule = transition === 'store path' ? 'first.settings' : 'second.settings';
+        const nextPath = transition === 'store path' ? 'other-account-store-path' : 'same-account-store-path';
+        await f.refresh(astSuccess(nextModule), accountSchema(nextModule, nextPath));
         assert.equal(document.querySelector('#accountList textarea'), null,
           'a new source must wait for its own store instead of rebuilding old store data with a new token');
         f.state.deliver({ type: 'accountStore', configSource: sourceA,
@@ -1006,6 +1008,70 @@ async function review0aRegressions() {
         assert.deepEqual(writes().map(item => item.args[2]),
           ['set_override', 'clear_override', 'set_override', 'clear_override', 'set_list', 'set_map']);
         assert(writes().every(item => item.options.cwd === f.state.projectDir));
+      } finally { f.state.deliver = undefined; ui.dom.window.close(); }
+    });
+  }
+
+  for (const cacheMode of ['cached schema', 'missing schema cache', 'temporarily unresolved source']) {
+    await check(`same-source task refresh preserves account drafts with ${cacheMode} and renews write authority`, async f => {
+      const schema = { ...schemaFor('working.settings'), multiAccount: {
+        available: true, hasStoreModule: true, storePath: 'same-account-store-path',
+        enabledTasks: { [taskKey]: { storageName: 'Once', keys: ['retries'] } },
+      } };
+      const completeRead = () => {
+        const process = f.state.spawned.filter(item => item.args[2] === 'get').at(-1);
+        process.child.stdout.emit('data', Buffer.from(JSON.stringify({ ok: true, account_list_text: 'account-A',
+          registry: { account_1: { username: 'account-A' } }, accounts: { account_1: {} },
+          map_contents: { account_1: 'persisted map' },
+        })));
+        process.child.emit('close', 0);
+      };
+      await f.refresh(astSuccess('working.settings'), schema);
+      completeRead();
+      const sourceA = currentTask(f, taskKey).configSource;
+      const ui = mountWebview(f);
+      const document = ui.dom.window.document;
+      try {
+        const list = document.querySelector('[data-account-list-editor]');
+        const map = document.querySelector('[data-account-map-editor]');
+        list.value = 'account-A\nunsaved account';
+        map.value = 'unsaved map content';
+        const oldListSave = list.closest('.gconfig-card').querySelector('.btn-mini');
+        const oldMapSave = map.closest('.gconfig-card').querySelector('.btn-mini');
+        if (cacheMode === 'missing schema cache') {
+          fs.unlinkSync(path.join(f.workspace, '.vscode/ok-script-toolkit-schema.json'));
+        } else if (cacheMode === 'temporarily unresolved source') {
+          await f.refresh(ordinaryError);
+          assert.equal(document.querySelector('[data-account-list-editor]'), null);
+        }
+        await f.refresh(astSuccess('working.settings'), schema);
+        const sourceB = currentTask(f, taskKey).configSource;
+        assert.notEqual(sourceB, sourceA, 'the refresh must still revoke the previous write token');
+        assert.equal(document.querySelector('[data-account-list-editor]'), null,
+          'renewing write authority must not re-label the previous account store response');
+        f.state.deliver({ type: 'accountStore', configSource: sourceA,
+          data: { accountListText: 'stale account', registry: {}, accounts: {}, mapContents: {} } });
+        assert.equal(document.querySelector('[data-account-list-editor]'), null,
+          'a late response with the previous token remains unusable even for the same identity');
+        oldListSave.click();
+        oldMapSave.click();
+        await Promise.all(ui.requests);
+        assert.equal(f.state.spawned.filter(item => item.args[2] !== 'get').length, 0,
+          'the retained old controls cannot write after an otherwise identical refresh');
+        completeRead();
+        const refreshedList = document.querySelector('[data-account-list-editor]');
+        const refreshedMap = document.querySelector('[data-account-map-editor]');
+        assert.equal(refreshedList.value, 'account-A\nunsaved account', 'same-identity refresh retains the account list draft');
+        assert.equal(refreshedMap.value, 'unsaved map content', 'same-identity refresh retains the map draft');
+        refreshedList.closest('.gconfig-card').querySelector('.btn-mini').click();
+        refreshedMap.closest('.gconfig-card').querySelector('.btn-mini').click();
+        await Promise.all(ui.requests);
+        const writes = f.state.spawned.filter(item => item.args[2] !== 'get');
+        assert.deepEqual(writes.map(item => item.args[2]), ['set_list', 'set_map']);
+        assert.equal(JSON.parse(writes[0].args.at(-1)), 'account-A\nunsaved account');
+        assert.equal(JSON.parse(writes[1].args.at(-1)), 'unsaved map content');
+        assert(ui.sent.slice(-2).every(message => message.configSource === sourceB),
+          'the preserved drafts are submitted only by newly published controls');
       } finally { f.state.deliver = undefined; ui.dom.window.close(); }
     });
   }
