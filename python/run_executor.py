@@ -96,7 +96,8 @@ sys.stdout.reconfigure(encoding="utf-8")
 sys.stderr.reconfigure(encoding="utf-8")
 
 import project_store  # noqa: E402 — 必须在 sys.path 调整之后
-from project_runtime import (RUN_DIR_ENV, detect_config_folder, import_config_selection,
+from project_runtime import RUN_DIR_ENV  # noqa: E402
+from project_runtime import (detect_config_folder, import_config_selection,
                              read_config_selection_sources, require_static_config_folder, resolve_run_dir,
                              select_runtime_config_module)  # noqa: E402
 from probe_window_config import ConfigResolutionError  # noqa: E402
