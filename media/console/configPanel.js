@@ -90,13 +90,14 @@
     const config = { ...saved, params: { ...(saved.params || {}) } };
 
     // 修改即保存：字段变更直接落盘，无需点击保存按钮；状态同步到本地缓存供重渲染使用
-    let showSaved = () => {};
     const persist = () => {
-      state.taskConfigs[taskKey(task)] = config;
-      post({ type: 'saveConfig', task, config });
-      showSaved();
+      const requestId = ++state.configWriteSequence;
+      panel.dataset.saveRequestId = String(requestId);
+      panel.querySelector('.config-saved').hidden = true;
+      if (task.configSource === state.configSource) state.taskConfigs[taskKey(task)] = config;
+      post({ type: 'saveConfig', task, config, configSource: task.configSource, requestId });
     };
-    showSaved = buildRuntimeFields(panel, config, persist);
+    panel.showSaved = buildRuntimeFields(panel, config, persist);
 
     if (schema?.broken) {
       const broken = document.createElement('div');
@@ -358,5 +359,12 @@
     applyVisibility();
   }
 
-  globalThis.TaskLauncherConfigPanel = { buildConfigPanel };
+  function confirmSaved(message) {
+    if (message.ok !== true || message.configSource !== state.configSource) return;
+    for (const panel of document.querySelectorAll('.config-panel[data-save-request-id]')) {
+      if (panel.dataset.saveRequestId === String(message.requestId)) panel.showSaved?.();
+    }
+  }
+
+  globalThis.TaskLauncherConfigPanel = { buildConfigPanel, confirmSaved };
 })();

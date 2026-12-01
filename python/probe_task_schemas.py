@@ -10,6 +10,7 @@
 """
 import ast
 import importlib
+import importlib.machinery
 import importlib.util
 import json
 import os
@@ -718,18 +719,62 @@ def force_headless(cfg):
     return cfg
 
 
-def _import_project_config(project_dir, *, config_path=None):
+def _import_project_config(project_dir, *, config_path=None, config_source=None):
     if config_path is None:
         config_path = _resolve_config_path(project_dir)
     module_name = _config_path_to_module(project_dir, config_path)
     if not module_name:
         raise ConfigResolutionError("missing_config_module")
-    module = importlib.import_module(module_name)
-    imported_path = getattr(module, "__file__", None)
-    if (not imported_path
-            or os.path.normcase(os.path.realpath(imported_path)) != os.path.normcase(os.path.realpath(config_path))):
-        raise ConfigResolutionError(f"{module_name}: imported_config_source_mismatch")
-    return module.config, module_name
+    selected = os.path.normcase(os.path.realpath(config_path))
+    if config_source is None:
+        with open(config_path, "rb") as stream:
+            config_source = stream.read()
+
+    class CheckedSourceLoader(importlib.machinery.SourceFileLoader):
+        used = False
+
+        def get_code(self, fullname):
+            # Timestamp/size-valid bytecode may still describe older source.
+            self.used = True
+            return self.source_to_code(config_source, self.path)
+
+    loader = CheckedSourceLoader(module_name, os.fspath(config_path))
+
+    class CheckedConfigFinder:
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname != module_name:
+                return None
+            spec = importlib.machinery.PathFinder.find_spec(fullname, path)
+            if (spec is None or not spec.origin
+                    or os.path.normcase(os.path.realpath(spec.origin)) != selected):
+                raise ConfigResolutionError(f"{module_name}: imported_config_source_mismatch")
+            spec.loader = loader
+            return spec
+
+    previous = sys.modules.get(module_name)
+    if previous is not None:
+        previous_path = getattr(previous, "__file__", None)
+        if not previous_path or os.path.normcase(os.path.realpath(previous_path)) != selected:
+            raise ConfigResolutionError(f"{module_name}: imported_config_source_mismatch")
+        sys.modules.pop(module_name)
+    finder = CheckedConfigFinder()
+    sys.meta_path.insert(0, finder)
+    try:
+        # Normal imports initialize parents and preserve relative imports. The
+        # exact selected module also uses this loader if a parent imports it first.
+        module = importlib.import_module(module_name)
+        imported_path = getattr(module, "__file__", None)
+        if (not loader.used or not imported_path
+                or os.path.normcase(os.path.realpath(imported_path)) != selected):
+            raise ConfigResolutionError(f"{module_name}: unverified_config_source")
+        return module.config, module_name
+    except BaseException:
+        sys.modules.pop(module_name, None)
+        if previous is not None:
+            sys.modules[module_name] = previous
+        raise
+    finally:
+        sys.meta_path.remove(finder)
 
 
 def main():
@@ -798,7 +843,8 @@ def main():
     Config.config_folder = temp_config_folder
 
     ensure_selection_unchanged()
-    config, config_module_name = _import_project_config(project_dir, config_path=config_path)
+    config, config_module_name = _import_project_config(project_dir, config_path=config_path,
+                                                       config_source=config_source)
     ensure_selection_unchanged()
 
     from ok import OK

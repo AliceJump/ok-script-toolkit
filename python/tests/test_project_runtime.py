@@ -28,6 +28,7 @@ def write(path, contents):
 
 with make_tmp_tempdir("ok-project-runtime") as root:
     write(os.path.join(root, "src", "config.py"), "config = {'config_folder': 'settings-data'}\n")
+    write(os.path.join(root, "config.py"), "from missing.settings import config\n")
     assert detect_config_folder(root) == "settings-data"
 
     custom = os.path.join(root, "src", "tasks", "custom", "account_scope_store.py")
@@ -43,6 +44,37 @@ with make_tmp_tempdir("ok-project-runtime") as root:
 with make_tmp_tempdir("ok-project-runtime") as root:
     write(os.path.join(root, "config.py"), "config = {'config_folder': 'root-data'}\n")
     assert detect_config_folder(root) == "root-data"
+
+for module in ("src.config", "config"):
+    with make_tmp_tempdir("ok-account-config-reexport") as root:
+        package = os.path.join(root, *module.split("."))
+        write(os.path.join(package, "__init__.py"), "from .settings import config\n")
+        write(os.path.join(package, "settings.py"), "config = {'config_folder': 'game-data'}\n")
+        contents = '{"account_registry": {"main": {"enabled": true}}}'
+        write(os.path.join(root, "game-data", account_store.ACCOUNT_FILE), contents)
+        assert detect_config_folder(root) == "game-data"
+        assert detect_config_folder(root, module) == "game-data"
+        sandbox = os.path.join(root, "sandbox")
+        account_store.initialize_sandbox_account_file(root, sandbox)
+        with open(os.path.join(sandbox, "configs", account_store.ACCOUNT_FILE), encoding="utf-8") as stream:
+            assert stream.read() == contents
+
+with make_tmp_tempdir("ok-account-selected-config") as root:
+    write(os.path.join(root, "src", "config", "__init__.py"), "from .settings import config\n")
+    write(os.path.join(root, "src", "config", "settings.py"), "config = {'config_folder': 'src-data'}\n")
+    write(os.path.join(root, "config.py"), (
+        "config = {'config_folder': 'root-data'}\n"
+        "raise RuntimeError('account discovery must not execute the project')\n"
+    ))
+    selected_accounts = '{"account_registry": {"selected": {}}}'
+    write(os.path.join(root, "root-data", account_store.ACCOUNT_FILE), selected_accounts)
+    write(os.path.join(root, "src-data", account_store.ACCOUNT_FILE), '{"account_registry": {"wrong": {}}}')
+    assert detect_config_folder(root) == "root-data"
+    assert detect_config_folder(root, "src.config") == "src-data"
+    sandbox = os.path.join(root, "sandbox")
+    account_store.initialize_sandbox_account_file(root, sandbox)
+    with open(os.path.join(sandbox, "configs", account_store.ACCOUNT_FILE), encoding="utf-8") as stream:
+        assert stream.read() == selected_accounts
 
 with make_tmp_tempdir("ok-project-runtime") as root:
     write(os.path.join(root, "src", "config.py"), "config = {'config_folder': 'wrong-folder'}\n")

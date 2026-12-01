@@ -8,6 +8,7 @@ const { makeTmpDir } = require('./test-tmp');
 const projectDir = makeTmpDir('game-connect-contract');
 const out = path.resolve(__dirname, '../out');
 let selectedProjectDir = projectDir;
+const pythonByProject = new Map();
 const vscode = {
   workspace: { workspaceFolders: [{ uri: { fsPath: projectDir } }] },
   Disposable: class { constructor(dispose) { this.dispose = dispose; } },
@@ -41,7 +42,9 @@ const { GameConnectService } = load('toolboxConnect', {
   './localization': { tr: (text, values = {}) => text.replace(/\{(\w+)\}/g, (_, key) => String(values[key])) },
   './toolboxState': state,
   './consolePanel': {
-    resolveProjectContext: () => ({ projectDir: selectedProjectDir, pythonPath: 'python' }),
+    resolveProjectContext: (targetProjectDir = selectedProjectDir) => ({
+      projectDir: targetProjectDir, pythonPath: pythonByProject.get(targetProjectDir) || 'python',
+    }),
     pythonScript: (_extension, name) => name,
     parseJsonFromStdout: stdout => JSON.parse(stdout.trim().split('\n').at(-1)),
     runPython: async (_python, args, cwd) => {
@@ -151,6 +154,8 @@ const connection = devicesFolder => ({ ok: true, hwnd: 101, pid: 2, title: 'Game
   state.notifyExecutorRunning(true, projectDir);
   assert(overlaySpawns.at(-1).child.killed, 'the executor takes exclusive ownership of the overlay');
   const anotherProject = path.join(projectDir, 'other-overlay-project');
+  pythonByProject.set(projectDir, path.join(projectDir, '.venv', 'Scripts', 'python.exe'));
+  pythonByProject.set(anotherProject, path.join(anotherProject, '.venv', 'Scripts', 'python.exe'));
   selectedProjectDir = anotherProject;
   state.saveToolboxStateChecked(anotherProject, { overlay: true, game: null });
   overlayConnection.setOverlay(true);
@@ -158,10 +163,76 @@ const connection = devicesFolder => ({ ok: true, hwnd: 101, pid: 2, title: 'Game
   state.notifyExecutorRunning(false, projectDir);
   assert.strictEqual(overlaySpawns.length, beforeOverlay + 2, 'executor exit restores the overlay for its confirmed root');
   assert.deepStrictEqual(overlaySpawns.at(-1).args, ['overlay_host.py', projectDir]);
+  assert.strictEqual(overlaySpawns.at(-1).python, pythonByProject.get(projectDir),
+    'restoring A after selecting B must use A\'s interpreter');
   selectedProjectDir = projectDir;
   overlayConnection.setOverlay(false);
   await overlayConnection.disconnect();
   overlayConnection.dispose();
+
+  // An enabled overlay must start from Python's confirmed connection even
+  // when the host store fails, without replacing the persistence diagnostic.
+  state.saveToolboxStateChecked(projectDir, { game: null, overlay: true });
+  const alreadyEnabled = new GameConnectService({});
+  const persistenceStatuses = [];
+  alreadyEnabled.attachUi(text => persistenceStatuses.push(text), () => {});
+  const beforeEnabledConnect = overlaySpawns.length;
+  fs.renameSync = (...args) => {
+    if (String(args[1]).endsWith('ok-script-toolkit-toolbox.json')) throw new Error('simulated toolbox write failure');
+    return originalRename(...args);
+  };
+  try { await alreadyEnabled.connect(); } finally { fs.renameSync = originalRename; }
+  assert.strictEqual(overlaySpawns.length, beforeEnabledConnect + 1,
+    'a failed IDE save cannot skip the already enabled overlay');
+  assert.strictEqual(alreadyEnabled.getStateForProject(projectDir).game.devicesFolder, unsavedFolder);
+  assert(persistenceStatuses.at(-1).includes('simulated toolbox write failure'));
+  overlaySpawns.at(-1).child.stdout.emit('data', Buffer.from('OK_TOOLKIT_OVERLAY_HOST_READY'));
+  assert(persistenceStatuses.at(-1).includes('simulated toolbox write failure'),
+    'overlay readiness must retain the failed-save diagnostic');
+  alreadyEnabled.dispose();
+
+  // Buffered READY output from the replaced A host cannot overwrite the
+  // current B connection's persistence failure.
+  const replacedHost = new GameConnectService({});
+  const replacedStatuses = [];
+  replacedHost.attachUi(text => replacedStatuses.push(text), () => {});
+  run = async () => response(connection(confirmed));
+  await replacedHost.connect();
+  const oldHost = overlaySpawns.at(-1).child;
+  selectedProjectDir = anotherProject;
+  fs.renameSync = (...args) => {
+    if (String(args[1]).endsWith('ok-script-toolkit-toolbox.json')) throw new Error('B toolbox write failure');
+    return originalRename(...args);
+  };
+  try { await replacedHost.connect(); } finally { fs.renameSync = originalRename; }
+  assert(oldHost.killed, 'the previous project host was stopped');
+  assert(replacedStatuses.at(-1).includes('B toolbox write failure'));
+  oldHost.stdout.emit('data', Buffer.from('OK_TOOLKIT_OVERLAY_HOST_READY'));
+  assert(replacedStatuses.at(-1).includes('B toolbox write failure'),
+    'the replaced host cannot publish status into the new project');
+  replacedHost.dispose();
+  selectedProjectDir = projectDir;
+
+  // Failed Python connections and executor-owned overlays must never spawn
+  // another overlay just because the preference is enabled.
+  const failedConnection = new GameConnectService({});
+  run = async () => response({ ok: false, error: 'no matching game' });
+  const beforeFailedConnection = overlaySpawns.length;
+  await failedConnection.connect();
+  assert.strictEqual(overlaySpawns.length, beforeFailedConnection);
+  failedConnection.dispose();
+  const executorOwned = new GameConnectService({});
+  state.notifyExecutorRunning(true, projectDir);
+  run = async () => response(connection(confirmed));
+  fs.renameSync = (...args) => {
+    if (String(args[1]).endsWith('ok-script-toolkit-toolbox.json')) throw new Error('simulated toolbox write failure');
+    return originalRename(...args);
+  };
+  try { await executorOwned.connect(); } finally { fs.renameSync = originalRename; }
+  assert.strictEqual(overlaySpawns.length, beforeFailedConnection,
+    'the running executor retains exclusive overlay ownership');
+  executorOwned.dispose();
+  state.notifyExecutorRunning(false, projectDir);
 
   const persistedOverlay = new GameConnectService({});
   state.saveToolboxStateChecked(projectDir, { overlay: false,

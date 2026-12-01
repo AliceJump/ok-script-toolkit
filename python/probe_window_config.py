@@ -381,6 +381,8 @@ def _resolve_config_path(project_dir):
             # same-name package before its .py module, just as Python imports do.
             source = _resolve_module_source(project_dir, module)
             if source:
+                if isinstance(_module_binding(_parse_source(source), "config"), _ImportedBinding):
+                    return _resolve_imported_config(project_dir, module, allow_submodule=False)
                 return source
             raise ConfigResolutionError(f"{module}: missing_config_module")
     return None
@@ -513,7 +515,7 @@ def _extract_sub_dict(config_dict, name, allowed_keys, regex_constants=None):
         value = _static_dict_item(section, key)
         if value is _STATIC_MISSING:
             continue
-        result[key] = (_window_filter_value(value, key) if name == "windows" and key in ("exe", "hwnd_class")
+        result[key] = (_window_filter_value(value, key) if name == "windows" and key in ("exe", "hwnd_class", "top_hwnd_class")
                        else _extract_value(value))
     if name == "windows":
         # Missing/disabled and unresolved are different: dropping an unknown

@@ -125,7 +125,8 @@
   }
 
   function buildGlobalCard(group, expanded) {
-    const fakeTask = { module: GLOBAL_MODULE, className: group.name, displayName: group.displayName || group.name };
+    const fakeTask = { module: GLOBAL_MODULE, className: group.name, displayName: group.displayName || group.name,
+      configSource: state.configSource };
     const fakeSchema = { fields: group.fields || [], configGroups: {}, groupLabels: {}, groupSelector: '' };
 
     const card = document.createElement('section');
@@ -176,11 +177,13 @@
     const sync = document.createElement('button');
     sync.className = 'btn-mini';
     sync.textContent = `⇄ ${t('syncDefaultBtn')}`;
-    sync.addEventListener('click', () => post({ type: 'syncDefault', target: 'global', name: group.name }));
+    sync.addEventListener('click', () => post({ type: 'syncDefault', target: 'global', name: group.name,
+      configSource: fakeTask.configSource }));
     const reset = document.createElement('button');
     reset.className = 'btn-mini';
     reset.textContent = `⟲ ${t('resetDefaultBtn')}`;
-    reset.addEventListener('click', () => post({ type: 'resetDefault', target: 'global', name: group.name }));
+    reset.addEventListener('click', () => post({ type: 'resetDefault', target: 'global', name: group.name,
+      configSource: fakeTask.configSource }));
     actions.append(sync, reset);
     head.appendChild(actions);
 
@@ -206,6 +209,7 @@
   let accountListDraft = null;
   let selectedMapAccount = '';
   let accountStorePath = '';
+  let accountConfigSource;
   const mapDrafts = new Map();
 
   function recordMapDraft(store, username, text) {
@@ -247,7 +251,9 @@
   function renderMultiAccount(info, store, storeError) {
     const host = $('accountList');
     const nextStorePath = info?.storePath || '';
-    if (accountStorePath && nextStorePath && accountStorePath !== nextStorePath) {
+    if (accountConfigSource !== state.configSource
+      || (accountStorePath && nextStorePath && accountStorePath !== nextStorePath)) {
+      accountSelection = { account: '', target: '' };
       accountListDraft = null;
       selectedMapAccount = '';
       mapDrafts.clear();
@@ -255,6 +261,7 @@
     } else if (host) {
       captureAccountDrafts(host, state.accountStore);
     }
+    accountConfigSource = state.configSource;
     if (nextStorePath) accountStorePath = nextStorePath;
     state.multiAccount = info || { available: false };
     state.accountStore = store || null;
@@ -298,6 +305,7 @@
   }
 
   function buildAccountListCard(info, store) {
+    const configSource = state.configSource;
     const card = document.createElement('section');
     card.className = 'gconfig-card';
     const head = document.createElement('header');
@@ -319,7 +327,7 @@
     textarea.value = accountListDraft === null ? persisted : accountListDraft;
     textarea.style.width = '100%';
     save.addEventListener('click', () => {
-      post({ type: 'saveAccountList', text: textarea.value });
+      post({ type: 'saveAccountList', text: textarea.value, configSource });
       textarea.disabled = true;
       setTimeout(() => { textarea.disabled = false; }, 600);
     });
@@ -418,6 +426,7 @@
   }
 
   function buildAccountOverrideCard(info, store) {
+    const configSource = state.configSource;
     const card = document.createElement('section');
     card.className = 'gconfig-card';
     const head = document.createElement('header');
@@ -543,13 +552,15 @@
     const formHost = document.createElement('div');
     formHost.className = 'account-override-form';
     const rebuildForm = () => {
+      if (configSource !== state.configSource) return;
+      const account = accountSelection.account;
       const target = accountSelection.target || '';
       if (target.startsWith('global:')) {
         // 全局配置组的按账号覆盖（如滑索/键位）：fields 来自 probe 的 globalConfigGroups
         const groupName = target.slice('global:'.length);
         const group = (state.globalGroups || []).find(g => g.name === groupName);
-        const override = accountOverrideFor(store, accountSelection.account, groupName, group?.fields);
-        const fakeTask = { module: `__account__::${accountSelection.account}`, className: groupName };
+        const override = accountOverrideFor(store, account, groupName, group?.fields);
+        const fakeTask = { module: `__account__::${account}`, className: groupName, configSource };
         const fakeKey = taskKey(fakeTask);
         state.taskConfigs[fakeKey] = { params: { ...override } };
         const fakeSchema = {
@@ -570,7 +581,7 @@
         clearGBtn.className = 'btn-mini';
         clearGBtn.textContent = t('clearOverrideBtn');
         clearGBtn.addEventListener('click', () => {
-          post({ type: 'clearAccountOverride', account: accountSelection.account, taskName: groupName });
+          post({ type: 'clearAccountOverride', account, taskName: groupName, configSource });
         });
         clearG.appendChild(clearGBtn);
         formHost.appendChild(clearG);
@@ -583,10 +594,10 @@
         : (taskKeySel.split('::')[1] || '');
       const allowedKeys = new Set(taskInfo ? taskInfo.keys : []);
       const override = accountOverrideFor(
-        store, accountSelection.account, taskClassName, state.schemas[taskKeySel]?.fields,
+        store, account, taskClassName, state.schemas[taskKeySel]?.fields,
       );
       const schema = state.schemas[taskKeySel];
-      const fakeTask = { module: `__account__::${accountSelection.account}`, className: taskClassName };
+      const fakeTask = { module: `__account__::${account}`, className: taskClassName, configSource };
       const fakeKey = taskKey(fakeTask);
       state.taskConfigs[fakeKey] = { params: { ...override } };
       const fakeSchema = {
@@ -610,16 +621,18 @@
       clearBtn.className = 'btn-mini';
       clearBtn.textContent = t('clearOverrideBtn');
       clearBtn.addEventListener('click', () => {
-        post({ type: 'clearAccountOverride', account: accountSelection.account, taskName: taskClassName });
+        post({ type: 'clearAccountOverride', account, taskName: taskClassName, configSource });
       });
       clear.appendChild(clearBtn);
       formHost.appendChild(clear);
     };
     accountSelect.addEventListener('change', () => {
+      if (configSource !== state.configSource) return;
       accountSelection.account = accountSelect.value;
       rebuildForm();
     });
     targetSelect.addEventListener('change', () => {
+      if (configSource !== state.configSource) return;
       accountSelection.target = targetSelect.value;
       rebuildForm();
     });
@@ -831,6 +844,7 @@
 
   /** 每账号的地图 content（滑索/地图数据文本）：独立编辑卡 */
   function buildMapCard(info, store) {
+    const configSource = state.configSource;
     const card = document.createElement('section');
     card.className = 'gconfig-card';
     const head = document.createElement('header');
@@ -872,6 +886,7 @@
     if (accounts.includes(selectedMapAccount)) accountSelect.value = selectedMapAccount;
     let displayedAccount = '';
     const loadContent = () => {
+      if (configSource !== state.configSource) return;
       if (displayedAccount) recordMapDraft(store, displayedAccount, textarea.value);
       displayedAccount = accountSelect.value;
       selectedMapAccount = displayedAccount;
@@ -880,7 +895,7 @@
     loadContent();
     accountSelect.addEventListener('change', loadContent);
     save.addEventListener('click', () => {
-      post({ type: 'saveAccountMap', account: accountSelect.value, content: textarea.value });
+      post({ type: 'saveAccountMap', account: accountSelect.value, content: textarea.value, configSource });
       textarea.disabled = true;
       setTimeout(() => { textarea.disabled = false; }, 600);
     });

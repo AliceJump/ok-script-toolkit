@@ -12,9 +12,13 @@ import os
 import sys
 
 from probe_window_config import (
+    _ImportedBinding,
     _find_config_dict,
+    _module_binding,
     _module_statements,
     _parse_source,
+    _resolve_config_path,
+    _resolve_imported_config,
     _resolve_module_source,
     _static_dict_item,
     _written_names,
@@ -56,9 +60,13 @@ def detect_config_folder(project_dir, config_module=None, *, config_path=None):
     """
     if config_path is not None:
         candidates = (os.fspath(config_path),)
+    elif not config_module:
+        candidates = (_resolve_config_path(project_dir),)
     else:
-        modules = (config_module,) if config_module else ("src.config", "config")
-        candidates = [_resolve_module_source(project_dir, module) for module in modules]
+        source = _resolve_module_source(project_dir, config_module)
+        if source and isinstance(_module_binding(_parse_source(source), "config"), _ImportedBinding):
+            source = _resolve_imported_config(project_dir, config_module, allow_submodule=False)
+        candidates = (source,)
     for candidate in candidates:
         if candidate is None or (config_path is None and not os.path.isfile(candidate)):
             continue

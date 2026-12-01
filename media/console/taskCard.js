@@ -114,15 +114,16 @@
   }
 
   /** 卡片头部的快照操作：同步 default（并集扩张）/ 恢复默认（出厂值，孤儿键保留） */
-  function buildSnapshotButtons(key) {
+  function buildSnapshotButtons(task) {
+    const key = taskKey(task);
     const schema = state.schemas[key];
     if (!schema || schema.broken || !schema.fields?.length) return [];
     const sync = createButton('task-card__snap', '⇄', () => {
-      post({ type: 'syncDefault', target: 'task', name: key });
+      post({ type: 'syncDefault', target: 'task', name: key, configSource: task.configSource });
     });
     sync.title = t('syncDefaultBtn');
     const reset = createButton('task-card__snap', '⟲', () => {
-      post({ type: 'resetDefault', target: 'task', name: key });
+      post({ type: 'resetDefault', target: 'task', name: key, configSource: task.configSource });
     });
     reset.title = t('resetDefaultBtn');
     return [sync, reset];
@@ -497,7 +498,7 @@
     actions.className = 'task-card__actions';
     if (!task.disableOnly) {
       actions.appendChild(buildConfigButton(task));
-      for (const button of buildSnapshotButtons(key)) actions.appendChild(button);
+      for (const button of buildSnapshotButtons(task)) actions.appendChild(button);
     }
     if (kind === 'trigger') actions.appendChild(buildTriggerToggle(task));
     else if (!task.disableOnly) actions.appendChild(buildLaunchButton(task));

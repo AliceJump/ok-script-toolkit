@@ -75,11 +75,11 @@ export class GameConnectService implements vscode.Disposable {
 
   /** 当前工具箱状态（游戏连接 + 浮层开关），供宿主推送给 webview */
   currentState(): ToolboxState {
-    return this.stateForProject(this.currentProjectDir());
+    return this.getStateForProject(this.currentProjectDir());
   }
 
   /** Python-confirmed connections stay authoritative until IDE persistence catches up. */
-  private stateForProject(projectDir: string): ToolboxState {
+  getStateForProject(projectDir: string): ToolboxState {
     const state = loadToolboxState(projectDir);
     const confirmed = this.unpersistedConnections.get(projectDir);
     return confirmed ? { ...state, game: confirmed } : state;
@@ -133,13 +133,19 @@ export class GameConnectService implements vscode.Disposable {
             ? parsed.devices_folder : undefined,
         };
         this.unpersistedConnections.set(projectDir, game);
-        saveToolboxStateChecked(projectDir, { game });
-        this.unpersistedConnections.delete(projectDir);
-        this.reportStatus('');
+        let persistenceError: Error | undefined;
+        try {
+          saveToolboxStateChecked(projectDir, { game });
+          this.unpersistedConnections.delete(projectDir);
+        } catch (error) {
+          persistenceError = error instanceof Error ? error : new Error(String(error));
+        }
         // 调试浮层开启时拉起常驻宿主：无需启动任务即可 Alt+右键框选取坐标
-        if (loadToolboxState(projectDir).overlay) {
+        if (this.getStateForProject(projectDir).overlay) {
           this.startOverlayHost(projectDir);
         }
+        if (persistenceError) throw persistenceError;
+        this.reportStatus('');
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e);
         this.reportStatus(tr('Failed to connect game window: {error}', {
@@ -176,7 +182,7 @@ export class GameConnectService implements vscode.Disposable {
       try {
         // Read after earlier Connect operations have completed, so a queued
         // Disconnect receives the store location they actually committed.
-        const game = this.stateForProject(projectDir).game;
+        const game = this.getStateForProject(projectDir).game;
         const devicesFolder = game?.devicesFolder;
         const args = [pythonScript(this.extensionUri, 'connect_game.py'), projectDir, '--disconnect'];
         if (typeof devicesFolder === 'string' && devicesFolder.trim()) args.push('--devices-folder', devicesFolder);
@@ -218,7 +224,7 @@ export class GameConnectService implements vscode.Disposable {
     }
     const dir = projectDir || this.currentProjectDir();
     if (!dir) return;
-    const state = this.stateForProject(dir);
+    const state = this.getStateForProject(dir);
     if (state.overlay && state.game) {
       this.startOverlayHost(dir);
     }
@@ -236,7 +242,7 @@ export class GameConnectService implements vscode.Disposable {
     if (this.overlayHost && this.overlayHostProjectDir === projectDir && !this.overlayHost.killed) return;
     this.stopOverlayHost();
 
-    const { pythonPath } = resolveProjectContext();
+    const { pythonPath } = resolveProjectContext(projectDir);
     if (!pythonPath) return;
     if (!this.overlayHostChannel) {
       this.overlayHostChannel = vscode.window.createOutputChannel(tr('ok-script Overlay Host'));
@@ -250,7 +256,7 @@ export class GameConnectService implements vscode.Disposable {
     child.stdout?.on('data', (d: Buffer) => {
       const text = d.toString('utf8');
       this.overlayHostChannel?.append(text);
-      if (text.includes('OK_TOOLKIT_OVERLAY_HOST_READY')) {
+      if (this.overlayHost === child && text.includes('OK_TOOLKIT_OVERLAY_HOST_READY') && !this.unpersistedConnections.has(projectDir)) {
         this.reportStatus(tr('Overlay host ready: Alt+Right-click two corners in the game to copy box coordinates.'));
       }
     });
@@ -296,7 +302,7 @@ export class GameConnectService implements vscode.Disposable {
     saveToolboxState(projectDir, { overlay: enabled });
     this.overlayForwarder?.(enabled);
     // 常驻宿主跟随开关：开着且已连接游戏时保持，关闭即停
-    if (enabled && this.stateForProject(projectDir).game) {
+    if (enabled && this.getStateForProject(projectDir).game) {
       this.startOverlayHost(projectDir);
     } else if (!enabled) {
       this.stopOverlayHost();

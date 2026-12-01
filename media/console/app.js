@@ -16,6 +16,9 @@
   }
 
   function handleMessage(message) {
+    if (['tasks', 'schemas', 'taskConfigs', 'globalGroups'].includes(message.type)) {
+      state.configSource = message.configSource;
+    }
     switch (message.type) {
       case 'tasks':
         state.schemas = message.schemas || state.schemas;
@@ -51,6 +54,7 @@
         Console.renderConfig(state.globalGroups, state.globalSnapshots, state.expandedGlobalGroups);
         break;
       case 'snapshotUpdated':
+        if (message.configSource !== state.configSource) break;
         if (message.target === 'task') {
           state.taskConfigs[message.name] = {
             ...(state.taskConfigs[message.name] || {}),
@@ -64,8 +68,12 @@
           Console.renderConfig(state.globalGroups, state.globalSnapshots, state.expandedGlobalGroups || []);
         }
         break;
+      case 'configSaved':
+        globalThis.TaskLauncherConfigPanel.confirmSaved(message);
+        break;
       // 多账户存储数据（account_store.py get 的结果）：账号分段编辑器数据源
       case 'accountStore':
+        if (message.configSource !== state.configSource) break;
         Console.renderMultiAccount(state.multiAccount, message.data || null, message.error || '');
         break;
       // 多账户存储只读概要（账号分段）

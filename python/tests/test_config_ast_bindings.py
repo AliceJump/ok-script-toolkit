@@ -4,6 +4,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import py_compile
 import subprocess
 import sys
 import unittest
@@ -356,8 +357,8 @@ class ConfigAstBindingsTest(unittest.TestCase):
                         probe._extract_config_dict_keys(str(project / "config.py"))
 
     def test_final_static_window_filters_restore_after_unknown_writes(self):
-        for final in ("'exe': ['current.exe'], 'hwnd_class': 'CurrentClass'",
-                      "'exe': None, 'hwnd_class': None"):
+        for final in ("'exe': ['current.exe'], 'hwnd_class': 'CurrentClass', 'top_hwnd_class': 'CurrentHost'",
+                      "'exe': None, 'hwnd_class': None, 'top_hwnd_class': None"):
             with self.subTest(final=final), make_tmp_tempdir("config-restored-window-filter") as tmp:
                 project = Path(tmp)
                 self.write(project, {"config.py": "overrides = {'exe': ['wrong.exe'], 'hwnd_class': 'WrongClass'}\n"
@@ -367,8 +368,43 @@ class ConfigAstBindingsTest(unittest.TestCase):
                 code, result = self.cli(project)
                 self.assertEqual(code, 0, result)
                 self.assertTrue(result["title_resolved"])
-                for key in ("exe", "hwnd_class", "title"):
+                for key in ("exe", "hwnd_class", "top_hwnd_class", "title"):
                     self.assertEqual(result[key], actual[key])
+
+    def test_unknown_top_window_class_cannot_be_dropped_from_known_primary_filters(self):
+        for declaration in ("**extra", "'top_hwnd_class': top_class", "key: top_class"):
+            with self.subTest(declaration=declaration), make_tmp_tempdir("config-top-class-filter") as tmp:
+                project = Path(tmp)
+                self.write(project, {"config.py": "top_class = 'GameHost'\nkey = 'top_hwnd_class'\n"
+                    "extra = {key: top_class}\nconfig = {'windows': {" + declaration
+                    + ", 'exe': ['game.exe'], 'hwnd_class': 'GameClass', 'title': 'Game'}}\n"})
+                actual = self.actual(project, "import config", "config.config['windows']['top_hwnd_class']")
+                self.assertEqual(actual, "GameHost")
+                for script in ("probe_window_config.py", "connect_game.py"):
+                    code, result = self.cli(project, script)
+                    self.assertEqual(code, 1, result)
+                    self.assertEqual(result.get("error_code"), "CONFIG_RESOLUTION_FAILED", result)
+
+    def test_default_config_packages_follow_their_final_reexport(self):
+        for prefix in ("src/config", "config"):
+            with self.subTest(prefix=prefix), make_tmp_tempdir("config-default-reexport") as tmp:
+                project = Path(tmp)
+                self.write(project, {"src/__init__.py": "",
+                    prefix + "/__init__.py": "from .settings import config\n",
+                    prefix + "/settings.py": "config = {'config_folder': 'game-data', "
+                    "'windows': {'title': 'Game'}, 'onetime_tasks': [('tasks.demo', 'Demo')]}\n"})
+                # The same-name .py must not displace the selected regular package.
+                self.write(project, {prefix + ".py": "config = {'windows': {'title': 'Wrong'}}\n"})
+                selected = project / prefix / "settings.py"
+                actual = self.actual(project, f"import {prefix.replace('/', '.')} as selected", "selected.config")
+                code, result = self.cli(project)
+                self.assertEqual(code, 0, result)
+                self.assertEqual(result.get("title"), actual["windows"]["title"])
+                self.assertEqual(Path(result["config_path"]), selected)
+                code, tasks = self.cli(project, "parse_config_tasks.py")
+                self.assertEqual(code, 0, tasks)
+                self.assertEqual(tasks["config_module"], prefix.replace('/', '.') + ".settings")
+                self.assertEqual(detect_config_folder(project, config_path=selected), "game-data")
 
     def test_default_config_candidates_use_python_same_module_package_priority(self):
         cases = (
@@ -573,7 +609,7 @@ elif switch == 'cached_source':
 sys.argv = [script, project]
 runpy.run_path(script, run_name='__main__')
 '''
-        for switch in ('old', 'new', 'sandbox', 'copy', 'source', 'deleted_default', 'cached_source', 'framework'):
+        for switch in ('old', 'new', 'sandbox', 'copy', 'source', 'deleted_default', 'cached_source', 'framework', 'stale_bytecode'):
             with self.subTest(switch=switch), make_tmp_tempdir("schema-actual-module") as tmp:
                 project = Path(tmp)
                 selected = 'new' if switch == 'new' else 'old'
@@ -588,6 +624,19 @@ runpy.run_path(script, run_name='__main__')
                 if switch == 'deleted_default':
                     (project / 'main.py').unlink()
                     (project / 'app/old_settings.py').rename(project / 'config.py')
+                if switch == 'stale_bytecode':
+                    source = project / 'app/old_settings.py'
+                    source.write_text('from .helper import marker\n' + source.read_text(encoding='utf-8'), encoding='utf-8')
+                    self.write(project, {'app/helper.py': 'marker = True\n',
+                                         'app/__init__.py': 'from .old_settings import config\n'})
+                    py_compile.compile(str(source), doraise=True)
+                    stamp = source.stat()
+                    source.write_text(source.read_text(encoding='utf-8').replace('old-data', 'new-data')
+                                      .replace('app.old_task', 'app.new_task'), encoding='utf-8')
+                    os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                    self.assertEqual(source.stat().st_size, stamp.st_size)
+                    self.assertEqual(self.actual(project, 'import app.old_settings as selected',
+                                                 "selected.config['config_folder']"), 'old-data')
                 completed = subprocess.run([sys.executable, "-c", bootstrap, str(ROOT / "probe_task_schemas.py"),
                                             str(project), switch],
                                            capture_output=True, text=True, encoding="utf-8", timeout=15)
@@ -599,8 +648,8 @@ runpy.run_path(script, run_name='__main__')
                     self.assertNotIn('config_module', result)
                     continue
                 self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-                expected = selected
-                self.assertEqual(result.get("config_module"), f"app.{expected}_settings")
+                expected = 'new' if switch == 'stale_bytecode' else selected
+                self.assertEqual(result.get("config_module"), f"app.{selected}_settings")
                 self.assertEqual(set(result["schemas"]), {f"app.{expected}_task::Task"})
                 field = result["schemas"][f"app.{expected}_task::Task"]["fields"][0]
                 self.assertEqual(field["default"], 2 if expected == 'new' else 1)
