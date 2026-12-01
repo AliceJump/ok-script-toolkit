@@ -1141,7 +1141,9 @@ test('final validation prepares publication before the callback and rechecks onl
     let captured = false;
     let probes = 0;
     let sourceChecks = 0;
+    let imageChecks = 0;
     const sourceFile = fs.realpathSync(f.sourceJson);
+    const sourceImage = fs.realpathSync(path.join(f.source, 'screen.png'));
     fs.linkSync = (from, to) => {
       if (path.basename(to).startsWith('restore-probe-')) { assert.equal(approved, false); probes++; }
       return link(from, to);
@@ -1149,6 +1151,7 @@ test('final validation prepares publication before the callback and rechecks onl
     fs.openSync = (file, flags, ...args) => {
       if (approved && !captured && isReadFlag(flags)) {
         if (file === sourceFile) sourceChecks++;
+        else if (file === sourceImage) imageChecks++;
         else assert.fail(`published file read after final validation before capture: ${file}`);
       }
       return open(file, flags, ...args);
@@ -1166,6 +1169,7 @@ test('final validation prepares publication before the callback and rechecks onl
     } finally { fs.linkSync = link; fs.openSync = open; fs.renameSync = rename; }
     assert(approved && captured);
     assert(sourceChecks > 0, 'the source revision is rechecked after the final callback');
+    assert(imageChecks > 0, 'the rendered source image is rechecked after the final callback');
   });
 });
 

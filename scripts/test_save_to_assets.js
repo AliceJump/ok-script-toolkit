@@ -339,6 +339,72 @@ async function test_splitRejectsSourceChangesBeforeCommit() {
   } finally { teardown(); }
 }
 
+async function test_imageOnlyChangesBeforeCommitPreservePublishedOutput() {
+  for (const format of ['packed', 'split']) {
+    setup();
+    try {
+      const fixture = nativeSourceFixture();
+      const data = new TemplateAssetData(tmpDir, undefined, renderTemplateFixture);
+      data.load();
+      await data.saveToAssets(targetDir, true, 'labels.py', undefined, undefined, undefined, format);
+      const before = savedFiles(targetDir), sourceCoco = fs.readFileSync(fixture.coco);
+      const enumFile = path.join(tmpDir, 'labels.py'), enumBytes = fs.readFileSync(enumFile);
+      const replacement = createPng(10, 10, 91, 22, 6);
+      await require('node:assert/strict').rejects(data.saveToAssets(targetDir, true, 'labels.py', undefined,
+        undefined, undefined, format, undefined, undefined,
+        async () => fs.writeFileSync(path.join(templateDir, 'source.png'), replacement)), /annotation source changed during export/);
+      const after = savedFiles(targetDir);
+      assert(after.size === before.size, format + ': image replacement leaves no extra output or staging');
+      for (const [name, bytes] of before) assert(after.get(name)?.equals(bytes), format + ': preserve published ' + name);
+      assert(fs.readFileSync(enumFile).equals(enumBytes), format + ': preserve the previous enum');
+      assert(fs.readFileSync(fixture.coco).equals(sourceCoco), format + ': source COCO was never changed');
+      assert(fs.readFileSync(path.join(templateDir, 'source.png')).equals(replacement), format + ': keep the new source pixels');
+    } finally { teardown(); }
+  }
+}
+
+async function test_projectSwitchWithSharedCocoKeepsOriginalExport() {
+  for (const format of ['packed', 'split']) {
+    setup();
+    try {
+      const fixture = nativeSourceFixture();
+      const otherProject = path.join(tmpDir, 'other-project');
+      const otherSource = path.join(otherProject, 'ok_templates');
+      fs.mkdirSync(otherSource, { recursive: true });
+      try { fs.symlinkSync(fixture.coco, path.join(otherSource, 'coco_annotations.json')); }
+      catch (error) {
+        if (['EPERM', 'EACCES', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'].includes(error.code)) {
+          console.log('[SKIP] shared-COCO project switch: file symlinks are unavailable');
+          return;
+        }
+        throw error;
+      }
+      const otherImage = createPng(10, 10, 91, 22, 6);
+      fs.writeFileSync(path.join(otherSource, 'source.png'), otherImage);
+      const sourceCoco = fs.readFileSync(fixture.coco);
+      let rendered;
+      const data = new TemplateAssetData(tmpDir, undefined, async request => {
+        await renderTemplateFixture(request);
+        rendered = savedFiles(request.outputDirectory);
+      });
+      data.load();
+      await data.saveToAssets(targetDir, false, undefined, undefined, undefined, undefined, format,
+        undefined, undefined, async () => {
+          data.setRoot(otherProject);
+          data.load();
+          data.data.images.push({ id: 9, file_name: '9.png', width: 10, height: 10 });
+        });
+      const published = savedFiles(format === 'split' ? path.join(targetDir, 'templates') : targetDir);
+      assert(published.size === rendered.size, format + ': publish the complete original native result');
+      for (const [name, bytes] of rendered) assert(published.get(name)?.equals(bytes), format + ': keep the original project pixels in ' + name);
+      assert(data.data.images.some(image => image.id === 9), format + ': retain the other project memory edit');
+      assert(fs.readFileSync(fixture.coco).equals(sourceCoco), format + ': preserve the shared COCO');
+      assert(fs.readFileSync(path.join(templateDir, 'source.png')).equals(fixture.image), format + ': preserve original source pixels');
+      assert(fs.readFileSync(path.join(otherSource, 'source.png')).equals(otherImage), format + ': preserve other source pixels');
+    } finally { teardown(); }
+  }
+}
+
 async function test_nativeStagingOwnsPublishedBytesAndPreservesSource() {
   setup();
   try {
@@ -930,6 +996,8 @@ const tests = [
   test_packedProtectsSourcesRegisteredDuringExport,
   test_sourceDirectoryAliasesStayBoundWithSharedCoco,
   test_splitRejectsSourceChangesBeforeCommit,
+  test_imageOnlyChangesBeforeCommitPreservePublishedOutput,
+  test_projectSwitchWithSharedCocoKeepsOriginalExport,
   test_nativeStagingOwnsPublishedBytesAndPreservesSource,
   test_nativeFailureKeepsPublishedOutput,
   test_enumOverwriteKeepsQuotes,

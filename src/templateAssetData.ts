@@ -13,7 +13,7 @@ import { authoringReadErrors, captureAuthoring, removeImageBoxes, restoreAuthori
 import { capturePointAuthoring, removeImagePoints, restorePointAuthoring } from './pointResourceStore';
 import { CocoAnnotationData, CocoData, filenameKey, parseCocoData } from './cocoAnnotationData';
 import { AUTHORING_FILE_NAME, parseBoxCoco } from './boxResourcePure';
-import { exportSplitTemplates, readTemplateSourceImage, SplitTemplateExportCancelledError } from './splitTemplateExport';
+import { exportSplitTemplates, readTemplateSourceImage, requireTemplateSourceHashes, SplitTemplateExportCancelledError } from './splitTemplateExport';
 import { TemplateExportFormat } from './splitTemplateFormat';
 import { FrameworkTemplateExportCancelledError, FrameworkTemplateRenderer, renderFrameworkTemplates } from './frameworkTemplateExport';
 import { enumRevisionChanged, readTemplateFileRevision, readTemplateFileSnapshot, requireEnumRevision, requireTemplateFileMetadata, requireTemplateFileRevision, TemplateFileRevision } from './templateFileRevision';
@@ -195,6 +195,7 @@ export class TemplateAssetData extends CocoAnnotationData {
       // Switching the shared editor to another project must not rebind this export.
       // In-memory edits matter only while it still edits the frozen authoring source.
       if (resolveTemplatePhysicalPath(this.cocoPath) === physicalSourceCoco
+        && resolveTemplatePhysicalPath(this.templateFolder) === sourceDirectory
         && (this.revision !== sourceRevision || JSON.stringify(this.exportSnapshot()) !== sourceState)) throw sourceChanged();
       requireTemplateFileRevision(physicalSourceCoco, sourceDisk.revision, sourceChanged);
     };
@@ -365,6 +366,7 @@ export class TemplateAssetData extends CocoAnnotationData {
     await beforeCommit?.();
     // Keep source validation and publication in the same synchronous continuation.
     requireSourceUnchanged();
+    requireTemplateSourceHashes(sourceData, sourceDirectory, sourceHashes);
     if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
     if (resolveTemplatePhysicalPath(targetFolder) !== physicalTargetFolder || resolveTemplatePhysicalPath(requestedImagesDir) !== physicalImages) {
       throw new Error(tr('Template publishing options changed. Review the selected resources and publish again.'));

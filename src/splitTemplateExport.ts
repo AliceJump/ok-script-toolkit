@@ -81,6 +81,30 @@ export function readTemplateSourceImage(source: string, resolved: string, expect
   } finally { fs.closeSync(descriptor); }
 }
 
+/** Publishing must still match the image bytes accepted by the native renderer. */
+export function requireTemplateSourceHashes(data: CocoData, directory: string, hashes: Record<string, string>): void {
+  try {
+    const root = physicalPath(directory);
+    const used = new Set(data.annotations.map(annotation => annotation.image_id));
+    const checked = new Map<string, string>();
+    for (const image of data.images) {
+      if (!used.has(image.id)) continue;
+      const source = path.resolve(directory, image.file_name.replace(/\\/g, '/'));
+      let digest = checked.get(source);
+      if (digest === undefined) {
+        const resolved = physicalPath(source);
+        const version = fs.lstatSync(resolved, { bigint: true });
+        if (!within(directory, source) || !version.isFile()) throw new Error();
+        digest = createHash('sha256').update(readTemplateSourceImage(source, resolved, version, directory, root)).digest('hex');
+        checked.set(source, digest);
+      }
+      if (digest !== hashes[String(image.id)]) throw new Error();
+    }
+  } catch {
+    throw new Error(tr('The annotation source changed during export. Reload it and try again.'));
+  }
+}
+
 /** Stage every crop and the optional enum before replacing any existing published file. */
 export async function exportSplitTemplates(options: SplitTemplateExportOptions): Promise<void> {
   const { data, sourceDirectory, projectRoot, renderTemplates = renderFrameworkTemplates, targetDirectory: requestedDirectory, enumFile: requestedEnum, expectedEnumRevision, writeEnum, onProgress, isCancelled, beforeCommit, validateSource } = options;
@@ -283,6 +307,7 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
     cancelled();
     // An async validation wrapper would leave another microtask gap before capture.
     validateSource?.();
+    requireTemplateSourceHashes(data, sourceDirectory, sourceHashes);
     if (physicalPath(requestedDirectory) !== targetDirectory) throw outputChanged();
     if (requestedEnum && physicalPath(requestedEnum) !== enumFile) throw enumRevisionChanged(requestedEnum);
     // Only short checks remain before capture; each captured backup is then fully hashed.
