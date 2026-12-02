@@ -189,6 +189,36 @@ test('identical duplicate names are deduplicated while conflicting position, dim
   assert.deepEqual(snapshot(f.target), before);
 }));
 
+test('Split validation creates no temporary PNGs and duplicate comparisons ignore alpha and box source pixels', () => fixture(async f => {
+  const { PNG } = require('pngjs');
+  const other = pixels();
+  for (let alpha = 3; alpha < other.rgba.length; alpha += 4) other.rgba[alpha] = 37;
+  const otherFile = path.join(f.source, 'other.png');
+  const writeOther = () => fs.writeFileSync(otherFile, PNG.sync.write({ width: other.width, height: other.height, data: other.rgba }));
+  writeOther();
+  f.data.images.push({ ...f.data.images[0], id: 2, file_name: 'other.png' });
+  f.data.annotations.push({ ...f.data.annotations[0], id: 3, image_id: 2 });
+  f.data.annotations.push({ ...f.data.annotations[1], id: 4, image_id: 2 });
+  // box_ templates are white regardless of pixels in the matching source rectangle.
+  other.rgba.fill(0, (8 * other.width + 15) * 4, (8 * other.width + 19) * 4);
+  writeOther();
+  let rendered = false;
+  await f.publish({ renderer: async request => {
+    const stage = path.dirname(request.outputDirectory);
+    assert.deepEqual(fs.readdirSync(stage), ['new'], 'validation must not encode or write temporary crops');
+    assert.deepEqual(fs.readdirSync(request.outputDirectory), [], 'only the native renderer creates output PNGs');
+    rendered = true;
+    await renderTemplateFixture(request);
+  } });
+  assert(rendered);
+  assert.equal(fs.readdirSync(f.target).length, 2);
+  const before = snapshot(f.target);
+  other.rgba[(4 * other.width + 2) * 4] ^= 1;
+  writeOther();
+  await assert.rejects(f.publish(), /Multiple different split templates/);
+  assert.deepEqual(snapshot(f.target), before, 'RGB conflicts still preserve the published output');
+}));
+
 test('Unicode filename collisions use casefold instead of lowercase', () => fixture(async f => {
   f.data.categories[0].name = 'Straße';
   f.data.categories[1].name = 'STRASSE';
