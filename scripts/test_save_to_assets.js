@@ -1,19 +1,10 @@
 /**
- * 测试 saveToAssets() 的 bin-packing 逻辑
- *
- * 验证：
- * 1. 多个不重叠 bbox 能打包到同一张原尺寸 PNG
- * 2. 不同图片的重叠 bbox 会分到不同 PNG
- * 3. COCO bbox 坐标保持不变
- * 4. 无标注图片直接复制
- * 5. read_from_json 可按原 bbox 正确裁剪模板
- * 6. 不同尺寸图片不会混合打包
- *
- * 运行方式：node scripts/test_save_to_assets.js
+ * Host export staging, publication, enum, and source-authoring regression tests.
+ * Native packing/pixel/metadata assertions live in the Python framework oracle suite.
  */
-
 const fs = require('fs');
 const path = require('path');
+const { renderTemplateFixture } = require('./template-export-fixture');
 
 const { makeTmpDir } = require('./test-tmp');
 
@@ -143,403 +134,349 @@ function teardown() {
   if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
 }
 
-/* ========== 测试 1：不重叠 bbox 打包到同一张 PNG ========== */
-
-async function test_nonOverlappingBboxesPackToSamePage() {
-  setup();
-  try {
-    fs.writeFileSync(path.join(templateDir, '1.png'), createPng(100, 100, 128, 128, 128));
-
-    const cocoData = {
-      images: [{ id: 1, file_name: '1.png', width: 100, height: 100 }],
-      annotations: [
-        { id: 1, image_id: 1, category_id: 1, bbox: [10, 10, 20, 20], area: 400, iscrowd: 0 },
-        { id: 2, image_id: 1, category_id: 2, bbox: [50, 50, 30, 30], area: 900, iscrowd: 0 },
-      ],
-      categories: [
-        { id: 1, name: 'boss_a', supercategory: '' },
-        { id: 2, name: 'boss_b', supercategory: '' },
-      ],
-    };
-    fs.writeFileSync(path.join(templateDir, 'coco_annotations.json'), JSON.stringify(cocoData));
-
-    const data = new TemplateAssetData(tmpDir);
-    data.load();
-    await data.saveToAssets(targetDir);
-
-    const outCoco = JSON.parse(fs.readFileSync(path.join(targetDir, 'coco_annotations.json'), 'utf-8'));
-
-    assert(outCoco.images.length === 1,
-      `expected 1 packed image, got ${outCoco.images.length}`);
-
-    const packedImg = outCoco.images[0];
-    assert(packedImg.width === 100 && packedImg.height === 100,
-      `packed image should be 100x100, got ${packedImg.width}x${packedImg.height}`);
-
-    const annA = outCoco.annotations.find((a) => a.category_id === 1);
-    const annB = outCoco.annotations.find((a) => a.category_id === 2);
-    assert(annA && annB, 'annotations not found');
-    assert(annA.bbox[0] === 10 && annA.bbox[1] === 10 && annA.bbox[2] === 20 && annA.bbox[3] === 20,
-      `annA bbox should be [10,10,20,20], got [${annA.bbox}]`);
-    assert(annB.bbox[0] === 50 && annB.bbox[1] === 50 && annB.bbox[2] === 30 && annB.bbox[3] === 30,
-      `annB bbox should be [50,50,30,30], got [${annB.bbox}]`);
-    assert(annA.image_id === annB.image_id,
-      'both annotations should point to same packed image');
-
-    const packedPath = path.join(targetDir, packedImg.file_name);
-    assert(fs.existsSync(packedPath), 'packed PNG file should exist');
-    const packedBuf = fs.readFileSync(packedPath);
-    assert(packedBuf.readUInt32BE(16) === 100 && packedBuf.readUInt32BE(20) === 100,
-      'packed PNG dimensions should be 100x100');
-
-    console.log('[PASS] test_nonOverlappingBboxesPackToSamePage');
-  } finally {
-    teardown();
-  }
+function nativeSourceFixture() {
+  const image = createPng(10, 10, 17, 33, 65);
+  const source = {
+    images: [{ id: 3, file_name: 'source.png', width: 10, height: 10 }],
+    annotations: [{ id: 4, image_id: 3, category_id: 5, bbox: [1, 2, 3, 4], area: 12, iscrowd: 0 }],
+    categories: [{ id: 5, name: 'label', supercategory: '' }],
+  };
+  const coco = path.join(templateDir, 'coco_annotations.json');
+  fs.writeFileSync(path.join(templateDir, 'source.png'), image);
+  fs.writeFileSync(coco, JSON.stringify(source));
+  return { source, image, coco };
 }
 
-/* ========== 测试 2：不同图片的重叠 bbox 分到不同 PNG ========== */
-
-async function test_overlappingBboxesSplitToDifferentPages() {
-  setup();
-  try {
-    // 两张不同源图（同尺寸 100x100），bbox 区域重叠
-    fs.writeFileSync(path.join(templateDir, '1.png'), createPng(100, 100, 128, 128, 128));
-    fs.writeFileSync(path.join(templateDir, '2.png'), createPng(100, 100, 100, 200, 50));
-
-    const cocoData = {
-      images: [
-        { id: 1, file_name: '1.png', width: 100, height: 100 },
-        { id: 2, file_name: '2.png', width: 100, height: 100 },
-      ],
-      annotations: [
-        { id: 1, image_id: 1, category_id: 1, bbox: [10, 10, 40, 40], area: 1600, iscrowd: 0 },
-        { id: 2, image_id: 2, category_id: 2, bbox: [30, 30, 40, 40], area: 1600, iscrowd: 0 },
-      ],
-      categories: [
-        { id: 1, name: 'boss_a', supercategory: '' },
-        { id: 2, name: 'boss_b', supercategory: '' },
-      ],
-    };
-    fs.writeFileSync(path.join(templateDir, 'coco_annotations.json'), JSON.stringify(cocoData));
-
-    const data = new TemplateAssetData(tmpDir);
-    data.load();
-    await data.saveToAssets(targetDir);
-
-    const outCoco = JSON.parse(fs.readFileSync(path.join(targetDir, 'coco_annotations.json'), 'utf-8'));
-
-    assert(outCoco.images.length === 2,
-      `expected 2 packed images for overlapping cross-image bboxes, got ${outCoco.images.length}`);
-
-    for (const img of outCoco.images) {
-      assert(img.width === 100 && img.height === 100,
-        `packed image should be 100x100, got ${img.width}x${img.height}`);
+function savedFiles(directory) {
+  const result = new Map();
+  if (fs.existsSync(directory)) {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const file = path.join(directory, entry.name);
+      if (entry.isDirectory()) {
+        for (const [name, bytes] of savedFiles(file)) result.set(path.join(entry.name, name), bytes);
+      } else result.set(entry.name, fs.readFileSync(file));
     }
-
-    const annA = outCoco.annotations.find((a) => a.category_id === 1);
-    const annB = outCoco.annotations.find((a) => a.category_id === 2);
-    assert(annA && annB && annA.image_id !== annB.image_id,
-      'overlapping cross-image annotations should have different image_ids');
-    assert(annA.bbox[0] === 10 && annA.bbox[1] === 10 && annA.bbox[2] === 40 && annA.bbox[3] === 40,
-      `annA bbox should be [10,10,40,40], got [${annA.bbox}]`);
-    assert(annB.bbox[0] === 30 && annB.bbox[1] === 30 && annB.bbox[2] === 40 && annB.bbox[3] === 40,
-      `annB bbox should be [30,30,40,40], got [${annB.bbox}]`);
-
-    console.log('[PASS] test_overlappingBboxesSplitToDifferentPages');
-  } finally {
-    teardown();
   }
+  return result;
 }
 
-/* ========== 测试 3：COCO bbox 坐标保持不变 ========== */
-
-async function test_bboxCoordinatesUnchanged() {
+async function test_nativePackedRejectsNonPngPages() {
   setup();
   try {
-    fs.writeFileSync(path.join(templateDir, '1.png'), createPng(200, 150, 100, 200, 50));
-
-    const originalBboxes = [
-      [5, 8, 33, 42],
-      [100, 50, 60, 70],
-      [150, 100, 45, 48],
-    ];
-
-    const cocoData = {
-      images: [{ id: 1, file_name: '1.png', width: 200, height: 150 }],
-      annotations: originalBboxes.map((bbox, i) => ({
-        id: i + 1, image_id: 1, category_id: i + 1,
-        bbox, area: bbox[2] * bbox[3], iscrowd: 0,
-      })),
-      categories: originalBboxes.map((_, i) => ({
-        id: i + 1, name: `template_${i + 1}`, supercategory: '',
-      })),
-    };
-    fs.writeFileSync(path.join(templateDir, 'coco_annotations.json'), JSON.stringify(cocoData));
-
-    const data = new TemplateAssetData(tmpDir);
+    const fixture = nativeSourceFixture();
+    fs.mkdirSync(path.join(targetDir, 'images'));
+    fs.writeFileSync(path.join(targetDir, 'images', 'previous.png'), 'previous image');
+    fs.writeFileSync(path.join(targetDir, 'coco_annotations.json'), 'previous COCO');
+    const before = savedFiles(targetDir);
+    const jpeg = require('jpeg-js').encode({ width: 10, height: 10, data: Buffer.alloc(10 * 10 * 4, 255) }, 90).data;
+    assert(require('../out/imageDecode').decodeRgba(jpeg).width === 10, 'wrong-container fixture is a decodable matching-size JPEG');
+    const data = new TemplateAssetData(tmpDir, undefined, async request => {
+      await renderTemplateFixture(request);
+      fs.writeFileSync(path.join(request.outputDirectory, 'images', '3.png'), jpeg);
+    });
     data.load();
-    await data.saveToAssets(targetDir);
-
-    const outCoco = JSON.parse(fs.readFileSync(path.join(targetDir, 'coco_annotations.json'), 'utf-8'));
-
-    for (let i = 0; i < originalBboxes.length; i++) {
-      const orig = originalBboxes[i];
-      const outAnn = outCoco.annotations.find((a) => a.category_id === i + 1);
-      assert(outAnn, `annotation for category ${i + 1} not found`);
-      assert(
-        outAnn.bbox[0] === orig[0] && outAnn.bbox[1] === orig[1] &&
-        outAnn.bbox[2] === orig[2] && outAnn.bbox[3] === orig[3],
-        `bbox mismatch for category ${i + 1}: expected [${orig}], got [${outAnn.bbox}]`
-      );
-      assert(outAnn.area === orig[2] * orig[3],
-        `area mismatch for category ${i + 1}: expected ${orig[2] * orig[3]}, got ${outAnn.area}`);
-    }
-
-    console.log('[PASS] test_bboxCoordinatesUnchanged');
-  } finally {
-    teardown();
-  }
+    await require('node:assert/strict').rejects(data.saveToAssets(targetDir), /Packed template output is incomplete/);
+    const after = savedFiles(targetDir);
+    assert(after.size === before.size, 'invalid native container leaves no new public files');
+    for (const [name, bytes] of before) assert(after.get(name)?.equals(bytes), 'invalid native container preserves ' + name);
+    assert(fs.readFileSync(path.join(templateDir, 'source.png')).equals(fixture.image), 'invalid native container preserves the source');
+  } finally { teardown(); }
 }
 
-/* ========== 测试 4：无标注图片不放入 assets ========== */
-
-async function test_unannotatedImageExcluded() {
-  setup();
-  try {
-    // 使用非数字名避免与 bin-pack 输出的 1.png 冲突
-    fs.writeFileSync(path.join(templateDir, 'unannotated.png'), createPng(50, 50, 200, 100, 50));
-    fs.writeFileSync(path.join(templateDir, '2.png'), createPng(80, 80, 50, 100, 200));
-
-    const cocoData = {
-      images: [
-        { id: 1, file_name: 'unannotated.png', width: 50, height: 50 },
-        { id: 2, file_name: '2.png', width: 80, height: 80 },
-      ],
-      annotations: [
-        { id: 1, image_id: 2, category_id: 1, bbox: [10, 10, 30, 30], area: 900, iscrowd: 0 },
-      ],
-      categories: [{ id: 1, name: 'template_a', supercategory: '' }],
-    };
-    fs.writeFileSync(path.join(templateDir, 'coco_annotations.json'), JSON.stringify(cocoData));
-
-    const data = new TemplateAssetData(tmpDir);
-    data.load();
-    await data.saveToAssets(targetDir);
-
-    // 无标注的 unannotated.png 不应被复制
-    assert(!fs.existsSync(path.join(targetDir, 'images', 'unannotated.png')),
-      'unannotated image should NOT be copied to assets');
-
-    const outCoco = JSON.parse(fs.readFileSync(path.join(targetDir, 'coco_annotations.json'), 'utf-8'));
-
-    // COCO images 中不应包含无标注图片
-    const entry = outCoco.images.find((img) => img.file_name === 'unannotated.png');
-    assert(!entry, 'unannotated image should NOT appear in COCO images');
-
-    // 有标注的图片应被处理
-    assert(outCoco.images.length >= 1, 'should have at least 1 packed image for annotated source');
-    assert(outCoco.annotations.length === 1, 'should have 1 annotation');
-
-    console.log('[PASS] test_unannotatedImageExcluded');
-  } finally {
-    teardown();
-  }
-}
-
-/* ========== 测试 5：read_from_json 兼容性验证 ========== */
-
-async function test_readFromJsonCompatibility() {
-  setup();
-  try {
-    fs.writeFileSync(path.join(templateDir, '1.png'), createPng(100, 100, 128, 128, 128));
-
-    const cocoData = {
-      images: [{ id: 1, file_name: '1.png', width: 100, height: 100 }],
-      annotations: [
-        { id: 1, image_id: 1, category_id: 1, bbox: [10, 10, 20, 20], area: 400, iscrowd: 0 },
-        { id: 2, image_id: 1, category_id: 2, bbox: [60, 60, 30, 30], area: 900, iscrowd: 0 },
-      ],
-      categories: [
-        { id: 1, name: 'tmpl_a', supercategory: '' },
-        { id: 2, name: 'tmpl_b', supercategory: '' },
-      ],
-    };
-    fs.writeFileSync(path.join(templateDir, 'coco_annotations.json'), JSON.stringify(cocoData));
-
-    const data = new TemplateAssetData(tmpDir);
-    data.load();
-    await data.saveToAssets(targetDir);
-
-    const outCoco = JSON.parse(fs.readFileSync(path.join(targetDir, 'coco_annotations.json'), 'utf-8'));
-
-    const packedFileName = outCoco.images.find((img) =>
-      outCoco.annotations.some((a) => a.image_id === img.id)
-    )?.file_name;
-    assert(packedFileName, 'should have a packed image with annotations');
-
-    // file_name 现在是相对路径（如 "images/1.png"），从 targetDir 拼接
-    const packedPath = path.join(targetDir, packedFileName);
-    assert(fs.existsSync(packedPath), 'packed image should exist');
-
-    const { decodeRgba } = require('../out/pngCrop');
-    const decoded = decodeRgba(fs.readFileSync(packedPath));
-    assert(decoded.width === 100 && decoded.height === 100,
-      `packed image should be 100x100, got ${decoded.width}x${decoded.height}`);
-
-    for (const ann of outCoco.annotations) {
-      const [x, y, w, h] = ann.bbox;
-      const roi = Buffer.alloc(w * h * 4);
-      for (let row = 0; row < h; row++) {
-        const srcStart = ((y + row) * decoded.width + x) * 4;
-        decoded.rgba.copy(roi, row * w * 4, srcStart, srcStart + w * 4);
+async function test_nativePackedDoesNotOpenNonRegularHistory() {
+  for (const kind of ['directory', 'fifo']) {
+    if (kind === 'fifo' && process.platform === 'win32') continue;
+    setup();
+    const originalOpen = fs.openSync;
+    try {
+      nativeSourceFixture();
+      const history = path.join(targetDir, 'coco_annotations.json');
+      if (kind === 'directory') fs.mkdirSync(history);
+      else {
+        const result = require('child_process').spawnSync('mkfifo', [history], { timeout: 1000 });
+        assert(result.status === 0, 'create a real FIFO history fixture');
       }
-      assert(roi.length === w * h * 4,
-        `ROI should be ${w * h * 4} bytes, got ${roi.length}`);
-    }
-
-    console.log('[PASS] test_readFromJsonCompatibility');
-  } finally {
-    teardown();
+      const before = fs.lstatSync(history);
+      let opened = 0, rendered = 0;
+      fs.openSync = function(file, ...args) {
+        if (file === history) { opened++; throw new Error('non-regular history must not be opened'); }
+        return originalOpen.call(fs, file, ...args);
+      };
+      const data = new TemplateAssetData(tmpDir, undefined, async () => { rendered++; });
+      data.load();
+      await require('node:assert/strict').rejects(data.saveToAssets(targetDir), /not a regular file/);
+      assert(opened === 0 && rendered === 0, 'reject non-regular history before open or renderer');
+      assert(fs.lstatSync(history).ino === before.ino, 'preserve the non-regular target instead of replacing it');
+      assert(fs.readdirSync(targetDir).join(',') === 'coco_annotations.json', 'no staging remains after early rejection');
+    } finally { fs.openSync = originalOpen; teardown(); }
   }
 }
 
-/* ========== 测试 6：不同尺寸图片不应混合打包 ========== */
+async function test_packedProtectsSourcesRegisteredDuringExport() {
+  for (const phase of ['renderer', 'before-commit', 'memory', 'after-source-guard']) {
+    setup();
+    try {
+      targetDir = path.join(templateDir, 'runtime');
+      fs.mkdirSync(targetDir);
+      const fixture = nativeSourceFixture();
+      const data = new TemplateAssetData(tmpDir, undefined, renderTemplateFixture);
+      data.load();
+      await data.saveToAssets(targetDir, true, 'labels.py');
+      const oldFiles = savedFiles(targetDir);
+      const enumFile = path.join(tmpDir, 'labels.py'), oldEnum = fs.readFileSync(enumFile);
+      const newSource = path.join(targetDir, 'images', '9.png');
+      const newImage = createPng(10, 10, 91, 22, 6);
+      let expectedSource = fs.readFileSync(fixture.coco);
+      const registerSource = () => {
+        fs.writeFileSync(newSource, newImage);
+        const image = { id: 9, file_name: 'runtime/images/9.png', width: 10, height: 10 };
+        if (phase === 'memory') data.data.images.push(image);
+        else {
+          const edited = structuredClone(fixture.source);
+          edited.images.push(image);
+          expectedSource = Buffer.from(JSON.stringify(edited));
+          fs.writeFileSync(fixture.coco, expectedSource);
+        }
+      };
+      data.renderTemplates = async request => {
+        await renderTemplateFixture(request);
+        if (phase === 'renderer' || phase === 'memory') registerSource();
+      };
+      const beforeCommit = phase === 'before-commit' ? async () => registerSource()
+        : phase === 'after-source-guard' ? async () => { queueMicrotask(() => queueMicrotask(registerSource)); } : undefined;
+      const publication = data.saveToAssets(targetDir, true, 'labels.py', undefined, undefined, undefined,
+        'packed', undefined, undefined, beforeCommit);
+      // With no async boundary after the source guard, this registration runs after
+      // the synchronous commit and must survive the old-images backup cleanup.
+      if (phase === 'after-source-guard') await publication;
+      else await require('node:assert/strict').rejects(publication, /annotation source changed during export/);
+      for (const [name, bytes] of oldFiles) assert(fs.readFileSync(path.join(targetDir, name)).equals(bytes), phase + ': preserve previous ' + name);
+      assert(fs.readFileSync(newSource).equals(newImage), phase + ': keep the newly registered source image');
+      assert(fs.readFileSync(fixture.coco).equals(expectedSource), phase + ': keep the current authoring COCO');
+      assert(fs.readFileSync(enumFile).equals(oldEnum), phase + ': preserve the existing enum');
+      assert(fs.readFileSync(path.join(templateDir, 'source.png')).equals(fixture.image), phase + ': preserve the original source image');
+      assert(!fs.readdirSync(targetDir).some(name => name.startsWith('.ok-')), phase + ': remove private staging');
+    } finally { teardown(); }
+  }
+}
 
-async function test_differentSizeImagesNotMixed() {
+async function test_sourceDirectoryAliasesStayBoundWithSharedCoco() {
+  for (const format of ['packed', 'split']) for (const phase of ['snapshot-read', 'renderer-start', 'before-commit']) {
+    setup();
+    const originalOpen = fs.openSync;
+    try {
+      const fixture = nativeSourceFixture();
+      const first = path.join(tmpDir, 'first-source'), second = path.join(tmpDir, 'second-source');
+      const sharedCoco = path.join(tmpDir, 'shared-coco.json');
+      fs.renameSync(templateDir, first);
+      fs.mkdirSync(second);
+      fs.renameSync(path.join(first, 'coco_annotations.json'), sharedCoco);
+      try {
+        for (const directory of [first, second]) fs.symlinkSync(sharedCoco, path.join(directory, 'coco_annotations.json'));
+      } catch (error) {
+        if (['EPERM', 'EACCES', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'].includes(error.code)) {
+          console.log('[SKIP] shared-COCO source alias regression: file symlinks are unavailable');
+          return;
+        }
+        throw error;
+      }
+      const otherImage = createPng(10, 10, 91, 22, 6);
+      fs.writeFileSync(path.join(second, 'source.png'), otherImage);
+      fs.symlinkSync(first, templateDir, 'junction');
+      const data = new TemplateAssetData(tmpDir, undefined, renderTemplateFixture);
+      data.load();
+      // A stable source-directory alias remains supported in both formats.
+      await data.saveToAssets(targetDir, false, undefined, undefined, undefined, undefined, format);
+      const before = savedFiles(targetDir), sourceBytes = fs.readFileSync(sharedCoco);
+      const physicalFirst = fs.realpathSync.native(first), physicalCoco = fs.realpathSync.native(sharedCoco);
+      let redirected = false, renderedSource;
+      const redirect = () => {
+        fs.unlinkSync(templateDir);
+        fs.symlinkSync(second, templateDir, 'junction');
+        redirected = true;
+        assert(fs.realpathSync.native(path.join(templateDir, 'coco_annotations.json')) === physicalCoco,
+          'COCO identity stays exactly the same while the screenshot directory changes');
+      };
+      if (phase === 'snapshot-read') fs.openSync = function(file, ...args) {
+        const descriptor = originalOpen.call(fs, file, ...args);
+        if (file === physicalCoco && !redirected) redirect();
+        return descriptor;
+      };
+      data.renderTemplates = async request => {
+        if (phase === 'renderer-start') redirect();
+        renderedSource = request.sourceDirectory;
+        await renderTemplateFixture(request);
+      };
+      await require('node:assert/strict').rejects(data.saveToAssets(targetDir, false, undefined, undefined, undefined, undefined,
+        format, undefined, undefined, phase === 'before-commit' ? async () => redirect() : undefined), /annotation source changed during export/);
+      assert(redirected, phase + ': exercise the source-directory retarget');
+      assert(renderedSource === physicalFirst, phase + ': native rendering uses the initially bound physical directory');
+      const after = savedFiles(targetDir);
+      assert(after.size === before.size, phase + ': source retarget leaves no extra output');
+      for (const [name, bytes] of before) assert(after.get(name)?.equals(bytes), phase + ': preserve published ' + name);
+      assert(fs.readFileSync(path.join(first, 'source.png')).equals(fixture.image), phase + ': preserve the original source pixels');
+      assert(fs.readFileSync(path.join(second, 'source.png')).equals(otherImage), phase + ': preserve the replacement source pixels');
+      assert(fs.readFileSync(sharedCoco).equals(sourceBytes), phase + ': preserve shared source metadata');
+    } finally { fs.openSync = originalOpen; teardown(); }
+  }
+}
+
+async function test_splitRejectsSourceChangesBeforeCommit() {
   setup();
   try {
-    fs.writeFileSync(path.join(templateDir, '1.png'), createPng(100, 100, 128, 128, 128));
-    fs.writeFileSync(path.join(templateDir, '2.png'), createPng(200, 150, 100, 200, 50));
-
-    const cocoData = {
-      images: [
-        { id: 1, file_name: '1.png', width: 100, height: 100 },
-        { id: 2, file_name: '2.png', width: 200, height: 150 },
-      ],
-      annotations: [
-        { id: 1, image_id: 1, category_id: 1, bbox: [10, 10, 20, 20], area: 400, iscrowd: 0 },
-        { id: 2, image_id: 2, category_id: 2, bbox: [10, 10, 20, 20], area: 400, iscrowd: 0 },
-      ],
-      categories: [
-        { id: 1, name: 'tmpl_a', supercategory: '' },
-        { id: 2, name: 'tmpl_b', supercategory: '' },
-      ],
-    };
-    fs.writeFileSync(path.join(templateDir, 'coco_annotations.json'), JSON.stringify(cocoData));
-
-    const data = new TemplateAssetData(tmpDir);
+    const fixture = nativeSourceFixture();
+    const data = new TemplateAssetData(tmpDir, undefined, renderTemplateFixture);
     data.load();
-    await data.saveToAssets(targetDir);
+    await data.saveToAssets(targetDir, false, undefined, undefined, undefined, undefined, 'split');
+    const before = savedFiles(targetDir);
+    const changed = Buffer.from(JSON.stringify({ ...fixture.source, info: { editor: 'new revision' } }));
+    await require('node:assert/strict').rejects(data.saveToAssets(targetDir, false, undefined, undefined, undefined, undefined,
+      'split', undefined, undefined, async () => fs.writeFileSync(fixture.coco, changed)), /annotation source changed during export/);
+    const after = savedFiles(targetDir);
+    assert(after.size === before.size, 'source change does not add or remove Split output');
+    for (const [name, bytes] of before) assert(after.get(name)?.equals(bytes), 'source change preserves Split ' + name);
+    assert(fs.readFileSync(fixture.coco).equals(changed), 'keep the newly saved source revision');
+  } finally { teardown(); }
+}
 
-    const outCoco = JSON.parse(fs.readFileSync(path.join(targetDir, 'coco_annotations.json'), 'utf-8'));
-
-    assert(outCoco.images.length === 2,
-      `different size images should produce 2 packed images, got ${outCoco.images.length}`);
-
-    const sizes = outCoco.images.map((img) => `${img.width}x${img.height}`).sort();
-    assert(sizes.includes('100x100') && sizes.includes('200x150'),
-      `expected 100x100 and 200x150, got ${sizes.join(', ')}`);
-
-    console.log('[PASS] test_differentSizeImagesNotMixed');
-  } finally {
-    teardown();
+async function test_imageOnlyChangesBeforeCommitPreservePublishedOutput() {
+  for (const format of ['packed', 'split']) {
+    setup();
+    try {
+      const fixture = nativeSourceFixture();
+      const data = new TemplateAssetData(tmpDir, undefined, renderTemplateFixture);
+      data.load();
+      await data.saveToAssets(targetDir, true, 'labels.py', undefined, undefined, undefined, format);
+      const before = savedFiles(targetDir), sourceCoco = fs.readFileSync(fixture.coco);
+      const enumFile = path.join(tmpDir, 'labels.py'), enumBytes = fs.readFileSync(enumFile);
+      const replacement = createPng(10, 10, 91, 22, 6);
+      await require('node:assert/strict').rejects(data.saveToAssets(targetDir, true, 'labels.py', undefined,
+        undefined, undefined, format, undefined, undefined,
+        async () => fs.writeFileSync(path.join(templateDir, 'source.png'), replacement)), /annotation source changed during export/);
+      const after = savedFiles(targetDir);
+      assert(after.size === before.size, format + ': image replacement leaves no extra output or staging');
+      for (const [name, bytes] of before) assert(after.get(name)?.equals(bytes), format + ': preserve published ' + name);
+      assert(fs.readFileSync(enumFile).equals(enumBytes), format + ': preserve the previous enum');
+      assert(fs.readFileSync(fixture.coco).equals(sourceCoco), format + ': source COCO was never changed');
+      assert(fs.readFileSync(path.join(templateDir, 'source.png')).equals(replacement), format + ': keep the new source pixels');
+    } finally { teardown(); }
   }
 }
 
-/* ========== 测试 7：多张不同图片的不重叠 bbox 打包到同一 Canvas ========== */
+async function test_projectSwitchWithSharedCocoKeepsOriginalExport() {
+  for (const format of ['packed', 'split']) {
+    setup();
+    try {
+      const fixture = nativeSourceFixture();
+      const otherProject = path.join(tmpDir, 'other-project');
+      const otherSource = path.join(otherProject, 'ok_templates');
+      fs.mkdirSync(otherSource, { recursive: true });
+      try { fs.symlinkSync(fixture.coco, path.join(otherSource, 'coco_annotations.json')); }
+      catch (error) {
+        if (['EPERM', 'EACCES', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'].includes(error.code)) {
+          console.log('[SKIP] shared-COCO project switch: file symlinks are unavailable');
+          return;
+        }
+        throw error;
+      }
+      const otherImage = createPng(10, 10, 91, 22, 6);
+      fs.writeFileSync(path.join(otherSource, 'source.png'), otherImage);
+      const sourceCoco = fs.readFileSync(fixture.coco);
+      let rendered;
+      const data = new TemplateAssetData(tmpDir, undefined, async request => {
+        await renderTemplateFixture(request);
+        rendered = savedFiles(request.outputDirectory);
+      });
+      data.load();
+      await data.saveToAssets(targetDir, false, undefined, undefined, undefined, undefined, format,
+        undefined, undefined, async () => {
+          data.setRoot(otherProject);
+          data.load();
+          data.data.images.push({ id: 9, file_name: '9.png', width: 10, height: 10 });
+        });
+      const published = savedFiles(format === 'split' ? path.join(targetDir, 'templates') : targetDir);
+      assert(published.size === rendered.size, format + ': publish the complete original native result');
+      for (const [name, bytes] of rendered) assert(published.get(name)?.equals(bytes), format + ': keep the original project pixels in ' + name);
+      assert(data.data.images.some(image => image.id === 9), format + ': retain the other project memory edit');
+      assert(fs.readFileSync(fixture.coco).equals(sourceCoco), format + ': preserve the shared COCO');
+      assert(fs.readFileSync(path.join(templateDir, 'source.png')).equals(fixture.image), format + ': preserve original source pixels');
+      assert(fs.readFileSync(path.join(otherSource, 'source.png')).equals(otherImage), format + ': preserve other source pixels');
+    } finally { teardown(); }
+  }
+}
 
-async function test_multipleImagesNonOverlappingPackedTogether() {
+async function test_nativeStagingOwnsPublishedBytesAndPreservesSource() {
   setup();
   try {
-    fs.writeFileSync(path.join(templateDir, '1.png'), createPng(100, 100, 200, 0, 0));
-    fs.writeFileSync(path.join(templateDir, '2.png'), createPng(100, 100, 0, 200, 0));
-    fs.writeFileSync(path.join(templateDir, '3.png'), createPng(100, 100, 0, 0, 200));
-
-    const cocoData = {
-      images: [
-        { id: 1, file_name: '1.png', width: 100, height: 100 },
-        { id: 2, file_name: '2.png', width: 100, height: 100 },
-        { id: 3, file_name: '3.png', width: 100, height: 100 },
-      ],
-      annotations: [
-        { id: 1, image_id: 1, category_id: 1, bbox: [0, 0, 30, 30], area: 900, iscrowd: 0 },
-        { id: 2, image_id: 2, category_id: 2, bbox: [70, 70, 30, 30], area: 900, iscrowd: 0 },
-        { id: 3, image_id: 3, category_id: 3, bbox: [70, 0, 30, 30], area: 900, iscrowd: 0 },
-      ],
-      categories: [
-        { id: 1, name: 'tmpl_1', supercategory: '' },
-        { id: 2, name: 'tmpl_2', supercategory: '' },
-        { id: 3, name: 'tmpl_3', supercategory: '' },
-      ],
+    fs.writeFileSync(path.join(templateDir, 'source.png'), createPng(10, 10, 17, 33, 65));
+    const sourceData = {
+      info: { description: 'original authoring metadata', revision: 12 },
+      licenses: [{ id: 4, name: 'project assets' }],
+      images: [{ id: 31, file_name: 'source.png', width: 10, height: 10 }],
+      annotations: [{ id: 71, image_id: 31, category_id: 9, bbox: [1, 2, 3, 4], area: 12, iscrowd: 0 }],
+      categories: [{ id: 9, name: 'native_label', supercategory: '' }],
     };
-    fs.writeFileSync(path.join(templateDir, 'coco_annotations.json'), JSON.stringify(cocoData));
-
-    const data = new TemplateAssetData(tmpDir);
+    const sourceJson = JSON.stringify(sourceData, null, 2);
+    const expectedData = structuredClone(sourceData);
+    expectedData.annotations[0].bbox = [2, 1, 4, 3];
+    const previousJson = JSON.stringify({ images: [{ id: 31, file_name: 'images/8.png', width: 10, height: 10 }], annotations: [], categories: [] });
+    fs.writeFileSync(path.join(templateDir, 'coco_annotations.json'), sourceJson);
+    fs.writeFileSync(path.join(targetDir, 'coco_annotations.json'), previousJson);
+    let captured;
+    let generatedJson;
+    let generatedPng;
+    const data = new TemplateAssetData(tmpDir, undefined, async (request, context) => {
+      captured = { request, context };
+      assert(request.previousCoco === previousJson, 'pass the exact existing COCO to native staging');
+      assert(context.projectRoot === tmpDir, 'bind the exporter to the original source project');
+      assert(JSON.stringify(request.data) === JSON.stringify(expectedData), 'delegate loaded metadata and IDs with the current unsaved annotation edits');
+      assert(request.outputDirectory !== targetDir, 'never pass public assets to the native exporter');
+      assert(fs.readFileSync(path.join(targetDir, 'coco_annotations.json'), 'utf8') === previousJson, 'public output is untouched during native generation');
+      await renderTemplateFixture(request);
+      generatedJson = fs.readFileSync(path.join(request.outputDirectory, 'coco_annotations.json'));
+      generatedPng = fs.readFileSync(path.join(request.outputDirectory, 'images', '31.png'));
+    });
     data.load();
+    data.data.annotations[0].bbox = [...expectedData.annotations[0].bbox];
     await data.saveToAssets(targetDir);
-
-    const outCoco = JSON.parse(fs.readFileSync(path.join(targetDir, 'coco_annotations.json'), 'utf-8'));
-
-    assert(outCoco.images.length === 1,
-      `3 non-overlapping bboxes should pack into 1 image, got ${outCoco.images.length}`);
-
-    const imageIds = new Set(outCoco.annotations.map((a) => a.image_id));
-    assert(imageIds.size === 1,
-      `all annotations should point to same packed image, got ${imageIds.size} distinct`);
-
-    for (const ann of outCoco.annotations) {
-      assert(ann.bbox[2] === 30 && ann.bbox[3] === 30,
-        `bbox size should be 30x30, got ${ann.bbox[2]}x${ann.bbox[3]}`);
-    }
-
-    console.log('[PASS] test_multipleImagesNonOverlappingPackedTogether');
-  } finally {
-    teardown();
-  }
+    assert(captured.request.format === 'packed', 'the native format is explicit');
+    assert(captured.request.sourceHashes['31'].length === 64, 'native snapshot receives a source content hash');
+    assert(fs.readFileSync(path.join(targetDir, 'coco_annotations.json')).equals(generatedJson), 'publish the exact native JSON without reformatting or renumbering');
+    assert(JSON.stringify(JSON.parse(generatedJson).info) === JSON.stringify(sourceData.info), 'loaded top-level info reaches native output');
+    assert(JSON.stringify(JSON.parse(generatedJson).licenses) === JSON.stringify(sourceData.licenses), 'loaded top-level licenses reach native output');
+    assert(fs.readFileSync(path.join(targetDir, 'images', '31.png')).equals(generatedPng), 'publish the exact native image bytes without re-encoding');
+    assert(fs.readFileSync(path.join(templateDir, 'coco_annotations.json'), 'utf8') === sourceJson, 'source authoring data remains unchanged');
+    assert(!fs.existsSync(captured.request.outputDirectory), 'private staging is removed after publication');
+  } finally { teardown(); }
 }
 
-/* ========== 测试 8：同一图片的重叠 bbox 应在同一 Canvas ========== */
-
-async function test_sameImageOverlappingBboxesStayTogether() {
+async function test_nativeFailureKeepsPublishedOutput() {
   setup();
   try {
-    fs.writeFileSync(path.join(templateDir, '1.png'), createPng(100, 100, 128, 128, 128));
-
-    const cocoData = {
-      images: [{ id: 1, file_name: '1.png', width: 100, height: 100 }],
-      annotations: [
-        { id: 1, image_id: 1, category_id: 1, bbox: [10, 10, 40, 40], area: 1600, iscrowd: 0 },
-        { id: 2, image_id: 1, category_id: 2, bbox: [30, 30, 40, 40], area: 1600, iscrowd: 0 },
-      ],
-      categories: [
-        { id: 1, name: 'boss_a', supercategory: '' },
-        { id: 2, name: 'boss_b', supercategory: '' },
-      ],
+    fs.writeFileSync(path.join(templateDir, 'source.png'), createPng(10, 10, 17, 33, 65));
+    const sourceData = {
+      images: [{ id: 3, file_name: 'source.png', width: 10, height: 10 }],
+      annotations: [{ id: 4, image_id: 3, category_id: 5, bbox: [1, 2, 3, 4], area: 12, iscrowd: 0 }],
+      categories: [{ id: 5, name: 'label', supercategory: '' }],
     };
-    fs.writeFileSync(path.join(templateDir, 'coco_annotations.json'), JSON.stringify(cocoData));
-
-    const data = new TemplateAssetData(tmpDir);
+    fs.writeFileSync(path.join(templateDir, 'coco_annotations.json'), JSON.stringify(sourceData));
+    fs.mkdirSync(path.join(targetDir, 'images'));
+    fs.writeFileSync(path.join(targetDir, 'images', 'previous.png'), 'previous image');
+    fs.writeFileSync(path.join(targetDir, 'coco_annotations.json'), 'previous COCO');
+    const data = new TemplateAssetData(tmpDir, undefined, async request => {
+      fs.mkdirSync(request.outputDirectory);
+      fs.writeFileSync(path.join(request.outputDirectory, 'partial'), 'unfinished native output');
+      throw new Error('native exporter failed');
+    });
     data.load();
-    await data.saveToAssets(targetDir);
-
-    const outCoco = JSON.parse(fs.readFileSync(path.join(targetDir, 'coco_annotations.json'), 'utf-8'));
-
-    assert(outCoco.images.length === 1,
-      `same-image overlapping bboxes should stay on 1 page, got ${outCoco.images.length}`);
-
-    const annA = outCoco.annotations.find((a) => a.category_id === 1);
-    const annB = outCoco.annotations.find((a) => a.category_id === 2);
-    assert(annA && annB && annA.image_id === annB.image_id,
-      'both annotations should point to same packed image');
-
-    console.log('[PASS] test_sameImageOverlappingBboxesStayTogether');
-  } finally {
-    teardown();
-  }
+    let failed = false;
+    try { await data.saveToAssets(targetDir); } catch (error) { failed = error.message === 'native exporter failed'; }
+    assert(failed, 'propagate native failure instead of using a legacy encoder');
+    assert(fs.readFileSync(path.join(targetDir, 'images', 'previous.png'), 'utf8') === 'previous image', 'previous image is preserved');
+    assert(fs.readFileSync(path.join(targetDir, 'coco_annotations.json'), 'utf8') === 'previous COCO', 'previous COCO is preserved');
+    assert(fs.readdirSync(targetDir).sort().join(',') === 'coco_annotations.json,images', 'remove failed private staging');
+  } finally { teardown(); }
 }
-
-/* ========== 测试 9：枚举文件不能写出工作区 ========== */
 
 async function test_enumPathOutsideWorkspaceRejectedBeforeWriting() {
   setup();
@@ -549,7 +486,7 @@ async function test_enumPathOutsideWorkspaceRejectedBeforeWriting() {
     fs.writeFileSync(path.join(templateDir, 'coco_annotations.json'), JSON.stringify({
       images: [], annotations: [], categories: [],
     }));
-    const data = new TemplateAssetData(tmpDir);
+    const data = new TemplateAssetData(tmpDir, undefined, renderTemplateFixture);
     data.load();
     let rejected = false;
     try {
@@ -591,7 +528,7 @@ async function test_annotationSwapPersistsOrRollsBack() {
       ],
     };
     fs.writeFileSync(cocoPath, JSON.stringify(initial));
-    const data = new TemplateAssetData(tmpDir);
+    const data = new TemplateAssetData(tmpDir, undefined, renderTemplateFixture);
     data.load();
 
     const swapped = data.swapAnnotationsForImages(
@@ -692,7 +629,7 @@ async function test_annotationSwapUsesExactFileName() {
       ],
     };
     fs.writeFileSync(cocoPath, JSON.stringify(initial));
-    const data = new TemplateAssetData(tmpDir);
+    const data = new TemplateAssetData(tmpDir, undefined, renderTemplateFixture);
     data.load();
     const jpg = path.join(templateDir, 'same.jpg');
     const png = path.join(templateDir, 'same.png');
@@ -758,7 +695,7 @@ async function test_annotationSwapFallbackRequiresSameFile() {
     const shot = path.join(templateDir, 'Shot.png');
     fs.writeFileSync(shot, 'not an image');
     fs.writeFileSync(path.join(templateDir, 'size.jpg'), 'not an image');
-    const data = new TemplateAssetData(tmpDir);
+    const data = new TemplateAssetData(tmpDir, undefined, renderTemplateFixture);
     data.load();
 
     // Only a case-insensitive disk makes `shot.png` the same file as `Shot.png`.
@@ -789,7 +726,7 @@ async function test_annotationSwapRegistersImageWithoutBoxes() {
       ],
       categories: [{ id: 1, name: 'mark', supercategory: '' }],
     }));
-    const data = new TemplateAssetData(tmpDir);
+    const data = new TemplateAssetData(tmpDir, undefined, renderTemplateFixture);
     data.load();
     const registered = path.join(templateDir, 'a.png');
     const fresh = path.join(templateDir, 'fish_ok_page.png');
@@ -822,7 +759,7 @@ async function test_setAnnotationsRegistersMissingImage() {
   try {
     fs.writeFileSync(cocoPath, JSON.stringify({ images: [], annotations: [], categories: [] }));
     fs.writeFileSync(path.join(templateDir, 'fish_ok_page.png'), createPng(80, 40, 10, 20, 30));
-    const data = new TemplateAssetData(tmpDir);
+    const data = new TemplateAssetData(tmpDir, undefined, renderTemplateFixture);
     data.load();
     const image = path.join(templateDir, 'fish_ok_page.png');
     assert(data.setAnnotationsForImage(image, [{ category: 'hook', x: 1, y: 2, w: 3, h: 4 }]),
@@ -856,7 +793,7 @@ async function test_importImageLeavesCocoUntouched() {
     const source = path.join(tmpDir, 'incoming.png');
     fs.writeFileSync(source, createPng(12, 8, 1, 2, 3));
 
-    const data = new TemplateAssetData(tmpDir);
+    const data = new TemplateAssetData(tmpDir, undefined, renderTemplateFixture);
     data.load();
     const dst = data.importImageFile(source);
     assert(dst === path.join(templateDir, '2.png'),
@@ -883,7 +820,7 @@ async function test_importImageDoesNotCreateCocoFile() {
     const source = path.join(tmpDir, 'incoming.png');
     fs.writeFileSync(source, createPng(5, 5, 0, 0, 0));
 
-    const data = new TemplateAssetData(tmpDir);
+    const data = new TemplateAssetData(tmpDir, undefined, renderTemplateFixture);
     data.load();
     assert(data.importImageFile(source), 'the import itself succeeds');
     assert(!fs.existsSync(cocoPath),
@@ -945,7 +882,7 @@ async function test_deleteImageCleansAllAuthoringSourcesAndRollsBack() {
         fs.writeFileSync(path.join(templateDir, file), text);
         snapshots.set(file, text);
       }
-      const data = new TemplateAssetData(tmpDir);
+      const data = new TemplateAssetData(tmpDir, undefined, renderTemplateFixture);
       data.load();
       if (outcome === 'template-failure') data.save = () => { throw new Error('injected template write failure'); };
       const deleted = data.deleteImage(image);
@@ -989,7 +926,7 @@ function test_tempBmpPromotionPreservesPixelsAndImportSemantics() {
       bmp[i] = 7 + x; bmp[i + 1] = 40 + y; bmp[i + 2] = 120 + x + y;
     }
     const source = path.join(tmpDir, 'shot.bmp'); fs.writeFileSync(source, bmp);
-    const data = new TemplateAssetData(tmpDir);
+    const data = new TemplateAssetData(tmpDir, undefined, renderTemplateFixture);
     const promoted = data.importImageFile(source, true);
     assert(promoted && path.extname(promoted) === '.png', '临时 BMP 入库应转 PNG');
     const before = decodeRgba(bmp), after = decodeRgba(fs.readFileSync(promoted));
@@ -1035,7 +972,7 @@ async function test_enumOverwriteKeepsQuotes() {
           annotations: labels.map((_, id) => ({ id, image_id: 1, category_id: id, bbox: [id * 20, 0, 10, 10], area: 100, iscrowd: 0 })),
           categories: labels.map((name, id) => ({ id, name, supercategory: '' })),
         }));
-        const data = new TemplateAssetData(tmpDir);
+        const data = new TemplateAssetData(tmpDir, undefined, renderTemplateFixture);
         data.load();
         await data.saveToAssets(targetDir, true, enumFile);
         const output = fs.readFileSync(enumFile, 'utf8');
@@ -1054,17 +991,18 @@ async function test_enumOverwriteKeepsQuotes() {
 }
 
 const tests = [
+  test_nativePackedRejectsNonPngPages,
+  test_nativePackedDoesNotOpenNonRegularHistory,
+  test_packedProtectsSourcesRegisteredDuringExport,
+  test_sourceDirectoryAliasesStayBoundWithSharedCoco,
+  test_splitRejectsSourceChangesBeforeCommit,
+  test_imageOnlyChangesBeforeCommitPreservePublishedOutput,
+  test_projectSwitchWithSharedCocoKeepsOriginalExport,
+  test_nativeStagingOwnsPublishedBytesAndPreservesSource,
+  test_nativeFailureKeepsPublishedOutput,
   test_enumOverwriteKeepsQuotes,
   test_tempBmpPromotionPreservesPixelsAndImportSemantics,
   test_deleteImageCleansAllAuthoringSourcesAndRollsBack,
-  test_nonOverlappingBboxesPackToSamePage,
-  test_overlappingBboxesSplitToDifferentPages,
-  test_bboxCoordinatesUnchanged,
-  test_unannotatedImageExcluded,
-  test_readFromJsonCompatibility,
-  test_differentSizeImagesNotMixed,
-  test_multipleImagesNonOverlappingPackedTogether,
-  test_sameImageOverlappingBboxesStayTogether,
   test_enumPathOutsideWorkspaceRejectedBeforeWriting,
   test_annotationSwapPersistsOrRollsBack,
   test_annotationSwapUsesExactFileName,

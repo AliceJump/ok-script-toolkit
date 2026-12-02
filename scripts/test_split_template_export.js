@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const Module = require('node:module');
+const { renderTemplateFixture } = require('./template-export-fixture');
 
 const originalLoad = Module._load;
 class CancellationError extends Error {}
@@ -73,14 +74,14 @@ async function fixture(callback) {
       { id: 2, image_id: 1, category_id: 2, bbox: [15, 8, 4, 3], area: 12, iscrowd: 0 }],
   };
   const write = () => fs.writeFileSync(sourceJson, JSON.stringify(data, null, 2));
-  const exporter = () => {
+  const exporter = (renderer = renderTemplateFixture) => {
     write();
-    const loaded = new TemplateAssetData(root);
+    const loaded = new TemplateAssetData(root, undefined, renderer);
     loaded.load();
     assert.deepEqual(loaded.readErrors, []);
     return loaded;
   };
-  const publish = (extra = {}) => exporter().saveToAssets(
+  const publish = (extra = {}) => exporter(extra.renderer).saveToAssets(
     extra.assets || assets, !!extra.enumFile, extra.enumFile, extra.progress, extra.token, undefined,
     extra.format || 'split', extra.expectedEnumRevision, extra.enumClassName, extra.beforeCommit);
   try { await callback({ root, source, assets, target, sourceJson, image, data, write, exporter, publish }); }
@@ -89,6 +90,7 @@ async function fixture(callback) {
 
 const tests = [];
 const test = (name, run) => tests.push({ name, run });
+const isPublishRename = (from, to) => [from, to].some(file => !String(file).split(path.sep).some(part => part.startsWith('.ok-toolkit-')));
 const isReadFlag = flags => flags === 'r' || (typeof flags === 'number' && (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR)) === 0);
 
 test('native filenames preserve labels and Python rounding; RGB crops and box_ output are exact', () => fixture(async f => {
@@ -449,7 +451,7 @@ test('hard-link capability is checked in every destination before any old output
       }
       return link(from, to);
     };
-    fs.renameSync = (...args) => { moved = true; return rename(...args); };
+    fs.renameSync = (...args) => { moved ||= isPublishRename(...args); return rename(...args); };
     try { await assert.rejects(f.publish({ enumFile }), /hard-link creation failed. Existing files were kept/); }
     finally { fs.linkSync = link; fs.renameSync = rename; }
     assert.equal(moved, false, 'probe all volumes before touching any prior output');
@@ -606,7 +608,7 @@ test('both formats keep a deep source snapshot when progress callbacks mutate an
     if (format === 'split') assert.deepEqual(fs.readdirSync(f.target).sort(), ['box_area_30x20_15_8.png', '保存 button_1920x1080_10_20_30x20_2_4.png']);
     else {
       const coco = JSON.parse(fs.readFileSync(path.join(f.assets, 'coco_annotations.json'), 'utf8'));
-      assert.deepEqual(coco.categories.map(row => row.name), f.data.categories.slice(0, 2).map(row => row.name));
+      assert.deepEqual(coco.categories.map(row => row.name), f.data.categories.map(row => row.name));
       assert(coco.annotations.every(annotation => coco.categories.some(category => category.id === annotation.category_id)));
     }
     const enumeration = fs.readFileSync(enumFile, 'utf8');
@@ -714,7 +716,7 @@ test('restoration probes use every actual original before any published output m
       }
       return link(from, to);
     };
-    fs.renameSync = (...args) => { moved = true; return rename(...args); };
+    fs.renameSync = (...args) => { moved ||= isPublishRename(...args); return rename(...args); };
     try { await assert.rejects(f.publish({ enumFile, format }), /hard-link creation failed. Existing files were kept/); }
     finally { fs.linkSync = link; fs.renameSync = rename; }
     assert(probedOriginal, 'an owned workspace probe cannot replace checking the actual original');
@@ -733,7 +735,7 @@ test('both formats call fresh validation after all staging and recheck cancellat
     let called = 0;
     let moved = false;
     const rename = fs.renameSync;
-    fs.renameSync = (...args) => { moved = true; return rename(...args); };
+    fs.renameSync = (...args) => { moved ||= isPublishRename(...args); return rename(...args); };
     const beforeCommit = async () => {
       called++;
       const stageParent = format === 'split' ? f.target : f.assets;
@@ -1128,7 +1130,7 @@ test('a captured regular entry is exclusively restored even when its revision ca
   assert.deepEqual(fs.readdirSync(workspace), []);
 }));
 
-test('final validation runs after all preflight links hashes and prepared copies with only short checks before capture', async () => {
+test('final validation prepares publication before the callback and rechecks only the source before capture', async () => {
   for (const format of ['packed', 'split']) await fixture(async f => {
     const enumFile = path.join(f.assets, 'Labels.py');
     await f.publish({ enumFile, format });
@@ -1138,15 +1140,23 @@ test('final validation runs after all preflight links hashes and prepared copies
     let approved = false;
     let captured = false;
     let probes = 0;
+    let sourceChecks = 0;
+    let imageChecks = 0;
+    const sourceFile = fs.realpathSync(f.sourceJson);
+    const sourceImage = fs.realpathSync(path.join(f.source, 'screen.png'));
     fs.linkSync = (from, to) => {
       if (path.basename(to).startsWith('restore-probe-')) { assert.equal(approved, false); probes++; }
       return link(from, to);
     };
     fs.openSync = (file, flags, ...args) => {
-      if (approved && !captured && isReadFlag(flags)) assert.fail(`full file read after final validation before capture: ${file}`);
+      if (approved && !captured && isReadFlag(flags)) {
+        if (file === sourceFile) sourceChecks++;
+        else if (file === sourceImage) imageChecks++;
+        else assert.fail(`published file read after final validation before capture: ${file}`);
+      }
       return open(file, flags, ...args);
     };
-    fs.renameSync = (...args) => { captured = true; return rename(...args); };
+    fs.renameSync = (...args) => { captured ||= isPublishRename(...args); return rename(...args); };
     try {
       await f.publish({ enumFile, format, beforeCommit: async () => {
         assert(probes > 0);
@@ -1158,6 +1168,8 @@ test('final validation runs after all preflight links hashes and prepared copies
       } });
     } finally { fs.linkSync = link; fs.openSync = open; fs.renameSync = rename; }
     assert(approved && captured);
+    assert(sourceChecks > 0, 'the source revision is rechecked after the final callback');
+    assert(imageChecks > 0, 'the rendered source image is rechecked after the final callback');
   });
 });
 
@@ -1219,9 +1231,9 @@ test('Split templates and Packed images aliases cannot change physical targets i
   });
 });
 
-test('Split binds source bytes to the validated path and inode across yields and open races', async () => {
-  for (const race of ['alias-after-yield', 'inode-at-open']) await fixture(async f => {
-    await f.publish();
+test('both formats bind source bytes to the validated path and inode across yields and open races', async () => {
+  for (const [format, race] of [['split', 'alias-after-yield'], ['split', 'inode-at-open'], ['packed', 'inode-at-open']]) await fixture(async f => {
+    await f.publish({ format });
     const oldOutput = snapshot(f.assets);
     const source = path.join(f.source, 'screen.png');
     const inside = path.join(f.source, 'inside'), outside = path.join(f.root, 'outside');
@@ -1247,7 +1259,7 @@ test('Split binds source bytes to the validated path and inode across yields and
       }
       return open(file, ...args);
     };
-    try { await assert.rejects(f.publish(), /Could not read template source image/); }
+    try { await assert.rejects(f.publish({ format }), /Could not read template source image/); }
     finally { global.setImmediate = immediate; fs.openSync = open; }
     assert(injected);
     assert.deepEqual(snapshot(f.assets), oldOutput);
@@ -1283,61 +1295,232 @@ test('revision checks reject nonregular replacements with a typed enum conflict 
   assert(replaced && fs.lstatSync(file).isFIFO());
 }));
 
-test('Packed source failures before rendering, inline and in real workers preserve old output', async () => {
-  const pool = require('../out/assetPack');
-  for (const workers of [false, true]) for (const failure of ['crc', 'missing']) await fixture(async f => {
+test('Packed source and native staging failures preserve old output without a legacy fallback', async () => {
+  for (const timing of ['before', 'native']) for (const failure of ['crc', 'missing']) await fixture(async f => {
     await f.publish({ format: 'packed' });
     const enumFile = path.join(f.root, 'Labels.py');
     fs.writeFileSync(enumFile, 'approved enum');
     const before = snapshot(f.assets);
     const image = path.join(f.source, 'screen.png');
-    if (failure === 'missing') {
-      if (!workers) fs.unlinkSync(image);
-    } else {
-      const bytes = fs.readFileSync(image);
-      const marker = bytes.indexOf(Buffer.from('IDAT'));
-      assert(marker > 0); bytes[marker + 4] ^= 1;
-      fs.writeFileSync(image, bytes);
-    }
-    const renderViaPool = pool.renderPagesViaPool;
-    const renderInline = TemplateAssetData.prototype.renderPageInline;
-    let poolCalls = 0, inlineCalls = 0, workerError;
-    pool.renderPagesViaPool = async (...args) => {
-      poolCalls++;
-      assert(args[0].some(task => task.sources.some(source => source.imagePath === image)));
-      // Preflight must have accepted this source. Remove it only once the real
-      // worker task exists, before dispatch, to exercise the worker read failure.
-      if (failure === 'missing') {
-        assert(fs.existsSync(image));
-        fs.unlinkSync(image);
+    const damage = () => {
+      if (failure === 'missing') fs.unlinkSync(image);
+      else {
+        const bytes = fs.readFileSync(image);
+        const marker = bytes.indexOf(Buffer.from('IDAT'));
+        assert(marker > 0); bytes[marker + 4] ^= 1;
+        fs.writeFileSync(image, bytes);
       }
-      try { return await renderViaPool(...args); }
-      catch (error) { workerError = error; throw error; }
     };
-    TemplateAssetData.prototype.renderPageInline = function (...args) {
-      inlineCalls++;
-      return renderInline.apply(this, args);
+    if (timing === 'before') damage();
+    let nativeCalls = 0;
+    const renderer = async request => {
+      nativeCalls++;
+      if (timing === 'native') damage();
+      await renderTemplateFixture(request);
     };
-    if (workers) pool.initAssetPackPool(path.resolve(__dirname, '..'), 2);
-    try { await assert.rejects(f.publish({ format: 'packed', enumFile }), error => /Could not read template source image/.test(error.message) && error.message.includes('screen.png')); }
-    finally {
-      pool.disposeAssetPackPool();
-      pool.renderPagesViaPool = renderViaPool;
-      TemplateAssetData.prototype.renderPageInline = renderInline;
-    }
-    if (workers) {
-      assert.equal(poolCalls, 1, `${failure}: the export must submit a real worker task`);
-      assert(workerError instanceof pool.AssetPackSourceReadError,
-        `${failure}: failure must come from the worker's skipped-source reply, not a startup failure and inline fallback`);
-      assert.deepEqual(workerError.files, ['screen.png']);
-      assert.equal(inlineCalls, 0, `${failure}: a worker source error must not be retried inline`);
-    } else {
-      assert.equal(poolCalls, 0);
-      assert.equal(inlineCalls, failure === 'missing' ? 0 : 1,
-        'missing input is rejected by preflight; corrupt input reaches inline decoding');
-    }
+    await assert.rejects(f.publish({ format: 'packed', enumFile, renderer }));
+    assert.equal(nativeCalls, timing === 'before' && failure === 'missing' ? 0 : 1);
     assert.deepEqual(snapshot(f.assets), before);
     assert.equal(fs.readFileSync(enumFile, 'utf8'), 'approved enum');
+  });
+});
+
+test('Packed rejects incomplete native identities and invalid pages before replacing published output', async () => {
+  for (const failure of ['empty', 'missing-annotation', 'changed-image-id', 'changed-annotation-id', 'changed-category', 'extra-page', 'wrong-dimensions', 'bad-png']) await fixture(async f => {
+    await f.publish({ format: 'packed' });
+    const before = snapshot(f.assets);
+    const renderer = async request => {
+      await renderTemplateFixture(request);
+      const cocoFile = path.join(request.outputDirectory, 'coco_annotations.json');
+      const coco = JSON.parse(fs.readFileSync(cocoFile, 'utf8'));
+      if (failure === 'empty') {
+        coco.images = []; coco.annotations = []; coco.categories = [];
+        fs.unlinkSync(path.join(request.outputDirectory, 'images', '1.png'));
+      } else if (failure === 'missing-annotation') coco.annotations.pop();
+      else if (failure === 'changed-image-id') {
+        coco.images[0].id = 999;
+        for (const annotation of coco.annotations) annotation.image_id = 999;
+      } else if (failure === 'changed-annotation-id') coco.annotations[0].id = 999;
+      else if (failure === 'changed-category') coco.annotations[0].category_id = 2;
+      else if (failure === 'extra-page') fs.copyFileSync(path.join(request.outputDirectory, 'images', '1.png'), path.join(request.outputDirectory, 'images', '99.png'));
+      else if (failure === 'wrong-dimensions') coco.images[0].width++;
+      else fs.writeFileSync(path.join(request.outputDirectory, 'images', '1.png'), 'invalid PNG');
+      fs.writeFileSync(cocoFile, JSON.stringify(coco));
+    };
+    await assert.rejects(f.publish({ format: 'packed', renderer }), /Packed template output is incomplete/);
+    assert.deepEqual(snapshot(f.assets), before, failure);
+  });
+});
+
+test('Packed accepts legitimate empty exports and multiple image identities sharing one native page', async () => {
+  await fixture(async f => {
+    await f.publish({ format: 'packed' });
+    f.data.annotations = [];
+    await f.publish({ format: 'packed' });
+    const coco = JSON.parse(fs.readFileSync(path.join(f.assets, 'coco_annotations.json'), 'utf8'));
+    assert.deepEqual(coco.images, []);
+    assert.deepEqual(coco.annotations, []);
+    assert.deepEqual(coco.categories, f.data.categories);
+    assert.deepEqual(fs.readdirSync(path.join(f.assets, 'images')), []);
+  });
+  await fixture(async f => {
+    fs.copyFileSync(path.join(f.source, 'screen.png'), path.join(f.source, 'second.png'));
+    f.data.images.push({ ...f.data.images[0], id: 2, file_name: 'second.png' });
+    f.data.annotations[1].image_id = 2;
+    await f.publish({ format: 'packed', renderer: async request => {
+      await renderTemplateFixture(request);
+      const file = path.join(request.outputDirectory, 'coco_annotations.json');
+      const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+      data.images[1].file_name = data.images[0].file_name;
+      fs.unlinkSync(path.join(request.outputDirectory, 'images', '2.png'));
+      fs.writeFileSync(file, JSON.stringify(data));
+    } });
+    const coco = JSON.parse(fs.readFileSync(path.join(f.assets, 'coco_annotations.json'), 'utf8'));
+    assert.deepEqual(coco.images.map(image => image.id), [1, 2]);
+    assert.deepEqual(fs.readdirSync(path.join(f.assets, 'images')), ['1.png']);
+  });
+});
+
+test('Packed assets inside the source folder use isolated native staging and local transactional publication', async () => {
+  for (const outcome of ['success', 'native-failure', 'copy-failure', 'cancelled', 'commit-failure']) await fixture(async f => {
+    const assets = path.join(f.source, 'published');
+    await f.publish({ format: 'packed', assets });
+    const before = snapshot(assets);
+    const sourceJson = fs.readFileSync(f.sourceJson);
+    const sourceImage = fs.readFileSync(path.join(f.source, 'screen.png'));
+    let nativeWorkspace, nativeJson, nativePng, cancelled = false;
+    const renderer = async request => {
+      nativeWorkspace = path.dirname(request.outputDirectory);
+      assert(!nativeWorkspace.startsWith(f.source + path.sep), 'native output and its sibling snapshot are outside the source');
+      fs.writeFileSync(path.join(nativeWorkspace, 'snapshot-fixture'), 'helper-owned sibling snapshot');
+      await renderTemplateFixture(request);
+      nativeJson = fs.readFileSync(path.join(request.outputDirectory, 'coco_annotations.json'));
+      nativePng = fs.readFileSync(path.join(request.outputDirectory, 'images', '1.png'));
+      if (outcome === 'native-failure') throw new Error('fixture native failure');
+      cancelled = outcome === 'cancelled';
+    };
+    const rename = fs.renameSync, copy = fs.copyFileSync;
+    fs.renameSync = (from, to) => {
+      if (nativeWorkspace && String(from).startsWith(nativeWorkspace + path.sep)) throw Object.assign(new Error('cross-volume native rename'), { code: 'EXDEV' });
+      return rename(from, to);
+    };
+    fs.copyFileSync = (from, to, ...args) => {
+      if (outcome === 'copy-failure' && nativeWorkspace && String(from).startsWith(nativeWorkspace + path.sep)) throw new Error('fixture copy failure');
+      return copy(from, to, ...args);
+    };
+    try {
+      const pending = f.publish({ format: 'packed', assets, renderer, token: { get isCancellationRequested() { return cancelled; } },
+        beforeCommit: outcome === 'commit-failure' ? async () => { throw new Error('fixture commit failure'); } : undefined });
+      if (outcome === 'success') await pending;
+      else await assert.rejects(pending, outcome === 'cancelled' ? CancellationError : /fixture .* failure/);
+    } finally { fs.renameSync = rename; fs.copyFileSync = copy; }
+    assert(nativeWorkspace && !fs.existsSync(nativeWorkspace), 'native workspace and sibling snapshots are cleaned after every outcome');
+    if (outcome === 'success') {
+      assert.deepEqual(fs.readFileSync(path.join(assets, 'coco_annotations.json')), nativeJson);
+      assert.deepEqual(fs.readFileSync(path.join(assets, 'images', '1.png')), nativePng);
+    } else assert.deepEqual(snapshot(assets), before, outcome);
+    assert.deepEqual(fs.readFileSync(f.sourceJson), sourceJson);
+    assert.deepEqual(fs.readFileSync(path.join(f.source, 'screen.png')), sourceImage);
+    assert(!fs.readdirSync(assets).some(name => name.startsWith('.ok-toolkit-')));
+  });
+});
+
+test('Packed publication rejects destinations that replace source COCO, used or unused images, or an image through the enum', async () => {
+  for (const conflict of ['coco', 'used-image', 'unused-image', 'enum']) await fixture(async f => {
+    let assets = f.assets, enumFile;
+    if (conflict === 'coco') assets = f.source;
+    else if (conflict === 'enum') enumFile = path.join(f.source, 'screen.png');
+    else {
+      assets = path.join(f.source, 'published');
+      fs.mkdirSync(path.join(assets, 'images'), { recursive: true });
+      fs.copyFileSync(path.join(f.source, 'screen.png'), path.join(assets, 'images', 'source.png'));
+      if (conflict === 'used-image') f.data.images[0].file_name = 'published/images/source.png';
+      else f.data.images.push({ ...f.data.images[0], id: 2, file_name: 'published/images/source.png' });
+    }
+    f.write();
+    const before = snapshot(f.source);
+    let called = false;
+    await assert.rejects(f.publish({ format: 'packed', assets, enumFile, renderer: async () => { called = true; } }), /must not replace annotation source files/);
+    assert(!called, 'reject conflicting publication before native rendering');
+    assert.deepEqual(snapshot(f.source), before, conflict);
+  });
+});
+
+test('Packed rejects escaped, absolute, linked and nonregular sources before opening image bytes', async () => {
+  const cases = ['relative-escape', 'absolute', 'windows-drive', 'directory', 'linked-directory'];
+  if (process.platform !== 'win32') cases.push('fifo');
+  for (const kind of cases) await fixture(async f => {
+    await f.publish({ format: 'packed' });
+    const before = snapshot(f.assets);
+    const foreignDirectory = path.join(f.root, 'foreign');
+    fs.mkdirSync(foreignDirectory);
+    const foreign = path.join(foreignDirectory, 'screen.png');
+    fs.copyFileSync(path.join(f.source, 'screen.png'), foreign);
+    let forbidden = foreign;
+    if (kind === 'relative-escape') f.data.images[0].file_name = '../foreign/screen.png';
+    else if (kind === 'absolute') f.data.images[0].file_name = foreign;
+    else if (kind === 'windows-drive') f.data.images[0].file_name = 'C:\\outside.png';
+    else if (kind === 'linked-directory') {
+      fs.symlinkSync(foreignDirectory, path.join(f.source, 'linked'), 'junction');
+      f.data.images[0].file_name = 'linked/screen.png';
+    } else {
+      forbidden = path.join(f.source, 'not-a-file.png');
+      if (kind === 'directory') fs.mkdirSync(forbidden);
+      else require('node:child_process').execFileSync('mkfifo', [forbidden]);
+      f.data.images[0].file_name = 'not-a-file.png';
+    }
+    const open = fs.openSync;
+    let opened = false, rendered = false;
+    fs.openSync = (file, ...args) => {
+      if (String(file) === forbidden) { opened = true; throw new Error('unsafe source opened'); }
+      return open(file, ...args);
+    };
+    try { await assert.rejects(f.publish({ format: 'packed', renderer: async () => { rendered = true; } }), /Could not read template source image/); }
+    finally { fs.openSync = open; }
+    assert(!opened, `${kind}: invalid input was not opened for hashing`);
+    assert(!rendered, `${kind}: renderer was not invoked`);
+    assert.deepEqual(snapshot(f.assets), before, kind);
+  });
+});
+
+test('Split publishes exact native PNG bytes and rejects invalid native file sets, formats and geometry', async () => {
+  for (const fault of ['none', 'extra-file', 'dimensions', 'bmp-as-png', 'jpeg-as-png']) await fixture(async f => {
+    await f.publish();
+    const before = snapshot(f.assets);
+    let expected;
+    const renderer = async request => {
+      await renderTemplateFixture(request);
+      const name = '保存 button_1920x1080_10_20_30x20_2_4.png';
+      const output = path.join(request.outputDirectory, name);
+      const crop = decodeRgba(fs.readFileSync(output));
+      const { PNG } = require('pngjs');
+      expected = PNG.sync.write({ width: crop.width, height: crop.height, data: crop.rgba }, { colorType: 2, inputColorType: 6, deflateLevel: 9 });
+      fs.writeFileSync(output, expected);
+      if (fault === 'extra-file') fs.writeFileSync(path.join(request.outputDirectory, 'extra.txt'), 'invalid extra output');
+      if (fault === 'dimensions') fs.writeFileSync(output, encodePngRgb(1, 1, Buffer.from([1, 2, 3, 255])));
+      if (fault === 'bmp-as-png' || fault === 'jpeg-as-png') {
+        let disguised;
+        if (fault === 'bmp-as-png') {
+          const stride = (crop.width * 3 + 3) & ~3;
+          disguised = Buffer.alloc(54 + stride * crop.height);
+          disguised.write('BM'); disguised.writeUInt32LE(disguised.length, 2); disguised.writeUInt32LE(54, 10);
+          disguised.writeUInt32LE(40, 14); disguised.writeInt32LE(crop.width, 18); disguised.writeInt32LE(crop.height, 22);
+          disguised.writeUInt16LE(1, 26); disguised.writeUInt16LE(24, 28);
+        } else {
+          disguised = require('jpeg-js').encode({ width: crop.width, height: crop.height, data: crop.rgba }, 90).data;
+        }
+        const decoded = decodeRgba(disguised);
+        assert.deepEqual([decoded.width, decoded.height], [crop.width, crop.height], 'the non-PNG image is decodable and has the expected dimensions');
+        fs.writeFileSync(output, disguised);
+      }
+    };
+    if (fault === 'none') {
+      await f.publish({ renderer });
+      assert.deepEqual(fs.readFileSync(path.join(f.target, '保存 button_1920x1080_10_20_30x20_2_4.png')), expected);
+    } else {
+      await assert.rejects(f.publish({ renderer }), fault.endsWith('-as-png') ? /unsupported file/ : undefined);
+      assert.deepEqual(snapshot(f.assets), before);
+    }
   });
 });
 

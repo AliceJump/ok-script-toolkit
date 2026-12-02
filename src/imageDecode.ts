@@ -151,9 +151,14 @@ function decodeBmpRgba(buf: Buffer): { width: number; height: number; rgba: Buff
   return { width, height, rgba };
 }
 
+/** Verify the full PNG signature before accepting a native export as a PNG file. */
+export function hasPngSignature(bytes: Buffer): boolean {
+  return bytes.length >= 8 && bytes.readUInt32BE(0) === 0x89504e47 && bytes.readUInt32BE(4) === 0x0d0a1a0a;
+}
+
 /** 按魔数分发解码：PNG / JPEG / BMP 统一输出 RGBA8 */
 export function decodeRgba(buf: Buffer): { width: number; height: number; rgba: Buffer } {
-  if (buf.length >= 8 && buf.readUInt32BE(0) === 0x89504e47) {
+  if (hasPngSignature(buf)) {
     const transparentColor = validatePngInflate(buf);
     const sixteenBit = buf[24] === 16;
     const decoded = PNG.sync.read(buf, { skipRescale: sixteenBit });

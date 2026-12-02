@@ -313,5 +313,10 @@
   "Enter a non-empty window title pattern.": "Introduce un patrón de título de ventana que no esté vacío.",
   "For example: EndField|Unity": "Por ejemplo: EndField|Unity",
   "Restart the executor to use the updated configuration module.": "Reinicia el ejecutor para utilizar el módulo de configuración actualizado.",
-  "Refresh the task list before starting the executor.": "Actualiza la lista de tareas antes de iniciar el ejecutor."
+  "Refresh the task list before starting the executor.": "Actualiza la lista de tareas antes de iniciar el ejecutor.",
+  "Framework template export timed out. Existing output was kept.": "La exportación de plantillas del framework agotó el tiempo de espera. Se conservó la salida existente.",
+  "Framework template export failed: {error}": "Error al exportar plantillas con el framework: {error}",
+  "Packed template output is incomplete or inconsistent with the annotation source.": "La salida de plantillas Packed está incompleta o no coincide con el origen de las anotaciones.",
+  "Packed template output must not replace annotation source files: {file}": "La salida de plantillas Packed no debe reemplazar los archivos de origen de las anotaciones: {file}",
+  "The annotation source changed during export. Reload it and try again.": "El origen de las anotaciones cambió durante la exportación. Vuelve a cargarlo e inténtalo de nuevo."
 }

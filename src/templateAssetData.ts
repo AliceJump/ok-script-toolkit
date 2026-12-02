@@ -1,29 +1,69 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { createHash } from 'crypto';
 import { decodeRgba, encodePngRgb } from './pngCrop';
-import {
-  AssetPackCancelledError, AssetPackPageTask, AssetPackSourceReadError,
-  isAssetPackPoolInitialized, renderPagesViaPool,
-} from './assetPack';
+import { hasPngSignature } from './imageDecode';
 import { tr } from './localization';
 import { labelEnumNameSetting, templatesDirectory } from './projectConfig';
 import { PYTHON_KEYWORDS, writableClassName } from './labelEnumGuard';
 import { isPathInsideRoot } from './saveToAssetsPure';
 import { authoringReadErrors, captureAuthoring, removeImageBoxes, restoreAuthoring } from './boxResourceStore';
 import { capturePointAuthoring, removeImagePoints, restorePointAuthoring } from './pointResourceStore';
-import { CocoAnnotationData, CocoData, CocoImage, CocoAnnotation, filenameKey, readImageHeaderSize } from './cocoAnnotationData';
+import { CocoAnnotationData, CocoData, filenameKey, parseCocoData } from './cocoAnnotationData';
 import { AUTHORING_FILE_NAME, parseBoxCoco } from './boxResourcePure';
-import { exportSplitTemplates, SplitTemplateExportCancelledError } from './splitTemplateExport';
+import { exportSplitTemplates, readTemplateSourceImage, requireTemplateSourceHashes, SplitTemplateExportCancelledError } from './splitTemplateExport';
 import { TemplateExportFormat } from './splitTemplateFormat';
-import { enumRevisionChanged, readTemplateFileRevision, requireEnumRevision, requireTemplateFileMetadata, requireTemplateFileRevision, TemplateFileRevision } from './templateFileRevision';
+import { FrameworkTemplateExportCancelledError, FrameworkTemplateRenderer, renderFrameworkTemplates } from './frameworkTemplateExport';
+import { enumRevisionChanged, readTemplateFileRevision, readTemplateFileSnapshot, requireEnumRevision, requireTemplateFileMetadata, requireTemplateFileRevision, TemplateFileRevision } from './templateFileRevision';
 import { commitTemplateFile, discardPreparedTemplateFile, prepareTemplateFileMove, prepareTemplateFileWorkspace, probeTemplateFileRestoration, resolveTemplatePhysicalPath, rollbackTemplateFile, templatePathLinkInside, TemplateExportRolledBackError, TemplateFileMove, TemplateRollbackCapture, verifyTemplateBackups } from './templateFileTransaction';
 export { CocoImage, CocoAnnotation, CocoCategory, CocoData, filenameKey } from './cocoAnnotationData';
 
 const COCO_JSON = 'coco_annotations.json';
 
+function containsPath(directory: string, file: string): boolean {
+  const relative = path.relative(directory, file);
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+/** Native Packed keeps source identities even when several images share one page. */
+function validatePackedOutput(source: CocoData, output: CocoData, directory: string): void {
+  const invalid = () => new Error(tr('Packed template output is incomplete or inconsistent with the annotation source.'));
+  const usedImages = new Set(source.annotations.map(annotation => annotation.image_id));
+  const annotations = new Map(source.annotations.map(annotation => [annotation.id, annotation]));
+  const categories = new Map(source.categories.map(category => [category.id, category]));
+  if (output.images.length !== usedImages.size || output.images.some(image => !usedImages.has(image.id))
+    || output.annotations.length !== annotations.size || output.annotations.some(annotation => {
+      const original = annotations.get(annotation.id);
+      return !original || original.image_id !== annotation.image_id || original.category_id !== annotation.category_id;
+    }) || output.categories.length !== categories.size || output.categories.some(category => categories.get(category.id)?.name !== category.name)) {
+    throw invalid();
+  }
+  const pages = new Map<string, { width: number; height: number }>();
+  for (const image of output.images) {
+    if (!/^images\/[0-9]+\.png$/.test(image.file_name)) throw invalid();
+    let page = pages.get(image.file_name);
+    if (!page) {
+      const file = path.join(directory, image.file_name);
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!stat?.isFile() || stat.isSymbolicLink()) throw invalid();
+      try {
+        const bytes = fs.readFileSync(file);
+        if (!hasPngSignature(bytes)) throw invalid();
+        page = decodeRgba(bytes);
+      } catch { throw invalid(); }
+      pages.set(image.file_name, { width: page.width, height: page.height });
+    }
+    if (image.width !== page.width || image.height !== page.height) throw invalid();
+  }
+  const entries = fs.readdirSync(path.join(directory, 'images'), { withFileTypes: true });
+  if (entries.length !== pages.size || entries.some(entry => !entry.isFile() || entry.isSymbolicLink() || !pages.has(`images/${entry.name}`))) throw invalid();
+}
+
 export class TemplateAssetData extends CocoAnnotationData {
-  constructor(root: vscode.WorkspaceFolder | string | undefined, fileName = 'coco_annotations.json') {
+  constructor(root: vscode.WorkspaceFolder | string | undefined, fileName = 'coco_annotations.json',
+    private readonly renderTemplates: FrameworkTemplateRenderer = renderFrameworkTemplates) {
     const rootDir = typeof root === 'string' ? root : root ? root.uri.fsPath : '';
     super(rootDir, templatesDirectory(rootDir), fileName, fileName === AUTHORING_FILE_NAME
       ? text => parseBoxCoco(text, name => this.resolveImageSize(path.join(this.templatesDir, name)))
@@ -32,6 +72,15 @@ export class TemplateAssetData extends CocoAnnotationData {
 
   override setRoot(rootDir: string): void {
     super.setRoot(rootDir, templatesDirectory(rootDir));
+  }
+
+  /** Preserve export metadata from the loaded revision, without changing authoring saves. */
+  private exportSnapshot(): CocoData {
+    const raw = this.revision === undefined ? undefined : JSON.parse(this.revision);
+    const metadata = raw && typeof raw === 'object' && !Array.isArray(raw)
+      && ['images', 'annotations', 'categories'].every(key => Array.isArray(raw[key])) ? raw : {};
+    // The current arrays include unsaved edits; old revision arrays must never replace them.
+    return structuredClone({ ...metadata, ...this.cocoData });
   }
 
   /* ---------- 删除图片文件和COCO数据 ---------- */
@@ -102,22 +151,9 @@ export class TemplateAssetData extends CocoAnnotationData {
   /* ---------- 保存到项目assets（bin-packing + 枚举） ---------- */
 
   /**
-   * 将 ok_templates 中的图片+标注导出到项目 assets 目录。
-   *
-   * split：每个模板独立 PNG，文件名携带原图尺寸和坐标，对齐 generate_templates()。
-   * packed（保留为 API 默认值）：合图与单份 COCO，供旧项目继续使用。
-   *
-   * 对齐 ok-script FeatureSet.compress_coco() 语义：
-   * - 无标注图片：直接复制原图。
-   * - 有标注图片：按原始 (width × height) 分组，同尺寸原图的互不重叠 bbox 打包到
-   *   同一张白色 Canvas（原坐标粘贴），重叠 bbox 分到不同 page。
-   * - COCO annotation bbox 保持原始坐标不变。
-   * - 生成的 COCO image file_name 指向打包后的 PNG。
-   *
-   * page 渲染（PNG 全图解码 + 全画布 level-6 deflate 编码）在 worker 池中并行
-   * 执行，主线程零阻塞；worker 池不可用或中途崩溃时回退到主线程分批渲染
-   * （每个重操作之间让出事件循环）。onProgress 汇报已完成 page 数；传入
-   * cancellationToken 可在渲染中途取消（临时 page 会清理，抛 CancellationError）。
+   * Generate Split or Packed resources with the bound project's native ok-script exporter.
+   * Only private staging files are passed to Python; this host owns enum generation,
+   * destination checks, publication, and rollback. The source COCO remains untouched.
    */
   async saveToAssets(
     targetFolder: string,
@@ -133,8 +169,9 @@ export class TemplateAssetData extends CocoAnnotationData {
   ): Promise<void> {
     if (this.readErrors.length) throw new Error(tr('The annotation source is invalid. Fix the source file before saving or exporting.'));
     if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
-    const sourceData = structuredClone(this.cocoData);
-    const sourceDirectory = this.templateFolder;
+    const sourceData = this.exportSnapshot();
+    const requestedSourceDirectory = this.templateFolder;
+    const sourceDirectory = resolveTemplatePhysicalPath(requestedSourceDirectory);
     const sourceRoot = this.rootDir;
     const enumFile = generateEnum
       ? path.resolve(sourceRoot, enumPath || path.join(targetFolder, 'LabelEnum.py'))
@@ -145,11 +182,30 @@ export class TemplateAssetData extends CocoAnnotationData {
     const originalEnumRevision = enumFile ? expectedEnumRevision ?? readTemplateFileRevision(enumFile) : undefined;
     if (enumFile && originalEnumRevision) requireEnumRevision(enumFile, originalEnumRevision);
     const approvedEnumClassName = enumFile ? enumClassName ?? writableClassName(labelEnumNameSetting(enumFile, sourceRoot, folderUri).value) : undefined;
+    const sourceCocoPath = this.cocoPath;
+    const physicalSourceCoco = resolveTemplatePhysicalPath(sourceCocoPath);
+    const sourceRevision = this.revision;
+    const sourceState = JSON.stringify(sourceData);
+    const sourceDisk = readTemplateFileSnapshot(physicalSourceCoco);
+    const sourceChanged = () => new Error(tr('The annotation source changed during export. Reload it and try again.'));
+    if ((sourceDisk.revision.exists ? sourceDisk.bytes.toString('utf8') : undefined) !== sourceRevision) throw sourceChanged();
+    const requireSourceUnchanged = () => {
+      if (resolveTemplatePhysicalPath(requestedSourceDirectory) !== sourceDirectory
+        || resolveTemplatePhysicalPath(sourceCocoPath) !== physicalSourceCoco) throw sourceChanged();
+      // Switching the shared editor to another project must not rebind this export.
+      // In-memory edits matter only while it still edits the frozen authoring source.
+      if (resolveTemplatePhysicalPath(this.cocoPath) === physicalSourceCoco
+        && resolveTemplatePhysicalPath(this.templateFolder) === sourceDirectory
+        && (this.revision !== sourceRevision || JSON.stringify(this.exportSnapshot()) !== sourceState)) throw sourceChanged();
+      requireTemplateFileRevision(physicalSourceCoco, sourceDisk.revision, sourceChanged);
+    };
     if (format === 'split') {
       try {
         await exportSplitTemplates({
           data: sourceData,
           sourceDirectory,
+          projectRoot: sourceRoot,
+          renderTemplates: this.renderTemplates,
           targetDirectory: path.join(targetFolder, 'templates'),
           enumFile,
           expectedEnumRevision: originalEnumRevision,
@@ -157,15 +213,17 @@ export class TemplateAssetData extends CocoAnnotationData {
           onProgress,
           isCancelled: () => cancellationToken?.isCancellationRequested ?? false,
           beforeCommit,
+          validateSource: requireSourceUnchanged,
         });
       } catch (error) {
-        if (error instanceof SplitTemplateExportCancelledError) throw new vscode.CancellationError();
+        if (error instanceof SplitTemplateExportCancelledError || error instanceof FrameworkTemplateExportCancelledError) throw new vscode.CancellationError();
         throw error;
       }
       return;
     }
     const requestedImagesDir = path.join(targetFolder, 'images');
     const physicalTargetFolder = resolveTemplatePhysicalPath(targetFolder);
+    const physicalSourceDirectory = resolveTemplatePhysicalPath(sourceDirectory);
     const targetImagesDir = path.join(physicalTargetFolder, 'images');
     const physicalImages = resolveTemplatePhysicalPath(targetImagesDir);
     const enumTarget = enumFile ? resolveTemplatePhysicalPath(enumFile) : undefined;
@@ -181,210 +239,99 @@ export class TemplateAssetData extends CocoAnnotationData {
     };
     requireMovableImages();
 
-    // ── 1. 只处理有标注的图片（无标注的原图不放入 assets） ──
-    const annotatedImages = sourceData.images.filter(
-      (img) => sourceData.annotations.some((a) => a.image_id === img.id),
-    );
-
-    // ── 2. 有标注图片：按原始尺寸分组，bin-packing 到 Canvas ──
-    //    对齐 ok-script compress_coco: 同尺寸原图的互不重叠 bbox 打包到同一张 Canvas。
-    //    尺寸只从图片头读取（PNG/JPEG/BMP），失败回退 COCO 记录值，不做整图解码。
-    type AnnotatedEntry = { img: CocoImage; ann: CocoAnnotation };
-    const dimGroups = new Map<string, AnnotatedEntry[]>();
-
-    for (const img of annotatedImages) {
-      const src = path.join(sourceDirectory, img.file_name);
-      if (!fs.existsSync(src)) throw new Error(tr('Could not read template source image: {file}', { file: img.file_name }));
-
-      let imgW = img.width;
-      let imgH = img.height;
-      const headerDims = readImageHeaderSize(src);
-      if (headerDims) {
-        imgW = headerDims.width;
-        imgH = headerDims.height;
-      }
-
-      const annotations = sourceData.annotations.filter((a) => a.image_id === img.id);
-      for (const ann of annotations) {
-        const dimKey = `${imgW}×${imgH}`;
-        if (!dimGroups.has(dimKey)) dimGroups.set(dimKey, []);
-        dimGroups.get(dimKey)!.push({ img: { ...img, width: imgW, height: imgH }, ann });
-      }
-    }
-
-    // ── 3. 每个尺寸组内 bin-packing，先收集全部 page 再统一渲染 ──
-    const pageList: Array<{
-      W: number;
-      H: number;
-      items: Array<{ img: CocoImage; ann: CocoAnnotation }>;
-    }> = [];
-
-    for (const [_dimKey, entries] of dimGroups) {
-      // 从 entries 推导画布尺寸（同组所有 entry 的 img 宽高相同）
-      const W = entries[0].img.width;
-      const H = entries[0].img.height;
-
-      // 构建每张原图的 bbox 区域列表
-      const imgRects = new Map<number, Array<[number, number, number, number]>>();
-      for (const e of entries) {
-        const [bx, by, bw, bh] = e.ann.bbox.map(Math.round) as [number, number, number, number];
-        const rects = imgRects.get(e.img.id) ?? [];
-        rects.push([bx, by, bx + bw, by + bh]); // 存储 [x1,y1,x2,y2] 用于重叠检测
-        imgRects.set(e.img.id, rects);
-      }
-
-      // 所有唯一原图 id
-      const allImgIds = [...new Set(entries.map((e) => e.img.id))];
-
-      // Bin-packing: 将原图分配到 page，互不重叠的原图可共用同一 page
-      const pages: Array<{ imgIds: number[]; occupancy: Array<[number, number, number, number]> }> = [];
-
-      for (const imgId of allImgIds) {
-        const rects = imgRects.get(imgId) ?? [];
-        let assigned = false;
-
-        for (const page of pages) {
-          // 检测该原图的所有 bbox 是否与 page 已有区域冲突
-          let conflict = false;
-          for (const cRect of rects) {
-            for (const pRect of page.occupancy) {
-              if (cRect[0] < pRect[2] && cRect[2] > pRect[0] &&
-                  cRect[1] < pRect[3] && cRect[3] > pRect[1]) {
-                conflict = true;
-                break;
-              }
-            }
-            if (conflict) break;
-          }
-          if (!conflict) {
-            page.imgIds.push(imgId);
-            page.occupancy.push(...rects);
-            assigned = true;
-            break;
-          }
-        }
-
-        if (!assigned) {
-          pages.push({ imgIds: [imgId], occupancy: [...rects] });
+    const cocoTarget = path.join(physicalTargetFolder, COCO_JSON);
+    const sourceFiles = [sourceCocoPath, ...sourceData.images.map(image => path.resolve(sourceDirectory, image.file_name.replace(/\\/g, '/')))];
+    const requireSourceFilesPreserved = () => {
+      for (const source of sourceFiles) {
+        const physicalSource = resolveTemplatePhysicalPath(source);
+        if ([targetImagesDir, physicalImages].some(directory => containsPath(directory, source) || containsPath(directory, physicalSource))
+          || [cocoTarget, enumTarget].some(file => file && resolveTemplatePhysicalPath(file) === physicalSource)
+          || templatePathLinkInside(source, targetImagesDir)) {
+          throw new Error(tr('Packed template output must not replace annotation source files: {file}', { file: source }));
         }
       }
+    };
+    requireSourceFilesPreserved();
 
-      for (const page of pages) {
-        const pageImgIds = new Set(page.imgIds);
-        pageList.push({
-          W,
-          H,
-          items: entries
-            .filter((e) => pageImgIds.has(e.img.id))
-            .map((e) => ({ img: e.img, ann: e.ann })),
-        });
+    // Read the approved source bytes once and require the Python snapshot to match them.
+    const usedImageIds = new Set(sourceData.annotations.map(annotation => annotation.image_id));
+    const sourceHashes: Record<string, string> = {};
+    for (const image of sourceData.images) {
+      if (!usedImageIds.has(image.id)) continue;
+      try {
+        const relative = image.file_name.replace(/\\/g, '/');
+        if (path.isAbsolute(relative) || path.win32.parse(image.file_name).root) throw new Error();
+        const source = path.resolve(sourceDirectory, relative);
+        const resolved = resolveTemplatePhysicalPath(source);
+        if (!containsPath(path.resolve(sourceDirectory), source) || !containsPath(physicalSourceDirectory, resolved)) throw new Error();
+        const version = fs.lstatSync(resolved, { bigint: true });
+        if (!version.isFile()) throw new Error();
+        sourceHashes[String(image.id)] = createHash('sha256')
+          .update(readTemplateSourceImage(source, resolved, version, sourceDirectory, physicalSourceDirectory)).digest('hex');
+      } catch {
+        throw new Error(tr('Could not read template source image: {file}', { file: image.file_name }));
       }
     }
-
-    // 图片和 COCO 落在目标目录内；枚举稍后在其目标目录所在卷单独暂存。
+    const previousOutput = readTemplateFileSnapshot(cocoTarget);
+    const previousCoco = previousOutput.revision.exists ? previousOutput.bytes.toString('utf8') : null;
     fs.mkdirSync(physicalTargetFolder, { recursive: true });
     const stagingRoot = fs.mkdtempSync(path.join(physicalTargetFolder, '.ok-toolkit-export-'));
+    let nativeWorkspace: string | undefined;
     const stagedImagesDir = path.join(stagingRoot, 'images');
+    const stagedCoco = path.join(stagingRoot, COCO_JSON);
     let enumStagingRoot: string | undefined;
     let enumWorkspace: string | undefined;
     let protectedEnum: TemplateFileMove | undefined;
     let preserveStaging = false;
     try {
-    fs.mkdirSync(stagedImagesDir);
-    // ── 4. 构建 page 渲染任务（id/file_name 确定性：第 i 个 page → images/{i+1}.png）──
-    //    同一原图的全部 bbox 归入同一条 source；bin-packing 保证每张原图只出现在
-    //    一个 page，因此整轮渲染每张原图恰好解码一次，无需跨 page 解码缓存。
-    const pageTasks: AssetPackPageTask[] = pageList.map((page, pageIndex) => {
-      const byImage = new Map<number, { imagePath: string; rects: Array<[number, number, number, number]> }>();
-      for (const it of page.items) {
-        const rect = it.ann.bbox.map(Math.round) as [number, number, number, number];
-        const group = byImage.get(it.img.id);
-        if (group) group.rects.push(rect);
-        else byImage.set(it.img.id, { imagePath: path.join(sourceDirectory, it.img.file_name), rects: [rect] });
+    if (containsPath(physicalSourceDirectory, stagingRoot) || containsPath(stagingRoot, physicalSourceDirectory)) {
+      // A legal assets subdirectory must not make Python snapshot its own output.
+      // This workspace owns the helper's sibling snapshots as well as its output.
+      const temporaryParent = resolveTemplatePhysicalPath(os.tmpdir());
+      const parent = containsPath(physicalSourceDirectory, temporaryParent) ? path.dirname(physicalSourceDirectory) : temporaryParent;
+      if (containsPath(physicalSourceDirectory, parent)) {
+        throw new Error(tr('Packed template output must not replace annotation source files: {file}', { file: sourceDirectory }));
       }
-      return {
-        W: page.W,
-        H: page.H,
-        outPath: path.join(stagedImagesDir, `${pageIndex + 1}.png`),
-        sources: [...byImage.values()],
-      };
-    });
-
-    // COCO 元数据与渲染解耦：file_name/bbox 都是确定性的，渲染只产出像素文件
-    const newImages: CocoImage[] = [];
-    const newAnnotations: CocoAnnotation[] = [];
-    let nextAnnId = 1;
-    for (let pageIndex = 0; pageIndex < pageTasks.length; pageIndex++) {
-      const packedImgId = pageIndex + 1;
-      newImages.push({
-        id: packedImgId,
-        file_name: `images/${packedImgId}.png`,
-        width: pageTasks[pageIndex].W,
-        height: pageTasks[pageIndex].H,
+      nativeWorkspace = fs.mkdtempSync(path.join(parent, '.ok-toolkit-native-'));
+    }
+    const generatedDirectory = path.join(nativeWorkspace ?? stagingRoot, 'native');
+    try {
+      await this.renderTemplates({ format: 'packed', sourceDirectory, outputDirectory: generatedDirectory,
+        data: sourceData, previousCoco, sourceHashes }, {
+        projectRoot: sourceRoot, isCancelled: () => cancellationToken?.isCancellationRequested ?? false,
       });
-      for (const it of pageList[pageIndex].items) {
-        const [bx, by, bw, bh] = it.ann.bbox.map(Math.round) as [number, number, number, number];
-        newAnnotations.push({
-          id: nextAnnId++,
-          image_id: packedImgId,
-          category_id: it.ann.category_id,
-          bbox: [bx, by, bw, bh],
-          area: bw * bh,
-          iscrowd: 0,
-        });
-      }
+    } catch (error) {
+      if (error instanceof FrameworkTemplateExportCancelledError) throw new vscode.CancellationError();
+      throw error;
     }
-
-    // ── 5. 渲染全部 page：优先 worker 池并行（解码/deflate 离开主线程），失败回退内联 ──
-    const total = pageTasks.length;
-    if (total > 0 && isAssetPackPoolInitialized()) {
-      try {
-        await renderPagesViaPool(
-          pageTasks,
-          onProgress,
-          () => cancellationToken?.isCancellationRequested ?? false,
-        );
-      } catch (err) {
-        if (err instanceof AssetPackCancelledError) throw new vscode.CancellationError();
-        if (err instanceof AssetPackSourceReadError) {
-          throw new Error(tr('Could not read template source image: {file}', { file: err.files.join(', ') }));
-        }
-        // worker 崩溃等异常：已落盘的 page 保留，缺失的由下面的内联回退补渲
-      }
+    if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
+    requireSourceUnchanged();
+    const generatedCoco = path.join(generatedDirectory, COCO_JSON);
+    const generatedImages = path.join(generatedDirectory, 'images');
+    const parsed = parseCocoData(fs.readFileSync(generatedCoco, 'utf8'));
+    if (parsed.errors.length || !fs.lstatSync(generatedImages).isDirectory()
+      || fs.lstatSync(generatedImages).isSymbolicLink()) {
+      throw new Error(tr('The annotation source is invalid. Fix the source file before saving or exporting.'));
     }
-
-    // 内联回退：只补渲缺失的 page（worker 全部成功时这里一次都不跑）
-    const pageMissing = (outPath: string): boolean => {
-      try { return !fs.existsSync(outPath) || fs.statSync(outPath).size === 0; } catch { return true; }
-    };
-    let completed = total - pageTasks.filter((t) => pageMissing(t.outPath)).length;
-    for (const task of pageTasks) {
-      if (!pageMissing(task.outPath)) continue;
-      if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
-      await this.renderPageInline(task);
-      completed++;
-      onProgress?.(completed, total);
+    const croppedCoco = parsed.data;
+    validatePackedOutput(sourceData, croppedCoco, generatedDirectory);
+    // Keep the existing transaction layout: only validated images and the exact native JSON move.
+    if (nativeWorkspace) {
+      // Native staging may be on another volume; publication still uses local renames.
+      fs.mkdirSync(stagedImagesDir);
+      for (const file of fs.readdirSync(generatedImages)) fs.copyFileSync(path.join(generatedImages, file), path.join(stagedImagesDir, file), fs.constants.COPYFILE_EXCL);
+      fs.copyFileSync(generatedCoco, stagedCoco, fs.constants.COPYFILE_EXCL);
+    } else {
+      fs.renameSync(generatedImages, stagedImagesDir);
+      fs.renameSync(generatedCoco, stagedCoco);
     }
-
-    // ── 6. 构建并写入 COCO JSON ──
-    const croppedCoco: CocoData = {
-      images: newImages,
-      annotations: newAnnotations,
-      categories: [...sourceData.categories],
-    };
-
-    // 清理无引用的分类
-    const usedCatIds = new Set(newAnnotations.map((a) => a.category_id));
-    croppedCoco.categories = croppedCoco.categories.filter((c) => usedCatIds.has(c.id));
-
-    // COCO 与可选枚举也先写到临时目录；任何生成失败都不触碰旧产物。
-    const cocoTarget = path.join(physicalTargetFolder, COCO_JSON);
-    const stagedCoco = path.join(stagingRoot, COCO_JSON);
-    fs.writeFileSync(stagedCoco, JSON.stringify(croppedCoco, null, 2), 'utf-8');
+    const total = new Set(croppedCoco.images.map(image => image.file_name)).size;
+    onProgress?.(total, total);
 
     let stagedEnum: string | undefined;
     if (enumFile && enumTarget) {
-      const labels = croppedCoco.categories.map(c => c.name).sort();
+      const usedCategoryIds = new Set(croppedCoco.annotations.map(annotation => annotation.category_id));
+      const labels = croppedCoco.categories.filter(category => usedCategoryIds.has(category.id)).map(category => category.name).sort();
       if (!enumInImages) {
         // enumFile 可能经挂载点指向另一卷，必须在它自己的父目录暂存与备份。
         const enumParent = path.dirname(enumTarget);
@@ -417,12 +364,16 @@ export class TemplateAssetData extends CocoAnnotationData {
       fs.mkdirSync(path.dirname(move.backup), { recursive: true });
     }
     await beforeCommit?.();
+    // Keep source validation and publication in the same synchronous continuation.
+    requireSourceUnchanged();
+    requireTemplateSourceHashes(sourceData, sourceDirectory, sourceHashes);
     if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
     if (resolveTemplatePhysicalPath(targetFolder) !== physicalTargetFolder || resolveTemplatePhysicalPath(requestedImagesDir) !== physicalImages) {
       throw new Error(tr('Template publishing options changed. Review the selected resources and publish again.'));
     }
     if (enumFile && resolveTemplatePhysicalPath(enumFile) !== enumTarget) throw enumRevisionChanged(enumFile);
     requireMovableImages();
+    requireSourceFilesPreserved();
     if (enumTarget && originalEnumRevision) requireTemplateFileMetadata(enumTarget, originalEnumRevision, () => enumRevisionChanged(enumFile!));
     try {
       for (const move of moves) {
@@ -483,6 +434,9 @@ export class TemplateAssetData extends CocoAnnotationData {
     catch (error) { preserveStaging = true; throw error; }
     } finally {
       if (protectedEnum) discardPreparedTemplateFile(protectedEnum);
+      if (nativeWorkspace) {
+        try { fs.rmSync(nativeWorkspace, { recursive: true, force: true }); } catch { /* Native staging holds no publication backups. */ }
+      }
       // 回滚不完整时保留旧产物备份，供人工恢复。
       if (!preserveStaging) {
         try { fs.rmSync(stagingRoot, { recursive: true, force: true }); } catch { /* 清理失败不改变提交结果 */ }
@@ -494,40 +448,6 @@ export class TemplateAssetData extends CocoAnnotationData {
         }
       }
     }
-  }
-
-  /**
-   * 主线程内联渲染单个 page（worker 池不可用时的回退路径）。
-   * 行为与 worker 版一致：白底画布 + 原坐标粘贴 + RGB level-6 PNG；
-   * 每个重操作（解码/编码）之前让出事件循环，避免长时间冻结扩展宿主。
-   */
-  private async renderPageInline(task: AssetPackPageTask): Promise<void> {
-    const yieldToLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
-    const canvasRgba = Buffer.alloc(task.W * task.H * 4, 255);
-    for (const src of task.sources) {
-      await yieldToLoop();
-      try {
-        const decoded = decodeRgba(fs.readFileSync(src.imagePath));
-        for (const [bx, by, bw, bh] of src.rects) {
-          const x1 = Math.max(0, bx);
-          const y1 = Math.max(0, by);
-          const x2 = Math.min(task.W, bx + bw);
-          const y2 = Math.min(task.H, by + bh);
-          if (x2 > x1 && y2 > y1) {
-            for (let y = y1; y < y2; y++) {
-              const srcStart = (y * decoded.width + x1) * 4;
-              const dstStart = (y * task.W + x1) * 4;
-              decoded.rgba.copy(canvasRgba, dstStart, srcStart, srcStart + (x2 - x1) * 4);
-            }
-          }
-        }
-      } catch {
-        throw new Error(tr('Could not read template source image: {file}', { file: path.basename(src.imagePath) }));
-      }
-    }
-    await yieldToLoop();
-    fs.mkdirSync(path.dirname(task.outPath), { recursive: true });
-    fs.writeFileSync(task.outPath, encodePngRgb(task.W, task.H, canvasRgba));
   }
 
   /**
