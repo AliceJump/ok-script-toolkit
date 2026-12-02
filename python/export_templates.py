@@ -40,7 +40,25 @@ def _inside(path, directory):
 
 def _signature(value):
     return (value.st_dev, value.st_ino, value.st_mode, value.st_size,
-            value.st_mtime_ns, value.st_ctime_ns)
+            value.st_mtime_ns, value.st_ctime_ns, getattr(value, "st_birthtime_ns", None))
+
+
+def _matches_open_file(path_info, descriptor_info):
+    """Match the opened file without mixing Windows' two ctime meanings.
+
+    Windows stat(path) and fstat(fd) can report creation time and change time
+    respectively as st_ctime_ns. Compare their common fields here, then check
+    each API's complete signature independently before and after reading.
+    """
+    if os.name != "nt":
+        return _signature(path_info) == _signature(descriptor_info)
+    common = ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns")
+    if any(getattr(path_info, key) != getattr(descriptor_info, key) for key in common):
+        return False
+    path_birth = getattr(path_info, "st_birthtime_ns", None)
+    descriptor_birth = getattr(descriptor_info, "st_birthtime_ns", None)
+    return (path_birth is None or descriptor_birth is None
+            or path_birth == descriptor_birth)
 
 
 def _require_source_root(path, resolved, identity):
@@ -62,13 +80,14 @@ def _snapshot_image(source_path, source_root, resolved_root, identity, destinati
         raise ExportRequestError(f"Source image is not a regular file: {source_path.name}")
     digest = hashlib.sha256()
     with source_path.open("rb") as source, destination.open("xb") as target:
-        if _signature(os.fstat(source.fileno())) != _signature(before):
+        opened = os.fstat(source.fileno())
+        if not _matches_open_file(before, opened):
             raise ExportRequestError(f"Source image changed before reading: {source_path.name}")
         while block := source.read(1024 * 1024):
             digest.update(block)
             target.write(block)
         after = os.fstat(source.fileno())
-    if (_signature(before) != _signature(after)
+    if (_signature(opened) != _signature(after)
             or source_path.resolve(strict=True) != resolved
             or _signature(source_path.stat()) != _signature(before)):
         raise ExportRequestError(f"Source image changed during export: {source_path.name}")
