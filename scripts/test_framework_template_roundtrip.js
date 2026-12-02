@@ -169,7 +169,7 @@ async function main() {
       assert.equal(outputData.categories[0].custom, 'category-metadata');
     }
   }
-  assert.deepEqual(fs.readFileSync(path.join(project, 'native-calls.log'), 'utf8').trim().split('\n'),
+  assert.deepEqual(fs.readFileSync(path.join(project, 'native-calls.log'), 'utf8').trim().split(/\r?\n/),
     ['generate_templates', 'generate_templates', 'compress_copy_coco', 'compress_copy_coco'],
     'the actual CLI called the original native APIs for every host export');
   console.log('PASS native host roundtrip: default renderer, real CLI, Split/Packed bytes, repeat stability, source and metadata preservation');
