@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { createHash } from 'crypto';
 import type { CocoData } from './cocoAnnotationData';
-import { decodeRgba, encodePngRgb } from './pngCrop';
+import { decodeRgba } from './pngCrop';
 import { tr } from './localization';
 import { parseSplitTemplateFilename, roundTemplateCoordinate, splitTemplateFilenameKey } from './splitTemplateFormat';
 import { enumRevisionChanged, readTemplateFileRevision, requireEnumRevision, requireTemplateFileMetadata, TemplateFileRevision, TEMPLATE_FILE_READ_FLAGS } from './templateFileRevision';
@@ -11,6 +11,22 @@ import { FrameworkTemplateRenderer, renderFrameworkTemplates } from './framework
 import { commitTemplateFile, discardPreparedTemplateFile, prepareTemplateFileMove, prepareTemplateFileWorkspace, probeTemplateFileRestoration, rollbackTemplateFile, TemplateExportRolledBackError, TemplateFileMove, TemplateRollbackCapture, verifyTemplateBackups } from './templateFileTransaction';
 
 export class SplitTemplateExportCancelledError extends Error {}
+
+/** Duplicate names compare RGB samples, without encoding a second set of PNGs. */
+function cropRgbHash(image: ReturnType<typeof decodeRgba>, x: number, y: number, width: number, height: number): string {
+  const hash = createHash('sha256');
+  const row = Buffer.allocUnsafe(width * 3);
+  for (let dy = 0; dy < height; dy++) {
+    let source = ((y + dy) * image.width + x) * 4;
+    for (let offset = 0; offset < row.length; offset += 3, source += 4) {
+      row[offset] = image.rgba[source];
+      row[offset + 1] = image.rgba[source + 1];
+      row[offset + 2] = image.rgba[source + 2];
+    }
+    hash.update(row);
+  }
+  return hash.digest('hex');
+}
 
 interface SplitTemplateExportOptions {
   data: CocoData;
@@ -129,6 +145,7 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
   const images = new Map(data.images.map(image => [image.id, image]));
   const categories = new Map(data.categories.map(category => [category.id, category.name]));
   const sourceRoot = physicalPath(sourceDirectory);
+  const nameCounts = new Map<string, number>();
   // Group by source so multiple annotations decode the same full-size screenshot only once.
   const groups = new Map<string, { resolved: string; version: fs.BigIntStats; annotations: typeof data.annotations }>();
   for (const annotation of data.annotations) {
@@ -136,6 +153,8 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
     if (!image || !categories.has(annotation.category_id)) {
       throw new Error(tr('The annotation source is invalid. Fix the source file before saving or exporting.'));
     }
+    const name = categories.get(annotation.category_id)!;
+    nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
     const source = path.resolve(sourceDirectory, image.file_name);
     if (!within(sourceDirectory, source) || !fs.existsSync(source)) {
       throw new Error(tr('Could not read template source image: {file}', { file: image.file_name }));
@@ -154,16 +173,14 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
   fs.mkdirSync(targetDirectory, { recursive: true });
   const stagingRoot = fs.mkdtempSync(path.join(targetDirectory, '.ok-toolkit-split-'));
   const stagedDirectory = path.join(stagingRoot, 'new');
-  const validationDirectory = path.join(stagingRoot, 'validation');
   let enumStagingRoot: string | undefined;
   let preserveStaging = false;
   const workspaces = new Map<string, string>();
   const moves: TemplateFileMove[] = [];
   try {
     fs.mkdirSync(stagedDirectory);
-    fs.mkdirSync(validationDirectory);
     const sourceHashes: Record<string, string> = {};
-    const seen = new Map<string, { filename: string; width: number; height: number }>();
+    const seen = new Map<string, { filename: string; width: number; height: number; rgbHash?: string }>();
     const filenames = new Set<string>();
     let completed = 0;
     for (const [source, { resolved, version, annotations }] of groups) {
@@ -195,19 +212,14 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
         }
         const width = x2 - x1;
         const height = y2 - y1;
-        const pixels = Buffer.alloc(width * height * 4, 255);
-        if (!name.startsWith('box_')) {
-          for (let row = 0; row < height; row++) {
-            const offset = ((y1 + row) * decoded.width + x1) * 4;
-            decoded.rgba.copy(pixels, row * width * 4, offset, offset + width * 4);
-          }
-        }
-        // ok-script reads RGB, so alpha differences do not make distinct templates.
-        for (let alpha = 3; alpha < pixels.length; alpha += 4) pixels[alpha] = 255;
+        // Unique names need only geometry checks. box_ templates are uniformly white;
+        // other repeated names compare RGB, because the framework ignores alpha.
+        const rgbHash = nameCounts.get(name)! > 1 && !name.startsWith('box_')
+          ? cropRgbHash(decoded, x1, y1, width, height) : undefined;
         const previous = seen.get(name);
         if (previous) {
           if (previous.filename !== filename || previous.width !== width || previous.height !== height
-            || !decodeRgba(fs.readFileSync(path.join(validationDirectory, filename))).rgba.equals(pixels)) {
+            || previous.rgbHash !== rgbHash) {
             throw new Error(tr('Multiple different split templates use the same name: {name}', { name }));
           }
         } else {
@@ -220,15 +232,14 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
             throw new Error(tr('Split template folder contains an unsupported file: {file}', { file: filename }));
           }
           filenames.add(folded);
-          seen.set(name, { filename, width, height });
-          fs.writeFileSync(path.join(validationDirectory, filename), encodePngRgb(width, height, pixels));
+          seen.set(name, { filename, width, height, rgbHash });
         }
         onProgress?.(++completed, data.annotations.length);
       }
     }
 
-    // The native exporter supplies the bytes that will be published. Local crops above
-    // validate source identity, geometry, and duplicates; they are never published.
+    // Only the native exporter encodes crops; source identity, geometry and duplicate
+    // RGB samples were validated above without creating temporary image files.
     await renderTemplates({ format: 'split', sourceDirectory, outputDirectory: stagedDirectory,
       data, sourceHashes }, { projectRoot, isCancelled });
     cancelled();

@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -32,6 +33,146 @@ import export_templates as bridge
 def snapshot(directory):
     return {path.relative_to(directory).as_posix(): path.read_bytes()
             for path in directory.rglob("*") if path.is_file()}
+
+
+def stat_info(actual, **changes):
+    fields = ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns", "st_ctime_ns")
+    values = {key: getattr(actual, key) for key in fields}
+    if hasattr(actual, "st_birthtime_ns"):
+        values["st_birthtime_ns"] = actual.st_birthtime_ns
+    return SimpleNamespace(**(values | changes))
+
+
+class SnapshotSource:
+    """An actual file with controlled path metadata and an optional read hook."""
+    def __init__(self, path, stat_function, read_hook):
+        self.path, self.stat, self.read_hook = path, stat_function, read_hook
+        self.name = path.name
+
+    def resolve(self, **kwargs):
+        return self.path.resolve(**kwargs)
+
+    @contextlib.contextmanager
+    def open(self, *args, **kwargs):
+        with self.path.open(*args, **kwargs) as stream:
+            def read(size):
+                block = stream.read(size)
+                if block and self.read_hook is not None:
+                    hook, self.read_hook = self.read_hook, None
+                    hook()
+                return block
+            yield SimpleNamespace(fileno=stream.fileno, read=read)
+
+
+class SnapshotStatTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(make_tmp_dir("native-export-stat"))
+        self.source = self.root / "source.bin"
+        self.data = b"original bytes for export snapshot"
+        self.source.write_bytes(self.data)
+        root_stat = self.root.stat()
+        self.identity = root_stat.st_dev, root_stat.st_ino
+        self.expected_hash = hashlib.sha256(self.data).hexdigest()
+
+    @contextlib.contextmanager
+    def windows(self, *, fd_change=None, path_change=None, read_hook=None, name="nt"):
+        fd_calls = 0
+        path_calls = 0
+
+        def fd_stat(fd):
+            nonlocal fd_calls
+            fd_calls += 1
+            value = stat_info(os.fstat(fd), st_ctime_ns=222, st_birthtime_ns=111)
+            return fd_change(value, fd_calls) if fd_change else value
+
+        def path_stat():
+            nonlocal path_calls
+            path_calls += 1
+            value = stat_info(self.source.stat(), st_ctime_ns=111, st_birthtime_ns=111)
+            return path_change(value, path_calls) if path_change else value
+
+        # Do not change the process-wide os.name: pathlib must keep using the
+        # real filesystem while only the bridge sees Windows stat semantics.
+        class OSProxy:
+            def __getattr__(self, key):
+                return getattr(os, key)
+        proxy = OSProxy()
+        proxy.name, proxy.fstat = name, fd_stat
+        with patch.object(bridge, "os", proxy):
+            yield SnapshotSource(self.source, path_stat, read_hook)
+
+    def copy_snapshot(self, source=None, expected_hash=None, destination="snapshot.bin"):
+        target = self.root / destination
+        bridge._snapshot_image(source if source is not None else self.source,
+                               self.root, self.root.resolve(), self.identity, target,
+                               self.expected_hash if expected_hash is None else expected_hash)
+        return target.read_bytes()
+
+    def test_windows_path_and_descriptor_ctimes_can_differ_for_unchanged_file(self):
+        with self.windows() as source:
+            self.assertEqual(self.copy_snapshot(source), self.data)
+        self.assertEqual(self.source.read_bytes(), self.data)
+
+    def test_real_platform_unchanged_file_copies_exact_bytes(self):
+        self.assertEqual(self.copy_snapshot(), self.data)
+
+    def test_opened_file_identity_size_and_mtime_must_match(self):
+        for field in ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns"):
+            with self.subTest(field=field):
+                def change(value, _count):
+                    return stat_info(value, **{field: getattr(value, field) + 1})
+                with self.windows(fd_change=change) as source:
+                    with self.assertRaisesRegex(bridge.ExportRequestError, "before reading"):
+                        self.copy_snapshot(source, destination=field)
+
+    def test_windows_birthtime_mismatch_rejects_opened_file(self):
+        def change(value, _count):
+            return stat_info(value, st_ctime_ns=111, st_birthtime_ns=333)
+        with self.windows(fd_change=change) as source:
+            with self.assertRaisesRegex(bridge.ExportRequestError, "before reading"):
+                self.copy_snapshot(source)
+
+    def test_windows_without_birthtime_still_accepts_unchanged_file(self):
+        def without_birthtime(value, _count):
+            del value.st_birthtime_ns
+            return value
+        with self.windows(fd_change=without_birthtime, path_change=without_birthtime) as source:
+            self.assertEqual(self.copy_snapshot(source), self.data)
+
+    def test_each_api_keeps_checking_ctime_and_birthtime_after_read(self):
+        for api in ("fd", "path"):
+            for field in ("st_ctime_ns", "st_birthtime_ns"):
+                with self.subTest(api=api, field=field):
+                    def change(value, count):
+                        return stat_info(value, **{field: getattr(value, field) + (count > 1)})
+                    with self.windows(**{api + "_change": change}) as source:
+                        with self.assertRaisesRegex(bridge.ExportRequestError, "during export"):
+                            self.copy_snapshot(source, destination=api + field)
+
+    def test_real_same_size_edit_during_read_is_rejected(self):
+        prior = self.source.stat()
+
+        def edit():
+            with self.source.open("r+b") as writer:
+                writer.write(b"X" * len(self.data))
+                writer.flush()
+                os.fsync(writer.fileno())
+            os.utime(self.source, ns=(prior.st_atime_ns, prior.st_mtime_ns + 1_000_000_000))
+
+        with self.windows(read_hook=edit) as source:
+            with self.assertRaisesRegex(bridge.ExportRequestError, "during export"):
+                self.copy_snapshot(source)
+        self.assertEqual(self.source.read_bytes(), b"X" * len(self.data))
+
+    def test_expected_source_hash_is_still_enforced(self):
+        with self.windows() as source:
+            with self.assertRaisesRegex(bridge.ExportRequestError, "hash changed"):
+                self.copy_snapshot(source, expected_hash="0" * 64)
+
+    def test_other_platforms_still_compare_cross_api_ctime(self):
+        with self.windows(name="posix") as source:
+            with self.assertRaisesRegex(bridge.ExportRequestError, "before reading"):
+                self.copy_snapshot(source)
 
 
 class ExportContractTest(unittest.TestCase):
@@ -92,22 +233,24 @@ class ExportContractTest(unittest.TestCase):
 
     def test_path_replacement_during_copy_fails(self):
         original_stat = Path.stat
-        reads = 0
+        original_fstat = os.fstat
+        descriptor_reads = 0
+
+        def descriptor_stat(fd):
+            nonlocal descriptor_reads
+            descriptor_reads += 1
+            return original_fstat(fd)
 
         def swapped(path, *args, **kwargs):
-            nonlocal reads
             value = original_stat(path, *args, **kwargs)
-            if path == self.source_image:
-                reads += 1
-                if reads >= 3:
-                    class Changed:
-                        st_dev, st_ino, st_mode = value.st_dev, value.st_ino, value.st_mode
-                        st_size, st_ctime_ns = value.st_size, value.st_ctime_ns
-                        st_mtime_ns = value.st_mtime_ns + 1
-                    return Changed()
+            # resolve() uses a different number of stat calls on each platform;
+            # replace path metadata only after the descriptor's final check.
+            if path == self.source_image and descriptor_reads >= 2:
+                return stat_info(value, st_mtime_ns=value.st_mtime_ns + 1)
             return value
 
-        with patch.object(bridge, "_native_exporter"), patch.object(Path, "stat", swapped):
+        with patch.object(bridge, "_native_exporter"), patch.object(Path, "stat", swapped), \
+                patch.object(os, "fstat", descriptor_stat):
             self.reject("changed during export")
 
     def test_source_symlink_outside_root_is_rejected(self):
