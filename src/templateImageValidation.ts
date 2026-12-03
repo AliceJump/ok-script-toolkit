@@ -8,6 +8,11 @@ type ImageSize = Readonly<{ width: number; height: number }>;
 const validatedSizes = new Map<string, ImageSize>();
 const MAX_VALIDATED_IMAGES = 1024;
 
+/** A caller that just hashed complete source bytes may reuse verified dimensions. */
+export function cachedTemplateImageSize(sha256: string): ImageSize | undefined {
+  return validatedSizes.get(sha256);
+}
+
 /** Fully decode new content; identical bytes need only a fresh content hash. */
 export function validatedTemplateImageSize(bytes: Buffer): ImageSize {
   const digest = createHash('sha256').update(bytes).digest('hex');

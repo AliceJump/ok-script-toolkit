@@ -377,6 +377,167 @@ test('an all-unchanged export still verifies the actual source bytes after the f
   assert.deepEqual(fs.readFileSync(path.join(f.source, 'screen.png')), bytes);
 }));
 
+test('parallel Split validation waits for the active renderer to exit before cleaning up on host failure or cancellation', async () => {
+  for (const reason of ['geometry', 'cancel']) await fixture(async f => {
+    await f.publish();
+    const before = snapshot(f.target);
+    if (reason === 'geometry') f.data.annotations[0].bbox[2] = 100;
+    const token = { isCancellationRequested: false };
+    let release;
+    const exit = new Promise(resolve => { release = resolve; });
+    let context, staged, exited = false, finished = false;
+    const pending = f.publish({ token, renderer: async (request, nativeContext) => {
+      context = nativeContext;
+      staged = request.outputDirectory;
+      if (reason === 'cancel') token.isCancellationRequested = true;
+      await exit;
+      assert(fs.existsSync(staged), 'the renderer may still write until it exits');
+      fs.writeFileSync(path.join(staged, 'last-native-write.txt'), 'private unfinished output');
+      exited = true;
+      throw new Error('native stopped after host abort');
+    } }).then(() => { finished = true; return undefined; }, error => { finished = true; return error; });
+    try {
+      for (let turn = 0; turn < 100 && !context?.isCancelled(); turn++) await new Promise(resolve => setImmediate(resolve));
+      assert(context?.isCancelled(), 'host failure or cancellation signals the active renderer');
+      assert.equal(finished, false, 'the export cannot settle while native writes remain possible');
+      assert.equal(exited, false);
+      assert(fs.existsSync(staged));
+      release();
+      const error = await pending;
+      assert(reason === 'cancel' ? error instanceof CancellationError : /Invalid split template geometry/.test(error?.message),
+        'the host error takes priority over the native abort failure');
+      assert(exited);
+      assert(!fs.existsSync(path.dirname(staged)), 'staging is cleaned only after renderer exit');
+      assert.deepEqual(snapshot(f.target), before);
+    } finally { release(); await pending; }
+  });
+});
+
+test('unsafe Split labels are rejected before a parallel native renderer can start', () => fixture(async f => {
+  await f.publish();
+  const before = snapshot(f.target);
+  let renders = 0;
+  for (const name of ['../../escaped', '/absolute', 'C:\\escaped', 'bad/name', 'bad\\name', 'CON.foo', 'a\nname', '\uD800']) {
+    f.data.categories[0].name = name;
+    await assert.rejects(f.publish({ renderer: async () => { renders++; throw new Error('unsafe native invocation'); } }), /Invalid split template filename/);
+  }
+  assert.equal(renders, 0, 'private staging is not a sandbox for an unvalidated label path');
+  assert.deepEqual(snapshot(f.target), before);
+}));
+
+test('early native rejections are handled immediately while host validation retains error priority', async () => {
+  for (const hostInvalid of [false, true]) await fixture(async f => {
+    await f.publish();
+    const before = snapshot(f.target);
+    if (hostInvalid) f.data.annotations[0].bbox[2] = 100;
+    const failure = new Error('native rejected before host geometry finished');
+    const unhandled = [];
+    const listener = error => unhandled.push(error);
+    process.on('unhandledRejection', listener);
+    try {
+      for (const synchronous of [false, true]) {
+        await assert.rejects(f.publish({ renderer: () => {
+          if (synchronous) throw failure;
+          return Promise.reject(failure);
+        } }), error => hostInvalid ? /Invalid split template geometry/.test(error.message) : error === failure);
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      assert.deepEqual(unhandled, []);
+      assert.deepEqual(snapshot(f.target), before);
+    } finally { process.off('unhandledRejection', listener); }
+  });
+});
+
+test('completed parallel rendering adds no async gap between final backup verification and cleanup', () => fixture(async f => {
+  await f.publish();
+  changeCropSizes(f);
+  const transactions = require('../out/templateFileTransaction');
+  const verify = transactions.verifyTemplateBackups;
+  const remove = fs.rmSync;
+  let verified = false, microtaskRan = false, cleaned = false, yieldedBeforeCleanup = false;
+  transactions.verifyTemplateBackups = (...args) => {
+    const result = verify(...args);
+    verified = true;
+    queueMicrotask(() => { microtaskRan = true; });
+    return result;
+  };
+  fs.rmSync = (file, ...args) => {
+    if (verified && path.basename(String(file)).startsWith('.ok-toolkit-')) {
+      cleaned = true;
+      yieldedBeforeCleanup ||= microtaskRan;
+    }
+    return remove(file, ...args);
+  };
+  try { await f.publish(); }
+  finally { transactions.verifyTemplateBackups = verify; fs.rmSync = remove; }
+  assert(verified && cleaned);
+  assert.equal(yieldedBeforeCleanup, false, 'a settled renderer does not add a new backup modification window');
+}));
+
+test('warm source dimensions avoid a second host read while duplicate RGB still reads pixels and final source checks remain', async () => {
+  for (const duplicate of [false, true]) await fixture(async f => {
+    await f.publish();
+    if (duplicate) f.data.annotations.push({ ...f.data.annotations[0], id: 4, bbox: [...f.data.annotations[0].bbox] });
+    const source = path.join(f.source, 'screen.png');
+    let nativeFinished = false, finalCallback = false, validationReads = 0, finalReads = 0;
+    const open = fs.openSync;
+    fs.openSync = (file, flags, ...args) => {
+      if (file === source && isReadFlag(flags)) {
+        if (finalCallback) finalReads++;
+        else if (nativeFinished) validationReads++;
+      }
+      return open(file, flags, ...args);
+    };
+    try {
+      await f.publish({ renderer: async request => {
+        await renderTemplateFixture(request);
+        nativeFinished = true;
+      }, beforeCommit: async () => { finalCallback = true; } });
+    } finally { fs.openSync = open; }
+    assert.equal(validationReads, duplicate ? 1 : 0, 'only duplicate RGB validation rereads a warm source');
+    assert(finalReads > 0, 'content is still rechecked after the final async callback');
+  });
+});
+
+test('source changes between hashing and parallel validation fail without publication, including hidden metadata changes', async () => {
+  for (const hideMetadata of [false, true]) await fixture(async f => {
+    await f.publish();
+    const before = snapshot(f.target);
+    const source = path.join(f.source, 'screen.png');
+    const image = pixels(30, 20, hideMetadata ? 104 : 103);
+    const bytes = encodePngRgb(image.width, image.height, image.rgba);
+    const digest = require('node:crypto').createHash('sha256').update(bytes).digest('hex');
+    assert.equal(require('../out/templateImageValidation').cachedTemplateImageSize(digest), undefined, 'use a cold source requiring host validation');
+    fs.writeFileSync(source, bytes);
+    const fixed = new Date('2025-01-01T00:00:00.000Z');
+    fs.utimesSync(source, fixed, fixed);
+    const version = fs.lstatSync(source, { bigint: true });
+    const external = Buffer.from(bytes);
+    external[external.length - 1] ^= 1;
+    const open = fs.openSync, lstat = fs.lstatSync, fstat = fs.fstatSync;
+    const descriptors = new Set();
+    let changed = false;
+    fs.openSync = (file, ...args) => {
+      const descriptor = open(file, ...args);
+      if (file === source) descriptors.add(descriptor);
+      return descriptor;
+    };
+    fs.lstatSync = (file, ...args) => hideMetadata && changed && file === source ? version : lstat(file, ...args);
+    fs.fstatSync = (descriptor, ...args) => hideMetadata && changed && descriptors.has(descriptor) ? version : fstat(descriptor, ...args);
+    try {
+      await assert.rejects(f.publish({ renderer: async request => {
+        assert.equal(request.sourceHashes['1'], digest);
+        fs.writeFileSync(source, external);
+        fs.utimesSync(source, fixed, fixed);
+        changed = true;
+      } }), hideMetadata ? /annotation source changed during export/ : /Could not read template source image/);
+    } finally { fs.openSync = open; fs.lstatSync = lstat; fs.fstatSync = fstat; }
+    assert(changed);
+    assert.deepEqual(fs.readFileSync(source), external);
+    assert.deepEqual(snapshot(f.target), before);
+  });
+});
+
 test('Unicode filename collisions use casefold instead of lowercase', () => fixture(async f => {
   f.data.categories[0].name = 'Straße';
   f.data.categories[1].name = 'STRASSE';

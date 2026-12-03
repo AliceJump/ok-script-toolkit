@@ -65,18 +65,21 @@ console.log('ok  image decoder: BMP channel masks / alpha and explicit Split JPE
 
 // Export validation can remember dimensions only after a complete decode. A
 // changed byte sequence must be validated again even with identical dimensions.
-const { validatedTemplateImageSize } = require('../out/templateImageValidation');
+const { cachedTemplateImageSize, validatedTemplateImageSize } = require('../out/templateImageValidation');
 const { PNG } = require('pngjs');
 const image = new PNG({ width: 3, height: 2 });
 image.data.fill(127);
 const encoded = PNG.sync.write(image);
+const encodedHash = require('node:crypto').createHash('sha256').update(encoded).digest('hex');
 const originalPngRead = PNG.sync.read;
 let pngDecodes = 0;
 PNG.sync.read = function (...args) { pngDecodes++; return originalPngRead.apply(this, args); };
 try {
+  assert.strictEqual(cachedTemplateImageSize(encodedHash), undefined, 'unvalidated bytes have no reusable dimensions');
   const size = validatedTemplateImageSize(encoded);
   assert.deepStrictEqual(size, { width: 3, height: 2 });
   assert.strictEqual(pngDecodes, 1);
+  assert.strictEqual(cachedTemplateImageSize(encodedHash), size, 'a freshly computed digest can reuse the immutable size without another decode');
   assert.deepStrictEqual(validatedTemplateImageSize(Buffer.from(encoded)), size);
   assert.strictEqual(pngDecodes, 1, 'identical content at a different buffer/location reuses successful validation');
   assert.throws(() => { size.width = 100; }, TypeError, 'callers cannot corrupt cached dimensions');
@@ -89,6 +92,7 @@ try {
   for (let index = 0; index < 1024; index++) {
     validatedTemplateImageSize(bmp({ headerSize: 40, compression: 0, pixel: index }));
   }
+  assert.strictEqual(cachedTemplateImageSize(encodedHash), undefined, 'the read-only lookup respects eviction');
   validatedTemplateImageSize(encoded);
   assert.strictEqual(pngDecodes, beforeRepeat + 1, 'the bounded cache evicts old entries and decodes them again');
 } finally { PNG.sync.read = originalPngRead; }
