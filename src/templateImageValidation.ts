@@ -10,16 +10,19 @@ const MAX_VALIDATED_IMAGES = 1024;
 
 /** A caller that just hashed complete source bytes may reuse verified dimensions. */
 export function cachedTemplateImageSize(sha256: string): ImageSize | undefined {
-  return validatedSizes.get(sha256);
+  const cached = validatedSizes.get(sha256);
+  if (cached) {
+    validatedSizes.delete(sha256);
+    validatedSizes.set(sha256, cached);
+  }
+  return cached;
 }
 
 /** Fully decode new content; identical bytes need only a fresh content hash. */
 export function validatedTemplateImageSize(bytes: Buffer): ImageSize {
   const digest = createHash('sha256').update(bytes).digest('hex');
-  const cached = validatedSizes.get(digest);
+  const cached = cachedTemplateImageSize(digest);
   if (cached) {
-    validatedSizes.delete(digest);
-    validatedSizes.set(digest, cached);
     return cached;
   }
   const { width, height } = decodeRgba(bytes);

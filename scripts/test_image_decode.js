@@ -89,10 +89,16 @@ try {
   const beforeRepeat = pngDecodes;
   assert.deepStrictEqual(validatedTemplateImageSize(encoded), { width: 3, height: 2 });
   assert.strictEqual(pngDecodes, beforeRepeat, 'failed validation must not replace an earlier valid entry');
-  for (let index = 0; index < 1024; index++) {
+  for (let index = 0; index < 1023; index++) {
     validatedTemplateImageSize(bmp({ headerSize: 40, compression: 0, pixel: index }));
   }
-  assert.strictEqual(cachedTemplateImageSize(encodedHash), undefined, 'the read-only lookup respects eviction');
+  assert.strictEqual(cachedTemplateImageSize(encodedHash), size);
+  validatedTemplateImageSize(bmp({ headerSize: 40, compression: 0, pixel: 1023 }));
+  assert.strictEqual(cachedTemplateImageSize(encodedHash), size, 'hot digest lookups refresh LRU use even without another decode');
+  for (let index = 1024; index < 2048; index++) {
+    validatedTemplateImageSize(bmp({ headerSize: 40, compression: 0, pixel: index }));
+  }
+  assert.strictEqual(cachedTemplateImageSize(encodedHash), undefined, 'digest lookup respects eviction');
   validatedTemplateImageSize(encoded);
   assert.strictEqual(pngDecodes, beforeRepeat + 1, 'the bounded cache evicts old entries and decodes them again');
 } finally { PNG.sync.read = originalPngRead; }
