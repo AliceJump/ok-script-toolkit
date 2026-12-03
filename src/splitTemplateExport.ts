@@ -7,6 +7,7 @@ import { tr } from './localization';
 import { parseSplitTemplateFilename, roundTemplateCoordinate, splitTemplateFilenameKey } from './splitTemplateFormat';
 import { enumRevisionChanged, readTemplateFileRevision, requireEnumRevision, requireTemplateFileMetadata, requireTemplateFileRevision, TemplateFileRevision, TEMPLATE_FILE_READ_FLAGS } from './templateFileRevision';
 import { hasPngSignature, requireUnorientedSplitImage } from './imageDecode';
+import { validatedTemplateImageSize } from './templateImageValidation';
 import { FrameworkTemplateRenderer, renderFrameworkTemplates } from './frameworkTemplateExport';
 import { commitTemplateFile, discardPreparedTemplateFile, prepareTemplateFileMove, prepareTemplateFileWorkspace, probeTemplateFileRestoration, rollbackTemplateFile, TemplateExportRolledBackError, TemplateFileMove, TemplateRollbackCapture, verifyTemplateBackups } from './templateFileTransaction';
 
@@ -191,7 +192,8 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
     let completed = 0;
     for (const [source, { resolved, version, annotations }] of groups) {
       await yieldToLoop();
-      let decoded: ReturnType<typeof decodeRgba>;
+      let dimensions: { width: number; height: number };
+      let decoded: ReturnType<typeof decodeRgba> | undefined;
       let bytes: Buffer;
       try {
         bytes = readTemplateSourceImage(source, resolved, version, sourceDirectory, sourceRoot);
@@ -201,7 +203,14 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
       const digest = createHash('sha256').update(bytes).digest('hex');
       for (const annotation of annotations) sourceHashes[String(annotation.image_id)] = digest;
       requireUnorientedSplitImage(bytes);
-      try { decoded = decodeRgba(bytes); }
+      try {
+        const needsPixels = annotations.some(annotation => {
+          const name = categories.get(annotation.category_id)!;
+          return nameCounts.get(name)! > 1 && !name.startsWith('box_');
+        });
+        if (needsPixels) decoded = decodeRgba(bytes);
+        dimensions = decoded ?? validatedTemplateImageSize(bytes);
+      }
       catch { throw new Error(tr('Could not read template source image: {file}', { file: path.basename(source) })); }
       for (const annotation of annotations) {
         await yieldToLoop();
@@ -209,10 +218,10 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
         const [x, y, w, h] = annotation.bbox;
         const [x1, y1, x2, y2] = [x, y, x + w, y + h].map(roundTemplateCoordinate);
         if (!name || ![x, y, w, h, x1, y1, x2, y2].every(Number.isFinite)
-          || x1 < 0 || y1 < 0 || x2 > decoded.width || y2 > decoded.height || x2 <= x1 || y2 <= y1) {
+          || x1 < 0 || y1 < 0 || x2 > dimensions.width || y2 > dimensions.height || x2 <= x1 || y2 <= y1) {
           throw new Error(tr('Invalid split template geometry: {name}', { name }));
         }
-        const filename = `${name}_${decoded.width}x${decoded.height}_${x1}_${y1}.png`;
+        const filename = `${name}_${dimensions.width}x${dimensions.height}_${x1}_${y1}.png`;
         if (!parseSplitTemplateFilename(filename)) {
           throw new Error(tr('Invalid split template filename: {file}', { file: filename }));
         }
@@ -221,7 +230,7 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
         // Unique names need only geometry checks. box_ templates are uniformly white;
         // other repeated names compare RGB, because the framework ignores alpha.
         const rgbHash = nameCounts.get(name)! > 1 && !name.startsWith('box_')
-          ? cropRgbHash(decoded, x1, y1, width, height) : undefined;
+          ? cropRgbHash(decoded!, x1, y1, width, height) : undefined;
         const previous = seen.get(name);
         if (previous) {
           if (previous.filename !== filename || previous.width !== width || previous.height !== height
@@ -262,7 +271,7 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
       if (!hasPngSignature(bytes)) {
         throw new Error(tr('Split template folder contains an unsupported file: {file}', { file: expected.filename }));
       }
-      const generated = decodeRgba(bytes);
+      const generated = validatedTemplateImageSize(bytes);
       if (generated.width !== expected.width || generated.height !== expected.height) {
         throw new Error(tr('Invalid split template geometry: {name}', { name: expected.filename }));
       }
