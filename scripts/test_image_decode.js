@@ -63,4 +63,35 @@ for (const bpp of [24, 32]) {
 assert.throws(() => decodeRgba(bmp({ masks: [0xff, 0xff, 0xff0000, 0] })), /overlapping/);
 console.log('ok  image decoder: BMP channel masks / alpha and explicit Split JPEG orientation policy');
 
+// Export validation can remember dimensions only after a complete decode. A
+// changed byte sequence must be validated again even with identical dimensions.
+const { validatedTemplateImageSize } = require('../out/templateImageValidation');
+const { PNG } = require('pngjs');
+const image = new PNG({ width: 3, height: 2 });
+image.data.fill(127);
+const encoded = PNG.sync.write(image);
+const originalPngRead = PNG.sync.read;
+let pngDecodes = 0;
+PNG.sync.read = function (...args) { pngDecodes++; return originalPngRead.apply(this, args); };
+try {
+  const size = validatedTemplateImageSize(encoded);
+  assert.deepStrictEqual(size, { width: 3, height: 2 });
+  assert.strictEqual(pngDecodes, 1);
+  assert.deepStrictEqual(validatedTemplateImageSize(Buffer.from(encoded)), size);
+  assert.strictEqual(pngDecodes, 1, 'identical content at a different buffer/location reuses successful validation');
+  assert.throws(() => { size.width = 100; }, TypeError, 'callers cannot corrupt cached dimensions');
+  const corrupt = Buffer.from(encoded);
+  corrupt[corrupt.length - 5] ^= 1;
+  assert.throws(() => validatedTemplateImageSize(corrupt), 'a same-length changed PNG must not reuse prior validation');
+  const beforeRepeat = pngDecodes;
+  assert.deepStrictEqual(validatedTemplateImageSize(encoded), { width: 3, height: 2 });
+  assert.strictEqual(pngDecodes, beforeRepeat, 'failed validation must not replace an earlier valid entry');
+  for (let index = 0; index < 1024; index++) {
+    validatedTemplateImageSize(bmp({ headerSize: 40, compression: 0, pixel: index }));
+  }
+  validatedTemplateImageSize(encoded);
+  assert.strictEqual(pngDecodes, beforeRepeat + 1, 'the bounded cache evicts old entries and decodes them again');
+} finally { PNG.sync.read = originalPngRead; }
+console.log('ok  export image validation: content identity, corrupt input, immutable dimensions and bounded retention');
+
 module.exports = { orientedJpeg };
