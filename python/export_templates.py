@@ -20,6 +20,9 @@ import sys
 import tempfile
 
 
+_PACKED_DECODE_CACHE_BYTES = 128 * 1024 * 1024
+
+
 class ExportRequestError(ValueError):
     """A request or its source snapshot is no longer safe to export."""
 
@@ -92,8 +95,10 @@ def _snapshot_image(source_path, source_root, resolved_root, identity, destinati
             or _signature(source_path.stat()) != _signature(before)):
         raise ExportRequestError(f"Source image changed during export: {source_path.name}")
     _require_source_root(source_root, resolved_root, identity)
-    if expected_hash is not None and digest.hexdigest() != expected_hash.lower():
+    actual_hash = digest.hexdigest()
+    if expected_hash is not None and actual_hash != expected_hash.lower():
         raise ExportRequestError(f"Source image hash changed: {source_path.name}")
+    return actual_hash
 
 
 def _validate_data(data):
@@ -152,14 +157,93 @@ def _native_exporter(export_format):
     return exporter
 
 
+def _encoded_image_fingerprint(path):
+    """Hash a stable regular file; uncertainty is a cache miss, never a hit."""
+    try:
+        before = path.stat()
+        if not stat.S_ISREG(before.st_mode):
+            return None
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if not _matches_open_file(before, opened):
+                return None
+            while block := stream.read(1024 * 1024):
+                digest.update(block)
+            after = os.fstat(stream.fileno())
+        if (_signature(opened) != _signature(after)
+                or _signature(path.stat()) != _signature(before)):
+            return None
+        return digest.hexdigest(), _signature(before)
+    except OSError:
+        return None
+
+
+class _PackedDecodeCache:
+    """Reuse bounded preflight pixels once, only for their verified native copy."""
+
+    def __init__(self, sources, byte_limit):
+        self.sources = {self._key(source): (self._key(alias), digest)
+                        for source, (alias, digest) in sources.items()}
+        self.remaining = max(0, byte_limit)
+        self.entries = {}
+
+    @staticmethod
+    def _key(filename):
+        return os.path.normcase(os.path.abspath(os.fsdecode(filename)))
+
+    def read(self, filename, flags, decoder):
+        key = self._key(filename)
+        # The existing Unicode path adapter and the filename decoder are kept
+        # distinct: reuse only when the same decoder route and flags apply.
+        ascii_path = os.fsdecode(filename).isascii()
+        entry = self.entries.pop(key, None)
+        if entry is not None:
+            digest, prior_flags, prior_ascii, image = entry
+            self.remaining += image.nbytes
+            if type(flags) is int and flags == prior_flags and ascii_path == prior_ascii:
+                current = _encoded_image_fingerprint(Path(os.fsdecode(filename)))
+                if current is not None and current[0] == digest:
+                    # Ownership transfers to this caller. No cache entry or
+                    # previously returned array can be changed through it.
+                    return image
+
+        source = self.sources.pop(key, None)
+        before = None
+        if (source is not None and source[0] not in self.entries
+                and self.remaining > 0 and type(flags) is int):
+            try:
+                before = _signature(Path(os.fsdecode(filename)).stat())
+            except OSError:
+                pass
+        image = decoder(filename, flags)
+        if (before is not None and image is not None and image.size > 0
+                and image.nbytes <= self.remaining):
+            current = _encoded_image_fingerprint(Path(os.fsdecode(filename)))
+            if current is not None and current == (source[1], before):
+                # The snapshot digest comes from the guarded copy. Never reuse
+                # an array that the preflight caller can subsequently mutate.
+                retained = image.copy()
+                self.entries[source[0]] = (source[1], flags, ascii_path, retained)
+                self.remaining -= retained.nbytes
+        return image
+
+    def clear(self):
+        self.entries.clear()
+        self.sources.clear()
+
+
 @contextlib.contextmanager
-def _native_image_reader():
+def _native_image_reader(packed_sources=None, cache_bytes=None):
     """Preserve OpenCV decoding flags while supporting Windows Unicode paths."""
     cv2 = importlib.import_module("cv2")
     numpy = importlib.import_module("numpy")
     original = cv2.imread
+    cache = _PackedDecodeCache(
+        packed_sources, _PACKED_DECODE_CACHE_BYTES if cache_bytes is None else cache_bytes
+    ) if packed_sources else None
 
-    def read_image(filename, flags=cv2.IMREAD_COLOR):
+    def decode_image(filename, flags):
         value = os.fspath(filename)
         if os.fsdecode(value).isascii():
             return original(filename, flags)
@@ -169,6 +253,11 @@ def _native_image_reader():
         except (OSError, cv2.error):
             return None
 
+    def read_image(filename, flags=cv2.IMREAD_COLOR):
+        if cache is not None:
+            return cache.read(filename, flags, decode_image)
+        return decode_image(filename, flags)
+
     # This helper runs in its own process. Restore even on native failures so
     # direct callers and tests never retain a modified global OpenCV function.
     cv2.imread = read_image
@@ -176,6 +265,8 @@ def _native_image_reader():
         yield read_image
     finally:
         cv2.imread = original
+        if cache is not None:
+            cache.clear()
 
 
 def _require_decodable_source(snapshot, filename, read_image):
@@ -256,6 +347,7 @@ def export_templates(request):
     with tempfile.TemporaryDirectory(prefix="ok-toolkit-export-source-", dir=output.parent) as temporary:
         snapshot = Path(temporary)
         sources = []
+        packed_sources = {}
         for index, info in enumerate(data["images"]):
             filename = info.get("file_name")
             if not isinstance(filename, str) or not filename:
@@ -266,11 +358,13 @@ def export_templates(request):
             snapshot_name = f"image_{index:08d}{relative.suffix}"
             if info["id"] in referenced:
                 expected = hashes.get(str(info["id"])) if hashes is not None else None
-                _snapshot_image(source_root / relative, source_root, resolved_root, identity,
-                                snapshot / snapshot_name, expected)
+                digest = _snapshot_image(source_root / relative, source_root, resolved_root, identity,
+                                         snapshot / snapshot_name, expected)
                 sources.append((info, snapshot / snapshot_name, filename))
+                if export_format == "packed":
+                    packed_sources[snapshot / snapshot_name] = (output / "images" / snapshot_name, digest)
             info["file_name"] = snapshot_name
-        with _native_image_reader() as read_image:
+        with _native_image_reader(packed_sources) as read_image:
             if export_format == "packed":
                 for info, image_path, filename in sources:
                     # Correct only objectively stale dimensions in this input
