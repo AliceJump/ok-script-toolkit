@@ -5,8 +5,9 @@ import type { CocoData } from './cocoAnnotationData';
 import { decodeRgba } from './pngCrop';
 import { tr } from './localization';
 import { parseSplitTemplateFilename, roundTemplateCoordinate, splitTemplateFilenameKey } from './splitTemplateFormat';
-import { enumRevisionChanged, readTemplateFileRevision, requireEnumRevision, requireTemplateFileMetadata, TemplateFileRevision, TEMPLATE_FILE_READ_FLAGS } from './templateFileRevision';
+import { enumRevisionChanged, readTemplateFileRevision, requireEnumRevision, requireTemplateFileMetadata, requireTemplateFileRevision, TemplateFileRevision, TEMPLATE_FILE_READ_FLAGS } from './templateFileRevision';
 import { hasPngSignature, requireUnorientedSplitImage } from './imageDecode';
+import { cachedTemplateImageSize, validatedTemplateImageSize } from './templateImageValidation';
 import { FrameworkTemplateRenderer, renderFrameworkTemplates } from './frameworkTemplateExport';
 import { commitTemplateFile, discardPreparedTemplateFile, prepareTemplateFileMove, prepareTemplateFileWorkspace, probeTemplateFileRestoration, rollbackTemplateFile, TemplateExportRolledBackError, TemplateFileMove, TemplateRollbackCapture, verifyTemplateBackups } from './templateFileTransaction';
 
@@ -154,6 +155,11 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
       throw new Error(tr('The annotation source is invalid. Fix the source file before saving or exporting.'));
     }
     const name = categories.get(annotation.category_id)!;
+    // Native rendering will overlap image validation. Reject unsafe label paths
+    // before invoking any installed or locally edited framework implementation.
+    if (!parseSplitTemplateFilename(`${name}_1x1_0_0.png`)) {
+      throw new Error(tr('Invalid split template filename: {file}', { file: name }));
+    }
     nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
     const source = path.resolve(sourceDirectory, image.file_name);
     if (!within(sourceDirectory, source) || !fs.existsSync(source)) {
@@ -177,36 +183,75 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
   let preserveStaging = false;
   const workspaces = new Map<string, string>();
   const moves: TemplateFileMove[] = [];
+  let abortRendering = false;
+  let renderingFinished = false;
+  let rendering: Promise<{ success: true } | { success: false; error: unknown }> | undefined;
   try {
     fs.mkdirSync(stagedDirectory);
     const sourceHashes: Record<string, string> = {};
+    const sourceInfo = new Map<string, { digest: string; dimensions?: { width: number; height: number } }>();
+    // Hash every guarded source first, without retaining all encoded screenshots.
+    // Warm dimensions need no second read; cold images and duplicate RGB checks
+    // are read again against this exact version while Python renders its snapshot.
+    for (const [source, { resolved, version, annotations }] of groups) {
+      await yieldToLoop();
+      let bytes: Buffer;
+      try { bytes = readTemplateSourceImage(source, resolved, version, sourceDirectory, sourceRoot); }
+      catch { throw new Error(tr('Could not read template source image: {file}', { file: path.basename(source) })); }
+      const digest = createHash('sha256').update(bytes).digest('hex');
+      for (const annotation of annotations) sourceHashes[String(annotation.image_id)] = digest;
+      requireUnorientedSplitImage(bytes);
+      sourceInfo.set(source, { digest, dimensions: cachedTemplateImageSize(digest) });
+    }
+    // Attach rejection handling immediately, including synchronous custom-renderer
+    // failures. Host validation retains priority over a concurrent native failure.
+    rendering = Promise.resolve().then(() => renderTemplates({
+      format: 'split', sourceDirectory, outputDirectory: stagedDirectory, data, sourceHashes,
+    }, { projectRoot, isCancelled: () => abortRendering || (isCancelled?.() ?? false) })).then(
+      () => { renderingFinished = true; return { success: true as const }; },
+      error => { renderingFinished = true; return { success: false as const, error }; },
+    );
+    const unchangedFiles = new Map<string, TemplateFileRevision>();
+    const requireUnchangedFiles = () => {
+      for (const [filename, revision] of unchangedFiles) {
+        requireTemplateFileRevision(path.join(targetDirectory, filename), revision, outputChanged);
+      }
+    };
     const seen = new Map<string, { filename: string; width: number; height: number; rgbHash?: string }>();
     const filenames = new Set<string>();
     let completed = 0;
     for (const [source, { resolved, version, annotations }] of groups) {
       await yieldToLoop();
-      let decoded: ReturnType<typeof decodeRgba>;
-      let bytes: Buffer;
-      try {
-        bytes = readTemplateSourceImage(source, resolved, version, sourceDirectory, sourceRoot);
-      } catch {
-        throw new Error(tr('Could not read template source image: {file}', { file: path.basename(source) }));
+      const initial = sourceInfo.get(source)!;
+      let dimensions = initial.dimensions;
+      let decoded: ReturnType<typeof decodeRgba> | undefined;
+      const needsPixels = annotations.some(annotation => {
+        const name = categories.get(annotation.category_id)!;
+        return nameCounts.get(name)! > 1 && !name.startsWith('box_');
+      });
+      if (needsPixels || !dimensions) {
+        let bytes: Buffer;
+        try { bytes = readTemplateSourceImage(source, resolved, version, sourceDirectory, sourceRoot); }
+        catch { throw new Error(tr('Could not read template source image: {file}', { file: path.basename(source) })); }
+        if (createHash('sha256').update(bytes).digest('hex') !== initial.digest) {
+          throw new Error(tr('The annotation source changed during export. Reload it and try again.'));
+        }
+        try {
+          if (needsPixels) decoded = decodeRgba(bytes);
+          dimensions = decoded ?? validatedTemplateImageSize(bytes);
+        }
+        catch { throw new Error(tr('Could not read template source image: {file}', { file: path.basename(source) })); }
       }
-      const digest = createHash('sha256').update(bytes).digest('hex');
-      for (const annotation of annotations) sourceHashes[String(annotation.image_id)] = digest;
-      requireUnorientedSplitImage(bytes);
-      try { decoded = decodeRgba(bytes); }
-      catch { throw new Error(tr('Could not read template source image: {file}', { file: path.basename(source) })); }
       for (const annotation of annotations) {
         await yieldToLoop();
         const name = categories.get(annotation.category_id)!;
         const [x, y, w, h] = annotation.bbox;
         const [x1, y1, x2, y2] = [x, y, x + w, y + h].map(roundTemplateCoordinate);
         if (!name || ![x, y, w, h, x1, y1, x2, y2].every(Number.isFinite)
-          || x1 < 0 || y1 < 0 || x2 > decoded.width || y2 > decoded.height || x2 <= x1 || y2 <= y1) {
+          || x1 < 0 || y1 < 0 || x2 > dimensions.width || y2 > dimensions.height || x2 <= x1 || y2 <= y1) {
           throw new Error(tr('Invalid split template geometry: {name}', { name }));
         }
-        const filename = `${name}_${decoded.width}x${decoded.height}_${x1}_${y1}.png`;
+        const filename = `${name}_${dimensions.width}x${dimensions.height}_${x1}_${y1}.png`;
         if (!parseSplitTemplateFilename(filename)) {
           throw new Error(tr('Invalid split template filename: {file}', { file: filename }));
         }
@@ -215,7 +260,7 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
         // Unique names need only geometry checks. box_ templates are uniformly white;
         // other repeated names compare RGB, because the framework ignores alpha.
         const rgbHash = nameCounts.get(name)! > 1 && !name.startsWith('box_')
-          ? cropRgbHash(decoded, x1, y1, width, height) : undefined;
+          ? cropRgbHash(decoded!, x1, y1, width, height) : undefined;
         const previous = seen.get(name);
         if (previous) {
           if (previous.filename !== filename || previous.width !== width || previous.height !== height
@@ -238,10 +283,9 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
       }
     }
 
-    // Only the native exporter encodes crops; source identity, geometry and duplicate
-    // RGB samples were validated above without creating temporary image files.
-    await renderTemplates({ format: 'split', sourceDirectory, outputDirectory: stagedDirectory,
-      data, sourceHashes }, { projectRoot, isCancelled });
+    // Both sides must finish before inspecting or publishing any native output.
+    const rendered = await rendering;
+    if (!rendered.success) throw rendered.error;
     cancelled();
     const expectedFiles = [...seen.values()].map(entry => entry.filename).sort();
     const generatedFiles = fs.readdirSync(stagedDirectory).sort();
@@ -256,9 +300,14 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
       if (!hasPngSignature(bytes)) {
         throw new Error(tr('Split template folder contains an unsupported file: {file}', { file: expected.filename }));
       }
-      const generated = decodeRgba(bytes);
+      const generated = validatedTemplateImageSize(bytes);
       if (generated.width !== expected.width || generated.height !== expected.height) {
         throw new Error(tr('Invalid split template geometry: {name}', { name: expected.filename }));
+      }
+      const previous = oldRevisions.get(expected.filename);
+      if (previous?.exists && previous.size === bytes.length
+        && previous.sha256 === createHash('sha256').update(bytes).digest('hex')) {
+        unchangedFiles.set(expected.filename, previous);
       }
     }
 
@@ -290,6 +339,9 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
     }
     for (const original of oldFiles) {
       const replacement = replacements.get(original);
+      // Preserve exact-name, byte-identical files in place. Case-only renames,
+      // removals and enums retain the ordinary transaction and rollback path.
+      if (replacement === original && unchangedFiles.has(original)) continue;
       moves.push({
         destination: path.join(targetDirectory, replacement ?? original), original: path.join(targetDirectory, original),
         staged: replacement ? path.join(stagedDirectory, replacement) : undefined,
@@ -321,9 +373,12 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
     requireTemplateSourceHashes(data, sourceDirectory, sourceHashes);
     if (physicalPath(requestedDirectory) !== targetDirectory) throw outputChanged();
     if (requestedEnum && physicalPath(requestedEnum) !== enumFile) throw enumRevisionChanged(requestedEnum);
-    // Only short checks remain before capture; each captured backup is then fully hashed.
+    // Confirm the public name set before the final revision checks and capture.
     const readyFiles = existingCrops(targetDirectory);
     if (readyFiles.length !== oldFiles.length || readyFiles.some((filename, index) => filename !== oldFiles[index])) throw outputChanged();
+    // Skipped files are still public and are never captured as backups, so they
+    // require a complete content/identity check after the final async callback.
+    requireUnchangedFiles();
     for (const move of moves) requireTemplateFileMetadata(move.original ?? move.destination, move.expected, move.changed);
     try {
       for (const move of moves) {
@@ -331,6 +386,9 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
       }
       const publishedFiles = existingCrops(targetDirectory);
       if (publishedFiles.length !== newFiles.size || publishedFiles.some(filename => !newFiles.has(filename))) throw outputChanged();
+      // A mixed publication may take long enough for another writer to edit a
+      // skipped file. Roll back only our actual moves and leave that edit intact.
+      if (moves.length) requireUnchangedFiles();
     } catch (error) {
       const rollbackErrors: string[] = [];
       const retained: TemplateRollbackCapture[] = [];
@@ -361,6 +419,12 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
         [stagingRoot, enumStagingRoot, ...workspaces.values()].filter((value): value is string => value !== undefined));
     } catch (error) { preserveStaging = true; throw error; }
   } finally {
+    // A host failure or cancellation must stop the renderer and wait for its
+    // actual exit before removing the request, snapshots or still-written crops.
+    abortRendering = true;
+    // A completed publication keeps its existing synchronous backup-check/cleanup
+    // boundary instead of yielding again on an already settled native promise.
+    if (rendering && !renderingFinished) await rendering;
     for (const move of moves) discardPreparedTemplateFile(move);
     if (!preserveStaging) {
       try { fs.rmSync(stagingRoot, { recursive: true, force: true }); } catch { /* Keep the export result. */ }

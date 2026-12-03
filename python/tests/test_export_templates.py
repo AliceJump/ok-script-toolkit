@@ -374,6 +374,134 @@ class ExportContractTest(unittest.TestCase):
             process.communicate(timeout=5)
 
 
+class PackedDecodeCacheTest(unittest.TestCase):
+    class Pixels:
+        """Mutable decoder result for cache contracts without image dependencies."""
+        def __init__(self, data):
+            self.data = bytearray(data)
+            self.size = self.nbytes = len(data)
+
+        def copy(self):
+            return PackedDecodeCacheTest.Pixels(self.data)
+
+    def setUp(self):
+        self.root = Path(make_tmp_dir("packed-decode-cache"))
+        self.calls = []
+
+    def pair(self, name="one", data=b"1234"):
+        source, alias = self.root / f"source-{name}.png", self.root / f"native-{name}.png"
+        source.write_bytes(data)
+        alias.write_bytes(data)
+        return source, alias, hashlib.sha256(data).hexdigest()
+
+    def decode(self, filename, flags):
+        self.calls.append((filename, flags))
+        data = Path(filename).read_bytes()
+        return None if data == b"bad!" else self.Pixels(data)
+
+    def test_pixels_are_isolated_and_alias_is_consumed_only_once(self):
+        source, alias, digest = self.pair()
+        cache = bridge._PackedDecodeCache({source: (alias, digest)}, 4)
+        preflight = cache.read(source, 1, self.decode)
+        preflight.data[0] = 0
+        reused = cache.read(alias, 1, self.decode)
+        self.assertEqual(reused.data, b"1234")
+        self.assertEqual(len(self.calls), 1)
+        reused.data[0] = 0
+        self.assertEqual(cache.read(alias, 1, self.decode).data, b"1234")
+        self.assertEqual(len(self.calls), 2)
+        # A later source read cannot arm the same alias for another reuse.
+        cache.read(source, 1, self.decode)
+        cache.read(alias, 1, self.decode)
+        self.assertEqual(len(self.calls), 4)
+
+    def test_same_size_and_mtime_cannot_hide_changed_encoded_bytes(self):
+        source, alias, digest = self.pair()
+        cache = bridge._PackedDecodeCache({source: (alias, digest)}, 4)
+        cache.read(source, 1, self.decode)
+        before = alias.stat()
+        alias.write_bytes(b"5678")
+        os.utime(alias, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(alias.stat().st_size, before.st_size)
+        self.assertEqual(alias.stat().st_mtime_ns, before.st_mtime_ns)
+        self.assertEqual(cache.read(alias, 1, self.decode).data, b"5678")
+        self.assertEqual(len(self.calls), 2)
+
+    def test_unknown_path_and_changed_flags_use_original_decoder(self):
+        for flags in (0, True):
+            with self.subTest(flags=flags):
+                self.calls.clear()
+                source, alias, digest = self.pair()
+                cache = bridge._PackedDecodeCache({source: (alias, digest)}, 4)
+                cache.read(source, 1, self.decode)
+                unknown = self.root / "unknown.png"
+                unknown.write_bytes(b"1234")
+                cache.read(unknown, 1, self.decode)
+                cache.read(alias, flags, self.decode)
+                cache.read(alias, 1, self.decode)
+                self.assertEqual(len(self.calls), 4)
+                self.assertIs(self.calls[2][1], flags)
+
+    def test_fixed_budget_retains_first_images_without_lru_thrashing(self):
+        pairs = [self.pair(str(index)) for index in range(3)]
+        for budget, saved in ((0, 0), (3, 0), (4, 1), (8, 2), (12, 3)):
+            with self.subTest(budget=budget):
+                self.calls.clear()
+                cache = bridge._PackedDecodeCache(
+                    {source: (alias, digest) for source, alias, digest in pairs}, budget)
+                for source, _alias, _digest in pairs:
+                    cache.read(source, 1, self.decode)
+                # Read the uncached tail first: it must not evict saved entries.
+                for _source, alias, _digest in reversed(pairs):
+                    self.assertEqual(cache.read(alias, 1, self.decode).data, b"1234")
+                self.assertEqual(len(self.calls), 6 - saved)
+
+    def test_snapshot_change_before_or_during_decode_is_not_cached(self):
+        for during in (False, True):
+            with self.subTest(during=during):
+                self.calls.clear()
+                source, alias, digest = self.pair()
+                cache = bridge._PackedDecodeCache({source: (alias, digest)}, 4)
+                if not during:
+                    source.write_bytes(b"5678")
+
+                def decoder(filename, flags):
+                    value = self.decode(filename, flags)
+                    if during:
+                        source.write_bytes(b"5678")
+                    return value
+
+                cache.read(source, 1, decoder)
+                alias.write_bytes(b"5678")
+                self.assertEqual(cache.read(alias, 1, self.decode).data, b"5678")
+                self.assertEqual(len(self.calls), 2)
+
+    def test_decode_failure_and_clear_never_serve_retained_pixels(self):
+        source, alias, digest = self.pair()
+        cache = bridge._PackedDecodeCache({source: (alias, digest)}, 4)
+        cache.read(source, 1, self.decode)
+        alias.write_bytes(b"bad!")
+        self.assertIsNone(cache.read(alias, 1, self.decode))
+        self.assertEqual(len(self.calls), 2)
+        source, alias, digest = self.pair("clear")
+        cache = bridge._PackedDecodeCache({source: (alias, digest)}, 4)
+        cache.read(source, 1, self.decode)
+        cache.clear()
+        cache.read(alias, 1, self.decode)
+        self.assertEqual(len(self.calls), 4)
+        source, alias, digest = self.pair("corrupt", b"bad!")
+        cache = bridge._PackedDecodeCache({source: (alias, digest)}, 4)
+        self.assertIsNone(cache.read(source, 1, self.decode))
+        self.assertIsNone(cache.read(alias, 1, self.decode))
+        self.assertEqual(len(self.calls), 6)
+
+    def test_unstable_or_nonregular_fingerprint_is_a_cache_miss(self):
+        source, _alias, _digest = self.pair()
+        self.assertIsNone(bridge._encoded_image_fingerprint(self.root))
+        changing = SnapshotSource(source, source.stat, lambda: source.write_bytes(b"5678"))
+        self.assertIsNone(bridge._encoded_image_fingerprint(changing))
+
+
 @unittest.skipUnless(os.environ.get("OK_SCRIPT_FRAMEWORK_SOURCE"), "Native oracle source not configured")
 class NativeExportTest(unittest.TestCase):
     @classmethod
@@ -526,6 +654,50 @@ class NativeExportTest(unittest.TestCase):
         self.assertEqual(data["images"][0]["file_name"], "images/0.png")
         output_pixels = self.cv2.imread(str(result / data["images"][0]["file_name"]))
         self.np.testing.assert_array_equal(output_pixels[2:7, 1:5], first_pixels[2:7, 1:5])
+
+    def test_packed_cache_budgets_reduce_real_decodes_with_identical_native_bytes(self):
+        for image_id in (17, 29, 41):
+            self.add_image(image_id)
+        expected = snapshot(self.native_reference("packed"))
+        source_before = snapshot(self.source)
+        original_data = copy.deepcopy(self.data)
+        image_bytes = 24 * 18 * 3
+        for budget, decodes in ((0, 6), (image_bytes, 5), (3 * image_bytes, 3)):
+            with self.subTest(budget=budget):
+                output = self.root / f"cache-budget-{budget}"
+                with patch.object(bridge, "_PACKED_DECODE_CACHE_BYTES", budget), \
+                        patch.object(bridge, "_native_exporter", return_value=self.oracle["compress_copy_coco"]), \
+                        patch.object(self.cv2, "imread", wraps=self.cv2.imread) as imread, \
+                        patch.object(self.cv2, "imdecode", wraps=self.cv2.imdecode) as imdecode:
+                    bridge.export_templates({"format": "packed", "sourceDirectory": str(self.source),
+                                             "outputDirectory": str(output), "data": self.data})
+                    self.assertEqual(imread.call_count + imdecode.call_count, decodes)
+                self.assertEqual(snapshot(output), expected)
+                self.assertEqual(snapshot(self.source), source_before)
+                self.assertEqual(self.data, original_data)
+
+    def test_packed_cache_redecodes_changed_real_png_with_same_size_and_mtime(self):
+        source, alias = self.root / "snapshot.png", self.root / "native-copy.png"
+        original = self.np.full((8, 8, 3), 23, dtype=self.np.uint8)
+        replacement = self.np.full((8, 8, 3), 197, dtype=self.np.uint8)
+
+        def encoded(pixels):
+            buffer = io.BytesIO()
+            self.Image.fromarray(pixels).save(buffer, format="PNG", compress_level=0)
+            return buffer.getvalue()
+
+        before_bytes, after_bytes = encoded(original), encoded(replacement)
+        self.assertEqual(len(before_bytes), len(after_bytes))
+        source.write_bytes(before_bytes)
+        alias.write_bytes(before_bytes)
+        before_stat = alias.stat()
+        sources = {source: (alias, hashlib.sha256(before_bytes).hexdigest())}
+        with bridge._native_image_reader(sources, cache_bytes=original.nbytes) as reader:
+            self.np.testing.assert_array_equal(reader(str(source)), original)
+            alias.write_bytes(after_bytes)
+            os.utime(alias, ns=(before_stat.st_atime_ns, before_stat.st_mtime_ns))
+            self.assertEqual(alias.stat().st_mtime_ns, before_stat.st_mtime_ns)
+            self.np.testing.assert_array_equal(reader(str(alias)), replacement)
 
     def test_packed_overlap_different_sources_separates_pages_but_same_source_stays(self):
         self.add_image(5, boxes=[("one", [1, 2, 5, 5]), ("overlap_same", [3, 3, 5, 5])])

@@ -5,6 +5,7 @@ import * as vscode from 'vscode';
 import { createHash } from 'crypto';
 import { decodeRgba, encodePngRgb } from './pngCrop';
 import { hasPngSignature } from './imageDecode';
+import { validatedTemplateImageSize } from './templateImageValidation';
 import { tr } from './localization';
 import { labelEnumNameSetting, templatesDirectory } from './projectConfig';
 import { PYTHON_KEYWORDS, writableClassName } from './labelEnumGuard';
@@ -51,7 +52,7 @@ function validatePackedOutput(source: CocoData, output: CocoData, directory: str
       try {
         const bytes = fs.readFileSync(file);
         if (!hasPngSignature(bytes)) throw invalid();
-        page = decodeRgba(bytes);
+        page = validatedTemplateImageSize(bytes);
       } catch { throw invalid(); }
       pages.set(image.file_name, { width: page.width, height: page.height });
     }
