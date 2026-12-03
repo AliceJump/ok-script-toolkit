@@ -56,6 +56,15 @@ function snapshot(directory, includeRecovery = true) {
   return entries;
 }
 
+// Transaction-race tests need actual replacements now that identical crops stay
+// in place. Grow every crop without changing its filename, including box_ PNGs.
+function changeCropSizes(f) {
+  for (const annotation of f.data.annotations) {
+    annotation.bbox[2] += 2;
+    annotation.area = annotation.bbox[2] * annotation.bbox[3];
+  }
+}
+
 async function fixture(callback) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ok-split-export-'));
   const source = path.join(root, 'ok_templates');
@@ -217,6 +226,155 @@ test('Split validation creates no temporary PNGs and duplicate comparisons ignor
   writeOther();
   await assert.rejects(f.publish(), /Multiple different split templates/);
   assert.deepEqual(snapshot(f.target), before, 'RGB conflicts still preserve the published output');
+}));
+
+test('identical exact-name native crops stay in place without preparing or installing replacements', () => fixture(async f => {
+  await f.publish();
+  const files = fs.readdirSync(f.target);
+  const revisions = new Map(files.map(name => [name, readTemplateFileRevision(path.join(f.target, name))]));
+  const sourceBefore = snapshot(f.source);
+  let renders = 0;
+  let callbacks = 0;
+  let publicMoves = 0;
+  const originalLink = fs.linkSync;
+  const originalRename = fs.renameSync;
+  const publicCrop = file => path.dirname(String(file)) === f.target && files.includes(path.basename(String(file)));
+  fs.linkSync = function (from, to, ...rest) {
+    if (publicCrop(to)) publicMoves++;
+    return originalLink.call(this, from, to, ...rest);
+  };
+  fs.renameSync = function (from, to, ...rest) {
+    if (publicCrop(from) || publicCrop(to)) publicMoves++;
+    return originalRename.call(this, from, to, ...rest);
+  };
+  try {
+    await f.publish({
+      renderer: async request => { renders++; await renderTemplateFixture(request); },
+      beforeCommit: async () => {
+        callbacks++;
+        assert(!fs.readdirSync(f.target).some(name => name.startsWith('.ok-toolkit-publish-')),
+          'unchanged PNGs need no prepared install copies or restoration probes');
+      },
+    });
+  } finally { fs.linkSync = originalLink; fs.renameSync = originalRename; }
+  assert.equal(renders, 1, 'the native exporter still determines this export, including its exact bytes');
+  assert.equal(callbacks, 1, 'unchanged output still passes the final caller validation');
+  assert.equal(publicMoves, 0);
+  for (const name of files) assert.deepEqual(readTemplateFileRevision(path.join(f.target, name)), revisions.get(name),
+    'identical output retains its bytes, inode and modification time');
+  assert.deepEqual(snapshot(f.source), sourceBefore);
+  assert.deepEqual(fs.readdirSync(f.target).sort(), files.sort(), 'temporary native output is removed');
+}));
+
+test('mixed Split output replaces changed crops while retaining identical crops in place', () => fixture(async f => {
+  await f.publish();
+  const box = path.join(f.target, 'box_area_30x20_15_8.png');
+  const crop = path.join(f.target, fs.readdirSync(f.target).find(name => name.startsWith('保存')));
+  const boxBefore = readTemplateFileRevision(box);
+  const cropBefore = readTemplateFileRevision(crop);
+  const changed = pixels(30, 20, 17);
+  fs.writeFileSync(path.join(f.source, 'screen.png'), encodePngRgb(changed.width, changed.height, changed.rgba));
+  await f.publish();
+  assert.deepEqual(readTemplateFileRevision(box), boxBefore, 'box_ native pixels remain identical');
+  const cropAfter = readTemplateFileRevision(crop);
+  assert.notEqual(cropAfter.sha256, cropBefore.sha256);
+  assert.notEqual(cropAfter.identity, cropBefore.identity, 'changed native bytes use the original install transaction');
+}));
+
+test('unchanged crops do not suppress stale deletion or an enum-only change', async () => {
+  await fixture(async f => {
+    await f.publish();
+    const crop = path.join(f.target, fs.readdirSync(f.target).find(name => name.startsWith('保存')));
+    const before = readTemplateFileRevision(crop);
+    f.data.annotations = f.data.annotations.filter(annotation => annotation.category_id !== 2);
+    await f.publish();
+    assert.deepEqual(fs.readdirSync(f.target), [path.basename(crop)]);
+    assert.deepEqual(readTemplateFileRevision(crop), before);
+  });
+  await fixture(async f => {
+    const enumFile = path.join(f.assets, 'Labels.py');
+    await f.publish({ enumFile });
+    const before = new Map(fs.readdirSync(f.target).map(name => [name, readTemplateFileRevision(path.join(f.target, name))]));
+    await f.publish({ enumFile, enumClassName: 'RenamedLabels' });
+    assert(fs.readFileSync(enumFile, 'utf8').includes('class RenamedLabels(str, Enum):'));
+    for (const [name, revision] of before) assert.deepEqual(readTemplateFileRevision(path.join(f.target, name)), revision);
+  });
+});
+
+test('unchanged candidates still reject final-callback content edits and identical-byte inode replacement', async () => {
+  for (const change of ['content', 'inode']) await fixture(async f => {
+    await f.publish();
+    const file = path.join(f.target, 'box_area_30x20_15_8.png');
+    const fixed = new Date('2025-01-01T00:00:00.000Z');
+    fs.utimesSync(file, fixed, fixed);
+    const before = fs.statSync(file, { bigint: true });
+    const bytes = fs.readFileSync(file);
+    const external = Buffer.from(bytes);
+    if (change === 'content') external[external.length - 1] ^= 1;
+    await assert.rejects(f.publish({ beforeCommit: async () => {
+      if (change === 'inode') {
+        const replacement = path.join(f.root, 'external-replacement.png');
+        fs.writeFileSync(replacement, external);
+        fs.renameSync(replacement, file);
+      } else fs.writeFileSync(file, external);
+      fs.utimesSync(file, fixed, fixed);
+      const after = fs.statSync(file, { bigint: true });
+      assert.equal(after.size, before.size);
+      assert.equal(after.mtimeNs, before.mtimeNs, 'metadata shortcuts cannot detect this edit');
+      if (change === 'inode') assert.notEqual(after.ino, before.ino);
+      else assert.equal(after.ino, before.ino);
+    } }), /Split output changed/);
+    assert.deepEqual(fs.readFileSync(file), external, 'the external public version is never overwritten or removed');
+  });
+});
+
+test('mixed publication rechecks skipped crops and rolls back its own crop or enum changes without touching external edits', async () => {
+  for (const install of ['crop', 'enum']) await fixture(async f => {
+    const enumFile = install === 'enum' ? path.join(f.assets, 'Labels.py') : undefined;
+    await f.publish({ enumFile });
+    const skipped = path.join(f.target, 'box_area_30x20_15_8.png');
+    const crop = path.join(f.target, fs.readdirSync(f.target).find(name => name.startsWith('保存')));
+    const installed = enumFile || crop;
+    const originalInstalled = fs.readFileSync(installed);
+    const external = fs.readFileSync(skipped);
+    external[external.length - 1] ^= 1;
+    const fixed = new Date('2025-01-01T00:00:00.000Z');
+    fs.utimesSync(skipped, fixed, fixed);
+    if (install === 'crop') {
+      const changed = pixels(30, 20, 31);
+      fs.writeFileSync(path.join(f.source, 'screen.png'), encodePngRgb(changed.width, changed.height, changed.rgba));
+    }
+    const originalLink = fs.linkSync;
+    let edited = false;
+    fs.linkSync = function (from, to, ...rest) {
+      const result = originalLink.call(this, from, to, ...rest);
+      if (!edited && to === installed) {
+        edited = true;
+        fs.writeFileSync(skipped, external);
+        fs.utimesSync(skipped, fixed, fixed);
+      }
+      return result;
+    };
+    try {
+      await assert.rejects(f.publish({ enumFile, enumClassName: 'RenamedLabels' }), error =>
+        error instanceof TemplateExportRolledBackError && /Split output changed/.test(error.cause?.message));
+    } finally { fs.linkSync = originalLink; }
+    assert(edited, 'the skipped crop changes only after a real installation starts');
+    assert.deepEqual(fs.readFileSync(skipped), external, 'the independently edited crop stays in its public location');
+    assert.deepEqual(fs.readFileSync(installed), originalInstalled, 'our actual crop/enum install is rolled back');
+  });
+});
+
+test('an all-unchanged export still verifies the actual source bytes after the final callback', () => fixture(async f => {
+  await f.publish();
+  const before = snapshot(f.target);
+  const changed = pixels(30, 20, 45);
+  const bytes = encodePngRgb(changed.width, changed.height, changed.rgba);
+  await assert.rejects(f.publish({ beforeCommit: async () => {
+    fs.writeFileSync(path.join(f.source, 'screen.png'), bytes);
+  } }), /annotation source changed during export/);
+  assert.deepEqual(snapshot(f.target), before);
+  assert.deepEqual(fs.readFileSync(path.join(f.source, 'screen.png')), bytes);
 }));
 
 test('Unicode filename collisions use casefold instead of lowercase', () => fixture(async f => {
@@ -397,6 +555,7 @@ test('rollback retains externally changed installed files and keeps recoverable 
     const crop = path.join(f.target, 'box_area_30x20_15_8.png');
     const destination = fault === 'crop' ? crop : enumFile;
     const original = fs.readFileSync(destination);
+    changeCropSizes(f);
     const link = fs.linkSync;
     const temporaryFiles = new Set();
     fs.linkSync = (from, to) => {
@@ -442,6 +601,7 @@ test('a version captured by backup is rechecked and external edits are restored 
     const enumFile = path.join(f.assets, ...(target === 'packed-nested-enum' ? ['images', 'Labels.py'] : ['Labels.py']));
     await f.publish({ enumFile, format });
     const expected = snapshot(f.assets);
+    if (format === 'split') changeCropSizes(f);
     const destination = target === 'crop' ? path.join(f.target, 'box_area_30x20_15_8.png') : enumFile;
     const movingPath = target === 'packed-nested-enum' ? path.join(f.assets, 'images') : destination;
     let raced = false;
@@ -469,6 +629,7 @@ test('hard-link capability is checked in every destination before any old output
     const enumFile = path.join(f.assets, 'Labels.py');
     await f.publish({ enumFile });
     const before = snapshot(f.assets);
+    changeCropSizes(f);
     const directory = failingTarget === 'crops' ? f.target : f.assets;
     let moved = false;
     const link = fs.linkSync;
@@ -491,6 +652,7 @@ test('hard-link capability is checked in every destination before any old output
 
 test('in-progress install files remain inside directories ignored by the strict Split loader', () => fixture(async f => {
   await f.publish();
+  changeCropSizes(f);
   const link = fs.linkSync;
   let observed = 0;
   fs.linkSync = (from, to) => {
@@ -511,6 +673,7 @@ test('rollback captures the current entry before checking it and never deletes a
     await f.publish({ enumFile });
     const crop = path.join(f.target, 'box_area_30x20_15_8.png');
     const original = fs.readFileSync(crop);
+    changeCropSizes(f);
     const rename = fs.renameSync;
     const link = fs.linkSync;
     let raced = false;
@@ -680,6 +843,7 @@ test('last commit enum checks and captured backups classify confirmed races and 
     const enumFile = path.join(f.assets, 'Labels.py');
     await f.publish({ enumFile, format });
     const expected = snapshot(f.assets);
+    if (format === 'split') changeCropSizes(f);
     const open = fs.openSync;
     const lstat = fs.lstatSync;
     const link = fs.linkSync;
@@ -989,6 +1153,7 @@ test('failed publication retains late descriptor writes while restoring the prev
     await f.publish({ enumFile, format });
     const destination = format === 'split' ? path.join(f.target, 'box_area_30x20_15_8.png') : enumFile;
     const original = fs.readFileSync(destination);
+    if (format === 'split') changeCropSizes(f);
     const link = fs.linkSync;
     const rename = fs.renameSync;
     let descriptor;
@@ -1160,10 +1325,11 @@ test('a captured regular entry is exclusively restored even when its revision ca
   assert.deepEqual(fs.readdirSync(workspace), []);
 }));
 
-test('final validation prepares publication before the callback and rechecks only the source before capture', async () => {
+test('changed crops are prepared before final validation and only sources are read before capture', async () => {
   for (const format of ['packed', 'split']) await fixture(async f => {
     const enumFile = path.join(f.assets, 'Labels.py');
     await f.publish({ enumFile, format });
+    if (format === 'split') changeCropSizes(f);
     const link = fs.linkSync;
     const open = fs.openSync;
     const rename = fs.renameSync;

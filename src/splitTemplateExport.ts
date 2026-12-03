@@ -5,7 +5,7 @@ import type { CocoData } from './cocoAnnotationData';
 import { decodeRgba } from './pngCrop';
 import { tr } from './localization';
 import { parseSplitTemplateFilename, roundTemplateCoordinate, splitTemplateFilenameKey } from './splitTemplateFormat';
-import { enumRevisionChanged, readTemplateFileRevision, requireEnumRevision, requireTemplateFileMetadata, TemplateFileRevision, TEMPLATE_FILE_READ_FLAGS } from './templateFileRevision';
+import { enumRevisionChanged, readTemplateFileRevision, requireEnumRevision, requireTemplateFileMetadata, requireTemplateFileRevision, TemplateFileRevision, TEMPLATE_FILE_READ_FLAGS } from './templateFileRevision';
 import { hasPngSignature, requireUnorientedSplitImage } from './imageDecode';
 import { FrameworkTemplateRenderer, renderFrameworkTemplates } from './frameworkTemplateExport';
 import { commitTemplateFile, discardPreparedTemplateFile, prepareTemplateFileMove, prepareTemplateFileWorkspace, probeTemplateFileRestoration, rollbackTemplateFile, TemplateExportRolledBackError, TemplateFileMove, TemplateRollbackCapture, verifyTemplateBackups } from './templateFileTransaction';
@@ -180,6 +180,12 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
   try {
     fs.mkdirSync(stagedDirectory);
     const sourceHashes: Record<string, string> = {};
+    const unchangedFiles = new Map<string, TemplateFileRevision>();
+    const requireUnchangedFiles = () => {
+      for (const [filename, revision] of unchangedFiles) {
+        requireTemplateFileRevision(path.join(targetDirectory, filename), revision, outputChanged);
+      }
+    };
     const seen = new Map<string, { filename: string; width: number; height: number; rgbHash?: string }>();
     const filenames = new Set<string>();
     let completed = 0;
@@ -260,6 +266,11 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
       if (generated.width !== expected.width || generated.height !== expected.height) {
         throw new Error(tr('Invalid split template geometry: {name}', { name: expected.filename }));
       }
+      const previous = oldRevisions.get(expected.filename);
+      if (previous?.exists && previous.size === bytes.length
+        && previous.sha256 === createHash('sha256').update(bytes).digest('hex')) {
+        unchangedFiles.set(expected.filename, previous);
+      }
     }
 
     let stagedEnum: string | undefined;
@@ -290,6 +301,9 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
     }
     for (const original of oldFiles) {
       const replacement = replacements.get(original);
+      // Preserve exact-name, byte-identical files in place. Case-only renames,
+      // removals and enums retain the ordinary transaction and rollback path.
+      if (replacement === original && unchangedFiles.has(original)) continue;
       moves.push({
         destination: path.join(targetDirectory, replacement ?? original), original: path.join(targetDirectory, original),
         staged: replacement ? path.join(stagedDirectory, replacement) : undefined,
@@ -321,9 +335,12 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
     requireTemplateSourceHashes(data, sourceDirectory, sourceHashes);
     if (physicalPath(requestedDirectory) !== targetDirectory) throw outputChanged();
     if (requestedEnum && physicalPath(requestedEnum) !== enumFile) throw enumRevisionChanged(requestedEnum);
-    // Only short checks remain before capture; each captured backup is then fully hashed.
+    // Confirm the public name set before the final revision checks and capture.
     const readyFiles = existingCrops(targetDirectory);
     if (readyFiles.length !== oldFiles.length || readyFiles.some((filename, index) => filename !== oldFiles[index])) throw outputChanged();
+    // Skipped files are still public and are never captured as backups, so they
+    // require a complete content/identity check after the final async callback.
+    requireUnchangedFiles();
     for (const move of moves) requireTemplateFileMetadata(move.original ?? move.destination, move.expected, move.changed);
     try {
       for (const move of moves) {
@@ -331,6 +348,9 @@ export async function exportSplitTemplates(options: SplitTemplateExportOptions):
       }
       const publishedFiles = existingCrops(targetDirectory);
       if (publishedFiles.length !== newFiles.size || publishedFiles.some(filename => !newFiles.has(filename))) throw outputChanged();
+      // A mixed publication may take long enough for another writer to edit a
+      // skipped file. Roll back only our actual moves and leave that edit intact.
+      if (moves.length) requireUnchangedFiles();
     } catch (error) {
       const rollbackErrors: string[] = [];
       const retained: TemplateRollbackCapture[] = [];
