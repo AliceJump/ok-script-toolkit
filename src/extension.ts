@@ -4,7 +4,8 @@ import * as vscode from 'vscode';
 import { setCaptureLogger, disposeCaptureWorker } from './screenshotCapture';
 import { LangData, poDirectorySetting } from './langData';
 import { tr } from './localization';
-import { cocoFeatureRelPaths, refreshCocoFeaturePath, splitFeatureRelPaths } from './cocoFeaturePath';
+import { findReferencesInText } from './templateReferences';
+import { configSourceRelPaths, cocoFeatureRelPaths, refreshCocoFeaturePath, splitFeatureRelPaths } from './cocoFeaturePath';
 import { effectsFileSetting, i18nLangDirectorySetting, resolveProjectDir, templatesDirectory } from './projectConfig';
 import { showConventionSources } from './conventionSources';
 import { FeatureData } from './featureData';
@@ -12,6 +13,7 @@ import { EffectData } from './effectData';
 import { clearCropCache, clearSourceCropCache, clearCropCacheForImage, removeTemplateThumbFile, clearThumbDir, warmCropCache, initCropWorkerPool, disposeCropWorkerPool, setCropLogger, setTemplatesDirName, THUMB_HEIGHT, thumbDirForSource, thumbSourceSubdir, clearSourceThumbs, purgeLegacyThumbFiles, invalidateImageContentHash } from './pngCrop';
 import { initAssetPackPool, disposeAssetPackPool } from './assetPack';
 import {
+  featureAliases,
   LangCompletionProvider,
   LangHoverProvider,
   LangInlayHintsProvider,
@@ -169,14 +171,14 @@ export function activate(context: vscode.ExtensionContext): void {
     const tplGlob = templatesDirectory(targetRoot).split('/').map(escapeGlobSeg).join('/');
     const langGlob = i18nLangDirectorySetting().split('/').map(escapeGlobSeg).join('/');
     const effectsFile = effectsFileSetting();
-    const cocoGlobs = cocoFeatureRelPaths(targetRoot)
+    const cocoGlobs = [...cocoFeatureRelPaths(targetRoot), ...configSourceRelPaths(targetRoot)]
       .map((rel) => rel.split('/').map(escapeGlobSeg).join('/'));
     const splitFolders = splitFeatureRelPaths(targetRoot);
     const splitGlobs = splitFolders.filter(rel => rel !== '.')
       .map(rel => `${rel.split('/').map(escapeGlobSeg).join('/')}/*`);
     const recursive = [`${langGlob}/*.json`, `${poGlob}/**/*.po`, ...cocoGlobs, ...splitGlobs,
       `${tplGlob}/coco_annotations.json`, `${tplGlob}/boxes.json`, `${tplGlob}/points.json`,
-      'assets/images/*.png', 'ok_tasks/assets/images/*.png', `${tplGlob}/*.png`, effectsFile, 'config.py'];
+      'assets/images/*.png', 'ok_tasks/assets/images/*.png', `${tplGlob}/*.png`, effectsFile, 'ok-script-toolkit.json'];
     // VS Code's glob parser does not support nested brace groups.
     return splitFolders.includes('.')
       ? `{*.[pP][nN][gG],${recursive.map(glob => `**/${glob}`).join(',')}}`
@@ -220,7 +222,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const pngRe = /\.png$/i;
     // A configured Split directory may also contain config.py; configuration
     // changes must re-probe before the broad runtime-directory match returns.
-    if (rel === 'config.py' || rel === 'src/config.py') {
+    if (configSourceRelPaths(targetRoot).includes(rel) || rel === 'ok-script-toolkit.json') {
       return { ...affected, coco: true };
     }
     if (cocoFeatureRelPaths(targetRoot).includes(rel)) {
@@ -245,6 +247,7 @@ export function activate(context: vscode.ExtensionContext): void {
     if (target.lang) refreshLang();
     if (target.effects) refreshEffects();
     if (target.coco) {
+      if (uri && path.basename(uri.fsPath) === 'ok-script-toolkit.json') rebindAuthoring(false);
       const requestedRoot = targetRoot;
       void refreshCocoFeaturePath(requestedRoot, true).then(() => {
         setTimeout(() => {
@@ -302,6 +305,18 @@ export function activate(context: vscode.ExtensionContext): void {
   gameConnect.overlayForwarder = (enabled) => okConsole.setOverlayEnabled(enabled);
 
   const templateAssetData = new TemplateAssetData(targetRoot);
+  const rebindAuthoring = (rootChanged: boolean) => {
+    const next = templatesDirectory(targetRoot);
+    if (!rootChanged && next === templatesDir) return;
+    if (next !== templatesDir) {
+      templatesDir = next;
+      setTemplatesDirName(next);
+      clearCropCache();
+      clearThumbDir(thumbDir);
+    }
+    templateAssetData.setRoot(targetRoot);
+    repaintAllAssetGalleries();
+  };
   const tempScreenshotStore = new TempScreenshotStore(
     path.join(context.globalStorageUri.fsPath, 'temp-screenshots', wsHash),
   );
@@ -394,37 +409,74 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('okScriptToolkit.openAnnotationEditor', () => {
       void vscode.window.showInformationMessage(tr('Please click an image in the Template Assets panel to open the annotation editor.'));
     }),
+    vscode.commands.registerCommand('okScriptToolkit.findTemplateReferences', async (name?: string) => {
+      const root = features.root;
+      if (!root) return;
+      const current = () => features.root === root;
+      let target = typeof name === 'string' ? name : '';
+      if (!target) {
+        const picked = await vscode.window.showQuickPick(
+          [...features.all()].map((ft) => ({ label: ft.name, description: `${ft.width}×${ft.height}` })),
+          { placeHolder: tr('Select a template to find references') },
+        );
+        target = picked?.label || '';
+      }
+      if (!target || !current()) return;
+      const files = await vscode.workspace.findFiles(new vscode.RelativePattern(root, '**/*.py'), '**/{.venv,venv,node_modules,.git,__pycache__}/**');
+      if (!current()) return;
+      const openDocuments = new Map(vscode.workspace.textDocuments.filter(document => document.uri.scheme === 'file')
+        .map(document => [document.uri.toString(), document]));
+      const aliases = featureAliases();
+      const items: (vscode.QuickPickItem & { location: vscode.Location })[] = [];
+      for (const uri of files) {
+        if (!current()) return;
+        let text = '';
+        try { text = openDocuments.get(uri.toString())?.getText() ?? Buffer.from(await vscode.workspace.fs.readFile(uri)).toString('utf8'); } catch { continue; }
+        for (const ref of findReferencesInText(text, target, aliases)) {
+          items.push({
+            label: `$(${ref.kind === 'position' ? 'symbol-field' : ref.kind === 'key' ? 'symbol-string' : 'symbol-constant'}) ${ref.preview}`,
+            description: `${vscode.workspace.asRelativePath(uri)}:${ref.line + 1}`,
+            location: new vscode.Location(uri, new vscode.Range(ref.line, ref.column, ref.line, ref.column + ref.length)),
+          });
+        }
+      }
+      if (!current()) return;
+      if (!items.length) {
+        void vscode.window.showInformationMessage(tr('No references to “{name}” found in Python files.', { name: target }));
+        return;
+      }
+      const choice = await vscode.window.showQuickPick(items, {
+        placeHolder: tr('{count} reference(s) to “{name}”', { count: items.length, name: target }),
+        matchOnDescription: true,
+      });
+      if (choice && current()) await vscode.window.showTextDocument(choice.location.uri, { selection: choice.location.range });
+    }),
     vscode.commands.registerCommand('okScriptToolkit.showConventionSources', () => {
       showConventionSources();
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('okScriptToolkit')) {
         const nextRoot = resolveProjectDir() || folder?.uri.fsPath || '';
-        if (nextRoot !== targetRoot) {
+        const rootChanged = nextRoot !== targetRoot;
+        if (rootChanged) {
           targetRoot = nextRoot;
           data.setRoot(targetRoot);
           features.setRoot(targetRoot);
           effects.setRoot(targetRoot);
-          templateAssetData.setRoot(targetRoot);
+        }
+        rebindAuthoring(rootChanged);
+        if (rootChanged || e.affectsConfiguration('okScriptToolkit.okScriptPython')) {
           const requestedRoot = targetRoot;
           void refreshCocoFeaturePath(requestedRoot, true).then(() => {
             if (targetRoot !== requestedRoot) return;
             recreateWatcher();
             refreshFeatures([]);
           });
-          repaintAllAssetGalleries();
         }
-        const nextTemplatesDir = templatesDirectory(targetRoot);
-        setTemplatesDirName(nextTemplatesDir);
         recreateWatcher();
         data.refresh(true);
         features.refresh(true);
         effects.refresh(true);
-        if (nextTemplatesDir !== templatesDir) {
-          templatesDir = nextTemplatesDir;
-          clearCropCache();
-          clearThumbDir(thumbDir);
-        }
         prewarm();
         inlay.fire();
         jsonInlay.fire();

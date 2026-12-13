@@ -318,5 +318,17 @@
   "Framework template export failed: {error}": "프레임워크 템플릿 내보내기에 실패했습니다: {error}",
   "Packed template output is incomplete or inconsistent with the annotation source.": "Packed 템플릿 출력이 불완전하거나 주석 원본과 일치하지 않습니다.",
   "Packed template output must not replace annotation source files: {file}": "Packed 템플릿 출력으로 주석 원본 파일을 덮어쓸 수 없습니다: {file}",
-  "The annotation source changed during export. Reload it and try again.": "내보내기 중 주석 원본이 변경되었습니다. 다시 불러온 후 재시도하세요."
+  "The annotation source changed during export. Reload it and try again.": "내보내기 중 주석 원본이 변경되었습니다. 다시 불러온 후 재시도하세요.",
+  "Select a template to find references": "참조를 찾을 템플릿 선택",
+  "No references to “{name}” found in Python files.": "Python 파일에서 “{name}” 참조를 찾지 못했습니다.",
+  "{count} reference(s) to “{name}”": "“{name}” 참조 {count}개",
+  "new": "신규",
+  "overwrite": "덮어쓰기",
+  "removed from published": "게시본에서 제거",
+  "Write the files below": "아래 파일 쓰기",
+  "Files to write": "쓸 파일",
+  "Templates: {add} new · {keep} overwrite · {remove} removed": "템플릿: 신규 {add} · 덮어쓰기 {keep} · 제거 {remove}",
+  "Publish preview": "게시 미리보기",
+  "Review what will be written. Enter on “Publish” to continue, Esc to cancel.": "쓸 내용을 확인하세요. “게시”에서 Enter, Esc로 취소.",
+  "Existing template names could not be read; the selected output will be replaced.": "기존 템플릿 이름을 읽을 수 없습니다. 선택한 출력은 교체됩니다."
 }

@@ -248,7 +248,7 @@
   "templatesHint": "Clic=insertar · Doble clic=copiar · Use los botones inferiores derechos para acciones directas",
   "templatesCount": "{shown}/{total} plantillas",
   "noTemplates": "No se encontraron plantillas.",
-  "noTemplatesWithHint": "No se encontraron plantillas.\nCompruebe que el espacio de trabajo contiene assets/coco_annotations.json\n(o ok_tasks/assets/coco_annotations.json).",
+  "noTemplatesWithHint": "No hay imágenes. Añade una captura para empezar a anotar.",
   "noTemplateMatch": "No hay plantillas que coincidan con «{query}».",
   "viewOriginal": "Ver la imagen original con la posición resaltada",
   "thumbnailStats": "{loaded} miniaturas cargadas",
@@ -386,5 +386,18 @@
   "conflictFields": "Campos",
   "resourcesTitle": "Vista previa de recursos",
   "resourcesSearch": "Buscar nombres o expresiones de recursos…",
-  "resourcesEmpty": "No hay recursos en este modo."
+  "resourcesEmpty": "No hay recursos en este modo.",
+  "previewSettings": "Ajustes del proyecto",
+  "previewOpenAssets": "Abrir recursos",
+  "previewWrongRoot": "No hay configuración. Comprueba la carpeta del proyecto.",
+  "previewProbeFailed": "Error al leer la configuración. Comprueba Python y el punto de entrada.",
+  "previewSplitUnknown": "No se pudo resolver template_folder. Las plantillas Split principales no están disponibles.",
+  "previewFallback": "Falta el COCO configurado. Se comprobaron rutas alternativas.",
+  "previewInvalid": "No se pudieron leer algunos recursos.",
+  "previewEmpty": "No se encontraron plantillas válidas en los recursos.",
+  "previewMissing": "No se encontraron archivos ni carpetas de plantillas.",
+  "previewRoot": "Proyecto: {path}",
+  "previewAbsent": "Falta",
+  "previewReferences": "Buscar referencias",
+  "previewSplitMissing": "Falta la carpeta Split configurada."
 }

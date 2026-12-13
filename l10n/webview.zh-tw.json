@@ -248,7 +248,7 @@
   "templatesHint": "單擊=插入 · 雙擊=複製 · 右下角按鈕可直接操作",
   "templatesCount": "{shown}/{total} 個模板",
   "noTemplates": "找不到任何模板。",
-  "noTemplatesWithHint": "找不到任何模板。\n請確認工作區存在 assets/coco_annotations.json\n（或 ok_tasks/assets/coco_annotations.json）。",
+  "noTemplatesWithHint": "尚無素材圖片。加入截圖後即可開始標註。",
   "noTemplateMatch": "沒有符合「{query}」的模板。",
   "viewOriginal": "檢視原圖（標示位置）",
   "thumbnailStats": "已載入 {loaded} 個縮圖",
@@ -386,5 +386,18 @@
   "conflictFields": "欄位",
   "resourcesTitle": "資源預覽",
   "resourcesSearch": "搜尋資源名稱或運算式…",
-  "resourcesEmpty": "目前模式沒有資源。"
+  "resourcesEmpty": "目前模式沒有資源。",
+  "previewSettings": "專案路徑設定",
+  "previewOpenAssets": "開啟素材管理",
+  "previewWrongRoot": "找不到專案設定，請檢查專案目錄。",
+  "previewProbeFailed": "設定偵測失敗，請檢查 Python 直譯器和專案入口。",
+  "previewSplitUnknown": "無法解析 template_folder，未載入主專案 Split 範本。",
+  "previewFallback": "指定的 COCO 檔案不存在，已檢查備用路徑。",
+  "previewInvalid": "部分資源讀取失敗，請檢查格式和權限。",
+  "previewEmpty": "已找到資源路徑，但沒有可用範本。",
+  "previewMissing": "找不到範本檔案或目錄。",
+  "previewRoot": "專案目錄：{path}",
+  "previewAbsent": "缺少",
+  "previewReferences": "尋找參照",
+  "previewSplitMissing": "指定的 Split 目錄不存在。"
 }

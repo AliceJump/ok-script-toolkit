@@ -37,6 +37,8 @@ export interface WindowConfig {
    * 是两个不同的文件。
    */
   cocoFeatureJson?: string;
+  /** Files that selected the current config, including custom modules and wrappers. */
+  configSourcePaths?: string[];
   /** Split runtime source. Explicit null disables the main project's source. */
   templateFolder?: string | null;
   templateFolderDeclared?: boolean;
@@ -52,6 +54,7 @@ interface ProbeWindowConfigResult {
   error?: string;
   error_code?: string;
   config_path?: string;
+  config_source_paths?: string[];
   exe?: string[];
   title?: string;
   title_is_regex?: boolean;
@@ -79,6 +82,7 @@ function windowConfigFromProbe(parsed: ProbeWindowConfigResult | undefined): Win
     title_resolved: parsed.title_resolved,
     hwnd_class: parsed.hwnd_class,
     top_hwnd_class: parsed.top_hwnd_class,
+    configSourcePaths: parsed.config_source_paths,
     cocoFeatureJson: parsed.coco_feature_json ?? undefined,
     templateFolder: parsed.template_folder,
     templateFolderDeclared: parsed.template_folder_declared === true,
@@ -113,12 +117,12 @@ export function getProjectConfig(): { projectDir: string; pythonPath: string } {
 }
 
 /** 读取项目 config.py 的窗口匹配配置（通过 Python AST 解析，不导入模块）。 */
-export async function probeWindowConfig(projectDir: string, pythonPath: string): Promise<WindowConfig | undefined> {
+export async function probeWindowConfig(projectDir: string, pythonPath: string, mode: 'capture' | 'templates' = 'capture'): Promise<WindowConfig | undefined> {
   const scriptPath = path.join(path.dirname(__dirname), 'python', 'probe_window_config.py');
   if (!fs.existsSync(scriptPath)) return undefined;
   try {
     const result = await new Promise<{ stdout: string; error: Error | null }>((resolve) => {
-      execFile(pythonPath, [scriptPath, projectDir], {
+      execFile(pythonPath, [scriptPath, projectDir, ...(mode === 'templates' ? ['--templates-only'] : [])], {
         timeout: 10000,
         encoding: 'utf-8',
         windowsHide: true,

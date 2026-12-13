@@ -67,5 +67,6 @@
   "config.okTemplatesDirectory": "ok_templates folder name relative to the workspace root. Used by annotation management.",
   "config.annotationKeybindings": "Keyboard shortcuts for the unified annotation editor, including template/box/point mode switching. Each value is a key name, optionally prefixed with modifier(s) joined by `+` (e.g. `ctrl+z`, `shift+d`). Supported keys: letters, digits, `Delete`, `ArrowLeft`, `ArrowRight`, etc.",
   "config.positionJsonPath": "Project-relative output path for Position JSON publishing. Precedence: your IDE preference → `ok-script-toolkit.json` project convention → built-in default.",
-  "config.positionPythonDirectory": "Project-relative directory for generated `ScreenRatio.py` and `PositionMap.py`. Precedence: your IDE preference → `ok-script-toolkit.json` project convention → built-in default."
+  "config.positionPythonDirectory": "Project-relative directory for generated `ScreenRatio.py` and `PositionMap.py`. Precedence: your IDE preference → `ok-script-toolkit.json` project convention → built-in default.",
+  "command.findTemplateReferences": "Find Template References…"
 }

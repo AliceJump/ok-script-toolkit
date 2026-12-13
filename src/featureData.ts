@@ -1,8 +1,8 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { cocoFeatureFiles, cocoFeaturePlan, splitFeatureFolders } from './cocoFeaturePath';
-import { templatesDirectory } from './projectConfig';
+import { cocoFeatureFiles, cocoFeaturePlan, resourceProbeStatus, splitFeatureFolders } from './cocoFeaturePath';
+import { isSupportedProject, templatesDirectory } from './projectConfig';
 import { readImageHeaderSize } from './cocoAnnotationData';
 import { decodeRgba, requireUnorientedSplitImage } from './imageDecode';
 import { parseSplitTemplateFilename, roundTemplateCoordinate, SplitTemplateFilename } from './splitTemplateFormat';
@@ -126,6 +126,7 @@ export class FeatureData {
   private cache = new Map<string, FeatureTemplate>();
   private sourceSignature = '';
   private lastScanMs = 0;
+  private invalidCoco = new Set<string>();
   private reportedSplitErrors = new Map<string, string>();
   private reportedUnresolvedSplit = false;
   private decodedImageSizes = new Map<string, DecodedImageVersion>();
@@ -137,6 +138,7 @@ export class FeatureData {
   setRoot(rootDir: string): void {
     this.rootDir = rootDir;
     this.cache.clear();
+    this.invalidCoco.clear();
     this.sourceSignature = '';
     this.lastScanMs = 0;
     this.reportedSplitErrors.clear();
@@ -203,6 +205,7 @@ export class FeatureData {
       if (!currentImages.has(image)) this.decodedImageSizes.delete(image);
     }
     this.cache.clear();
+    this.invalidCoco.clear();
     for (const folder of this.reportedSplitErrors.keys()) {
       if (!snapshots.some(source => source.folder === folder)) this.reportedSplitErrors.delete(folder);
     }
@@ -212,6 +215,7 @@ export class FeatureData {
         catch (error) {
           // Invalid/missing runtime COCO must not disable Split previews. Other IO failures may recover.
           const code = (error as NodeJS.ErrnoException).code;
+          if (code !== 'ENOENT' && code !== 'ENOTDIR') this.invalidCoco.add(cocoPath);
           if (code && code !== 'ENOENT' && code !== 'ENOTDIR') retryNeeded = true;
         }
       }
@@ -235,6 +239,27 @@ export class FeatureData {
     // Accessors retry transient IO after the normal scan interval. Confirmed bad
     // content keeps its processed signature until that file's version changes.
     this.sourceSignature = retryNeeded ? '' : signature;
+  }
+
+  /** Match the actual fallback/override rules used by refresh, including independent custom assets. */
+  previewStatus() {
+    const root = this.rootDir;
+    const { preferred, probeCandidates } = cocoFeaturePlan(root);
+    const folders = splitFeatureFolders(root);
+    const fallback = !!preferred && !fs.existsSync(preferred);
+    const { failed, splitDeclared } = resourceProbeStatus(root);
+    const splitMissing = splitDeclared && !!folders.main && !fs.existsSync(folders.main);
+    const unresolved = !folders.mainResolved;
+    if (this.cache.size && !failed && !unresolved && !fallback && !splitMissing &&
+        !this.invalidCoco.size && !this.reportedSplitErrors.size) return undefined;
+    const checked = new Set([preferred, ...(!preferred || fallback ? probeCandidates : []),
+      path.join(root, 'ok_tasks', 'assets', 'coco_annotations.json'), folders.main, folders.custom]);
+    const paths = root ? [...checked].filter((file): file is string => !!file).map(file => ({
+      path: path.relative(root, file) || '.',
+      exists: fs.existsSync(file),
+      invalid: this.invalidCoco.has(file) || this.reportedSplitErrors.has(file),
+    })) : [];
+    return { root, paths, wrongRoot: !isSupportedProject(root), failed, unresolved, fallback, splitMissing };
   }
 
   private loadCoco(cocoPath: string, data: any, sourceRoot: string): void {

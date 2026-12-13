@@ -390,6 +390,46 @@ def _is_external_module(project_dir, module, from_config=False, visited=()):
         raise ConfigResolutionError(f"{module}: {error}") from error
 
 
+def _main_guard(statement):
+    test = statement.test if isinstance(statement, ast.If) else None
+    return (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name)
+            and test.left.id == "__name__" and len(test.ops) == 1
+            and isinstance(test.ops[0], ast.Eq) and isinstance(test.comparators[0], ast.Constant)
+            and test.comparators[0].value == "__main__")
+
+
+def _framework_constructors(statements, preceding=()):
+    """Verify the import before the call, not after 'ok = ok.OK(config)'."""
+    constructors = set()
+    prefix = ast.Module(body=list(preceding), type_ignores=[])
+    for statement in _module_statements(statements):
+        if _main_guard(statement):
+            # Bindings inside the script guard cannot justify calls outside it.
+            constructors.update(_framework_constructors(statement.body, prefix.body))
+        elif isinstance(statement, (ast.Expr, ast.Assign, ast.AnnAssign)):
+            call = statement.value
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "start":
+                call = call.func.value
+            if isinstance(call, ast.Call) and _verified_constructor(prefix, call.func):
+                constructors.add(call)
+        prefix.body.append(statement)
+    return constructors
+
+
+def _verified_constructor(prefix, func):
+    receiver = func.value if isinstance(func, ast.Attribute) else func
+    if not isinstance(receiver, ast.Name):
+        return False
+    binding = _module_binding(prefix, receiver.id)
+    if not isinstance(binding, _ImportedBinding):
+        return False
+    statement, alias = binding.statement, binding.alias
+    if isinstance(func, ast.Name):
+        return (isinstance(statement, ast.ImportFrom) and statement.module == "ok"
+                and not statement.level and alias.name == "OK")
+    return func.attr == "OK" and isinstance(statement, ast.Import) and alias.name == "ok"
+
+
 def _validate_entrypoint_config_use(tree, imports, path):
     """Do not silently omit setup that changes config only inside an entrypoint."""
     references = set()
@@ -404,19 +444,10 @@ def _validate_entrypoint_config_use(tree, imports, path):
             return reference(node.value)
         return ()
 
+    constructors = _framework_constructors(tree.body)
+
     def framework_constructor(node):
-        parts = reference(node.func)
-        if not parts:
-            return False
-        binding = _module_binding(tree, parts[0])
-        if (not isinstance(binding, _ImportedBinding)
-                or (binding.statement.lineno, binding.statement.col_offset) >= (node.lineno, node.col_offset)):
-            return False
-        statement, alias = binding.statement, binding.alias
-        return ((isinstance(statement, ast.ImportFrom) and statement.module == "ok"
-                 and not statement.level and alias.name == "OK" and len(parts) == 1)
-                or (isinstance(statement, ast.Import) and alias.name == "ok"
-                    and parts == (alias.asname or "ok", "OK")))
+        return node in constructors
 
     def contains_config(node):
         parts = reference(node)
@@ -444,6 +475,12 @@ def _validate_entrypoint_config_use(tree, imports, path):
         if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr, ast.Delete)):
             targets = (node.targets if isinstance(node, (ast.Assign, ast.Delete)) else [node.target])
             value = getattr(node, "value", None)
+            # Some ok-script entrypoints retain a literal self-assignment.
+            # Neither aliases nor attributes, chained targets, or calls qualify.
+            if (isinstance(node, ast.Assign) and len(targets) == 1
+                    and isinstance(targets[0], ast.Name) and isinstance(value, ast.Name)
+                    and targets[0].id == value.id and (value.id,) in primary):
+                continue
             for target in targets:
                 parts = reference(target)
                 if parts and any(parts[:len(item)] == item for item in primary):
@@ -852,7 +889,7 @@ def _clean(value):
     return value
 
 
-def probe_project_config(project_dir):
+def probe_project_config(project_dir, *, templates_only=False):
     """仅解析当前源码，可在截图进程中调用，不执行项目配置。"""
     try:
         selection = _resolve_config_selection(project_dir)
@@ -873,8 +910,10 @@ def probe_project_config(project_dir):
 
     config_dict = _find_config_dict(tree)
     try:
-        window_config = _extract_sub_dict(config_dict, "windows", WINDOWS_SUB_KEYS,
-                                          _regex_flag_constants(tree, config_dict))
+        # Resource discovery must not depend on understanding every window
+        # filter. Capture still fails closed; never give it a partial filter.
+        window_config = {} if templates_only else _extract_sub_dict(
+            config_dict, "windows", WINDOWS_SUB_KEYS, _regex_flag_constants(tree, config_dict))
     except ConfigResolutionError as error:
         return {"ok": False, "error_code": error.error_code, "error": str(error)}
     template_matching = _extract_sub_dict(config_dict, "template_matching", TEMPLATE_MATCHING_SUB_KEYS)
@@ -904,7 +943,7 @@ def probe_project_config(project_dir):
 
 
 def main():
-    result = probe_project_config(sys.argv[1]) if len(sys.argv) >= 2 else {
+    result = probe_project_config(sys.argv[1], templates_only=sys.argv[2:] == ["--templates-only"]) if len(sys.argv) >= 2 else {
         "ok": False, "error": "缺少 project_dir 参数"}
     print(json.dumps(result, ensure_ascii=False))
     sys.exit(0 if result['ok'] else 1)

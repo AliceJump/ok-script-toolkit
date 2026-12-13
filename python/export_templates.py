@@ -159,6 +159,16 @@ def _native_exporter(export_format):
 
 def _encoded_image_fingerprint(path):
     """Hash a stable regular file; uncertainty is a cache miss, never a hit."""
+    # A same-size rewrite can land after the last block was read without
+    # advancing either stat clock (observed on Windows). Reopen and confirm
+    # both bytes and identity before retaining or reusing decoded pixels.
+    first = _read_image_fingerprint(path)
+    if first is None or _read_image_fingerprint(path) != first:
+        return None
+    return first
+
+
+def _read_image_fingerprint(path):
     try:
         before = path.stat()
         if not stat.S_ISREG(before.st_mode):

@@ -154,7 +154,8 @@ class GalleryController {
     const gen = ++this.generation;
     const mode = this.mode;
     const metas = this.metas(mode);
-    await this.webview.postMessage({ type: 'resources', mode, resources: metas });
+    const status = mode === 'template' ? this.features.previewStatus() : undefined;
+    await this.webview.postMessage({ type: 'resources', mode, resources: metas, generation: gen, status });
     if (gen !== this.generation || this.disposed || mode !== this.mode) return;
 
     const batchSize = 6;
@@ -181,6 +182,7 @@ class GalleryController {
 
   private async onMessage(msg: {
     type?: string;
+    generation?: number;
     mode?: ResourcePreviewMode;
     name?: string;
     expression?: string;
@@ -196,6 +198,17 @@ class GalleryController {
         if (msg.mode && ['template', 'rect', 'point'].includes(msg.mode)) {
           this.mode = msg.mode;
           await this.update();
+        }
+        break;
+      case 'settings':
+        await vscode.commands.executeCommand('workbench.action.openSettings', 'okScriptToolkit.okScriptProjectPath');
+        break;
+      case 'assets':
+        if (msg.generation === this.generation) await vscode.commands.executeCommand('okScriptToolkit.openTemplateAssets');
+        break;
+      case 'references':
+        if (msg.generation === this.generation && msg.mode === this.mode && typeof msg.name === 'string') {
+          await vscode.commands.executeCommand('okScriptToolkit.findTemplateReferences', msg.name);
         }
         break;
       case 'copy':

@@ -6,6 +6,8 @@
   const search = document.getElementById('search');
   const countEl = document.getElementById('count');
   const emptyEl = document.getElementById('empty');
+  const diagnostics = document.getElementById('diagnostics');
+  let generation;
   const cards = new Map();
   let metas = [];
   let currentMode = 'template';
@@ -20,6 +22,34 @@
   document.getElementById('rectModeBtn').textContent = t('modeRect');
   document.getElementById('pointModeBtn').textContent = t('modePoint');
   document.querySelector('.hint').textContent = t('templatesHint');
+
+  document.getElementById('settings').textContent = t('previewSettings');
+  document.getElementById('assets').textContent = t('previewOpenAssets');
+  document.getElementById('settings').onclick = () => vscode.postMessage({ type: 'settings' });
+  document.getElementById('assets').onclick = () => vscode.postMessage({ type: 'assets', generation });
+
+  function showSources(status, empty) {
+    diagnostics.hidden = !status;
+    if (!status) return;
+    const { root, paths, wrongRoot, failed, unresolved, fallback } = status;
+    const reasons = [];
+    if (wrongRoot) reasons.push(t('previewWrongRoot'));
+    else if (failed) reasons.push(t('previewProbeFailed'));
+    else if (unresolved) reasons.push(t('previewSplitUnknown'));
+    if (status.splitMissing) reasons.push(t('previewSplitMissing'));
+    if (fallback) reasons.push(t('previewFallback'));
+    if (paths.some(file => file.invalid)) reasons.push(t('previewInvalid'));
+    if (!reasons.length && empty) {
+      reasons.push(paths.some(file => file.exists) ? t('previewEmpty') : t('previewMissing'));
+    }
+    document.getElementById('reason').textContent = reasons.join(' ');
+    document.getElementById('sources').textContent = [
+      t('previewRoot', { path: root || '—' }),
+      ...paths.map(file => (file.invalid ? t('loadFailed') : file.exists ? '✓' : t('previewAbsent')) + '  ' + file.path),
+    ].join('\n');
+    document.getElementById('assets').hidden = wrongRoot;
+    diagnostics.open = empty;
+  }
 
   function shownCount() {
     let n = 0;
@@ -43,7 +73,7 @@
     document.getElementById('pointModeBtn').classList.toggle('active', currentMode === 'point');
   }
 
-  function makeCard(meta) {
+  function makeCard(meta, revision) {
     const card = document.createElement('div');
     card.className = 'card';
     card.dataset.name = meta.name;
@@ -66,6 +96,9 @@
         type: 'open', mode: meta.kind, name: meta.name, imagePath: meta.imagePath, sourceIdentity: meta.sourceIdentity,
       })),
     );
+    actions.append(ThumbnailActions.button('↗', t('previewReferences'), () => vscode.postMessage({
+      type: 'references', mode: meta.kind, name: meta.name, generation: revision,
+    })));
     box.appendChild(actions);
 
     const m = document.createElement('div');
@@ -102,22 +135,26 @@
     emptyEl.style.display = 'none';
     emptyEl.textContent = '';
     if (metas.length === 0) {
-      emptyEl.style.display = '';
-      emptyEl.textContent = currentMode === 'template' ? t('noTemplatesWithHint') : t('resourcesEmpty');
+      if (diagnostics.hidden) {
+        emptyEl.style.display = '';
+        emptyEl.textContent = t('resourcesEmpty');
+      }
     } else if (shown === 0) {
       emptyEl.style.display = '';
       emptyEl.textContent = t('noTemplateMatch', { query: search.value.trim() });
     }
   }
 
-  function resetResources(resources) {
+  function resetResources(resources, status, revision) {
+    generation = revision;
+    showSources(status, !resources.length);
     grid.innerHTML = '';
     cards.clear();
     metas = resources || [];
     loadedCount = 0;
     failedCount = 0;
     for (const meta of metas) {
-      const card = makeCard(meta);
+      const card = makeCard(meta, revision);
       cards.set(meta.name, card);
       grid.appendChild(card);
     }
@@ -168,7 +205,7 @@
       case 'resources':
         currentMode = msg.mode || currentMode;
         updateModeButtons();
-        resetResources(msg.resources || []);
+        resetResources(msg.resources || [], msg.status, msg.generation);
         break;
       case 'templates':
         // Compatibility with older hosts during extension reloads.

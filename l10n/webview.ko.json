@@ -248,7 +248,7 @@
   "templatesHint": "클릭=삽입 · 더블클릭=복사 · 오른쪽 아래 버튼으로 바로 실행",
   "templatesCount": "{shown}/{total} 템플릿",
   "noTemplates": "템플릿을 찾을 수 없습니다.",
-  "noTemplatesWithHint": "템플릿을 찾을 수 없습니다.\n작업 영역에 assets/coco_annotations.json\n(또는 ok_tasks/assets/coco_annotations.json)이 있는지 확인하세요.",
+  "noTemplatesWithHint": "원본 이미지가 없습니다. 스크린샷을 추가하여 주석을 시작하세요.",
   "noTemplateMatch": "“{query}”와 일치하는 템플릿이 없습니다.",
   "viewOriginal": "위치를 강조 표시한 원본 이미지 보기",
   "thumbnailStats": "미리 보기 {loaded}개 불러옴",
@@ -386,5 +386,18 @@
   "conflictFields": "필드",
   "resourcesTitle": "리소스 미리보기",
   "resourcesSearch": "리소스 이름 또는 표현식 검색…",
-  "resourcesEmpty": "이 모드에 리소스가 없습니다."
+  "resourcesEmpty": "이 모드에 리소스가 없습니다.",
+  "previewSettings": "프로젝트 설정",
+  "previewOpenAssets": "소재 관리 열기",
+  "previewWrongRoot": "설정을 찾을 수 없습니다. 프로젝트 폴더를 확인하세요.",
+  "previewProbeFailed": "설정 탐색에 실패했습니다. Python 인터프리터와 진입점을 확인하세요.",
+  "previewSplitUnknown": "template_folder를 확인할 수 없어 기본 Split 템플릿을 불러오지 못했습니다.",
+  "previewFallback": "지정한 COCO 파일이 없어 대체 경로를 확인했습니다.",
+  "previewInvalid": "일부 리소스를 읽지 못했습니다.",
+  "previewEmpty": "사용 가능한 템플릿이 없습니다.",
+  "previewMissing": "템플릿 파일 또는 폴더를 찾지 못했습니다.",
+  "previewRoot": "프로젝트: {path}",
+  "previewAbsent": "없음",
+  "previewReferences": "참조 찾기",
+  "previewSplitMissing": "지정한 Split 폴더를 찾을 수 없습니다."
 }

@@ -25,7 +25,15 @@ import { templatesCocoAnnotationsSetting } from './projectConfig';
 import { getProjectConfig, probeWindowConfig } from './screenshotCapture';
 
 /** 探到的值 + 它是为哪个项目根探的（换项目后必须重探，否则会套用上一个项目的路径）。 */
-let probed: { rootDir: string; value?: string; templateFolder?: string | null; templateFolderDeclared?: boolean; templateFolderResolved?: boolean } | undefined;
+let probed: {
+  rootDir: string;
+  failed?: boolean;
+  sources?: string[];
+  value?: string;
+  templateFolder?: string | null;
+  templateFolderDeclared?: boolean;
+  templateFolderResolved?: boolean;
+} | undefined;
 /** 同项目探测去重；切换项目时不能复用另一个根目录的结果。 */
 const inFlight = new Map<string, { promise: Promise<void>; refreshAgain: boolean }>();
 let latestRoot: string | undefined;
@@ -50,15 +58,17 @@ export function refreshCocoFeaturePath(rootDir?: string, force = false): Promise
         pending.refreshAgain = false;
         try {
           const { pythonPath } = getProjectConfig();
-          const config = dir ? await probeWindowConfig(dir, pythonPath) : undefined;
+          const config = dir ? await probeWindowConfig(dir, pythonPath, 'templates') : undefined;
           if (!pending.refreshAgain && latestRoot === dir && inFlight.get(dir) === pending) {
-            probed = { rootDir: dir, value: config?.cocoFeatureJson,
+            probed = { rootDir: dir, value: config?.cocoFeatureJson, failed: !config,
+              sources: config?.configSourcePaths ?? (probed?.rootDir === dir ? probed.sources : undefined),
               templateFolder: config?.templateFolder, templateFolderDeclared: config?.templateFolderDeclared,
               templateFolderResolved: config ? (config.templateFolderResolved ?? true) : false };
           }
         } catch {
           if (!pending.refreshAgain && latestRoot === dir && inFlight.get(dir) === pending) {
-            probed = { rootDir: dir, templateFolderResolved: false };
+            probed = { rootDir: dir, failed: true, templateFolderResolved: false,
+              sources: probed?.rootDir === dir ? probed.sources : undefined };
           }
         }
       } while (pending.refreshAgain && latestRoot === dir && inFlight.get(dir) === pending);
@@ -135,4 +145,18 @@ export function splitFeatureRelPaths(rootDir: string): string[] {
     .map(folder => path.relative(rootDir, folder).replace(/\\/g, '/'))
     .filter(rel => rel !== '..' && !rel.startsWith('../') && !path.isAbsolute(rel))
     .map(rel => rel || '.');
+}
+
+export function resourceProbeStatus(rootDir: string) {
+  const config = probed?.rootDir === rootDir ? probed : undefined;
+  return { failed: !!config?.failed, splitDeclared: !!config?.templateFolderDeclared };
+}
+
+/** Watch the actual import chain as well as conventional entry points. */
+export function configSourceRelPaths(rootDir: string): string[] {
+  const sources = probed?.rootDir === rootDir ? probed.sources ?? [] : [];
+  return [...new Set(['main.py', 'run.py', 'run_task.py', 'config.py', 'src/config.py',
+    'config/__init__.py', 'src/config/__init__.py',
+    ...sources.map(file => path.relative(rootDir, file).split(path.sep).join('/'))
+      .filter(rel => rel && !rel.startsWith('../') && !path.isAbsolute(rel))])];
 }
