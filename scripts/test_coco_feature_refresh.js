@@ -26,6 +26,9 @@ function load(name, dependencies, globals = {}) {
 
 function harness() {
   let selectedRoot = rootA;
+  let directory = 'ok_templates';
+  const assetRoots = [];
+  const commands = new Map();
   let onConfiguration;
   let nextTimer = 0;
   const timers = new Map();
@@ -45,7 +48,7 @@ function harness() {
   };
   const projectConfig = {
     resolveProjectDir: () => selectedRoot,
-    templatesDirectory: () => 'ok_templates',
+    templatesDirectory: () => directory,
     templatesCocoAnnotationsSetting: () => undefined,
     effectsFileSetting: () => 'src/data/effects.py',
     i18nLangDirectorySetting: () => 'assets/lang',
@@ -88,7 +91,9 @@ function harness() {
       registerInlayHintsProvider: disposable, registerHoverProvider: disposable,
       registerCompletionItemProvider: disposable,
     },
-    commands: { registerCommand: disposable },
+    commands: { registerCommand: (name, fn) => { commands.set(name, fn); return disposable(); } },
+    Range: class { constructor(line, column) { this.line = line; this.column = column; } },
+    Location: class { constructor(uri, range) { this.uri = uri; this.range = range; } },
   };
   const dependencies = {
     vscode, './cocoFeaturePath': featurePaths, './projectConfig': projectConfig,
@@ -102,11 +107,13 @@ function harness() {
       }
     } },
     './effectData': { EffectData: class extends Stub { refresh() { refreshes.effects++; } } },
-    './providers': { LangCompletionProvider: Stub, LangHoverProvider: Stub, LangInlayHintsProvider: Stub },
+    './providers': { featureAliases: () => ['fL'], LangCompletionProvider: Stub, LangHoverProvider: Stub, LangInlayHintsProvider: Stub },
     './effectProvider': { EffectCompletionProvider: Stub, EffectHoverProvider: Stub, EffectInlayHintsProvider: Stub },
     './templatePanel': { TemplateGalleryPanel: Stub, TemplateGalleryViewProvider: Stub, repaintAllGalleries: () => { refreshes.galleries++; } },
     './consolePanel': { ConsoleViewProvider: Stub }, './characterPanel': { CharacterManagerPanel: Stub },
-    './toolboxConnect': { GameConnectService: Stub }, './templateAssetData': { TemplateAssetData: Stub },
+    './toolboxConnect': { GameConnectService: Stub }, './templateAssetData': { TemplateAssetData: class extends Stub {
+      setRoot(root) { assetRoots.push([root, directory]); super.setRoot(root); }
+    } },
     './templateAssetPanel': { TemplateAssetViewProvider: Stub, TemplateAssetPanel: Stub, repaintAllAssetGalleries: noop },
     './tempScreenshotStore': { TempScreenshotStore: Stub }, './tempScreenshotPanel': { TempScreenshotViewProvider: Stub },
     './conventionSources': { showConventionSources: noop },
@@ -129,6 +136,11 @@ function harness() {
   extension.activate(context);
   return {
     featurePaths, requests, watchers, refreshes, clearedImages, removedThumbs,
+    vscode, commands, assetRoots,
+    changeDirectory(next) {
+      directory = next;
+      onConfiguration({ affectsConfiguration: key => key === 'okScriptToolkit' });
+    },
     deleteOnRefresh(imagePath) {
       featureEntries = [{ imagePath, bbox: [0, 0, 5, 5] }];
       deletedImage = imagePath;
@@ -217,6 +229,36 @@ const run = (async () => {
     } finally { failed.dispose(); }
   }
 
+  const scoped = harness();
+  try {
+    scoped.changeDirectory('draft-a');
+    scoped.changeDirectory('draft-a');
+    scoped.changeDirectory('draft-b');
+    assert.deepStrictEqual(scoped.assetRoots, [[rootA, 'draft-a'], [rootA, 'draft-b']]);
+    assert(scoped.watchers.at(-1).pattern.pattern.includes('draft-b/*.png'));
+    const { workspace, window } = scoped.vscode;
+    const uri = { scheme: 'file', toString: () => 'file:///task.py' };
+    workspace.textDocuments = [{ uri, getText: () => 'pass\nfL.claim' }];
+    workspace.fs = { readFile: () => { throw new Error('use unsaved document'); } };
+    workspace.asRelativePath = () => 'task.py';
+    workspace.findFiles = async pattern => {
+      assert.strictEqual(pattern.base, rootA);
+      return [uri];
+    };
+    let opened = 0;
+    window.showTextDocument = async (file, options) => {
+      assert.strictEqual(file, uri);
+      assert.strictEqual(options.selection.line, 1);
+      opened++;
+    };
+    window.showQuickPick = async rows => rows[0];
+    const find = scoped.commands.get('okScriptToolkit.findTemplateReferences');
+    await find('claim');
+    window.showQuickPick = async rows => { scoped.switchTo(rootB); return rows[0]; };
+    await find('claim');
+    assert.strictEqual(opened, 1, 'a stale reference pick cannot navigate after switching projects');
+  } finally { scoped.dispose(); }
+
   const current = harness();
   try {
     const pendingA = current.featurePaths.refreshCocoFeaturePath(rootA);
@@ -227,11 +269,13 @@ const run = (async () => {
     assert.strictEqual(current.requests[1].root, rootB);
     assert.strictEqual(current.requests[1].python, `${rootB}/python`);
     const pendingB = current.featurePaths.refreshCocoFeaturePath(rootB);
-    current.requests[1].resolve({ cocoFeatureJson: 'data/b.json', templateFolder: 'runtime/crops', templateFolderDeclared: true });
+    current.requests[1].resolve({ configSourcePaths: [path.join(rootB, 'app', 'settings.py'), path.join(rootA, 'other.py')],
+      cocoFeatureJson: 'data/b.json', templateFolder: 'runtime/crops', templateFolderDeclared: true });
     await pendingB;
     await settle();
     const watcherB = current.watchers.at(-1);
     assert.strictEqual(watcherB.pattern.base, rootB);
+    assert(watcherB.pattern.pattern.includes('app/settings.py') && !watcherB.pattern.pattern.includes('other.py'));
     assert(watcherB.pattern.pattern.includes('runtime/crops/*'), 'the project-switch callback rebuilds the watcher from B\'s declared Split folder');
     assert(watcherB.pattern.pattern.includes('data/b.json'), 'B\'s COCO declaration also enters the watcher');
     assert(current.watchers.slice(0, -1).every(watcher => watcher.disposed));
@@ -243,7 +287,7 @@ const run = (async () => {
     assert.strictEqual(current.featurePaths.splitFeatureFolders(rootB).main, path.join(rootB, 'runtime/crops'));
     assert.strictEqual(current.watchers.length, count, 'late activation work cannot rebuild the current project watcher');
 
-    watcherB.change({ fsPath: path.join(rootB, 'config.py') });
+    watcherB.change({ fsPath: path.join(rootB, 'app/settings.py') });
     const editedB = current.featurePaths.refreshCocoFeaturePath(rootB);
     current.requests[2].resolve({ templateFolder: 'runtime/edited', templateFolderDeclared: true });
     await editedB;

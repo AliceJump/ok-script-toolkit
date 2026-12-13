@@ -318,5 +318,17 @@
   "Framework template export failed: {error}": "フレームワークのテンプレート書き出しに失敗しました: {error}",
   "Packed template output is incomplete or inconsistent with the annotation source.": "Packed テンプレートの出力が不完全か、アノテーションのソースと一致しません。",
   "Packed template output must not replace annotation source files: {file}": "Packed テンプレートの出力でアノテーションのソースファイルを置き換えることはできません: {file}",
-  "The annotation source changed during export. Reload it and try again.": "エクスポート中にアノテーションのソースが変更されました。再読み込みしてから、もう一度お試しください。"
+  "The annotation source changed during export. Reload it and try again.": "エクスポート中にアノテーションのソースが変更されました。再読み込みしてから、もう一度お試しください。",
+  "Select a template to find references": "参照を検索するテンプレートを選択",
+  "No references to “{name}” found in Python files.": "Python ファイルに “{name}” の参照はありません。",
+  "{count} reference(s) to “{name}”": "“{name}” の参照 {count} 件",
+  "new": "新規",
+  "overwrite": "上書き",
+  "removed from published": "公開版から削除",
+  "Write the files below": "以下のファイルを書き込む",
+  "Files to write": "書き込むファイル",
+  "Templates: {add} new · {keep} overwrite · {remove} removed": "テンプレート：新規 {add} · 上書き {keep} · 削除 {remove}",
+  "Publish preview": "公開プレビュー",
+  "Review what will be written. Enter on “Publish” to continue, Esc to cancel.": "書き込み内容を確認。「公開」で Enter、Esc で取消。",
+  "Existing template names could not be read; the selected output will be replaced.": "既存のテンプレート名を読み取れません。選択した出力は置き換えられます。"
 }

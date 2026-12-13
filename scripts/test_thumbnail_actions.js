@@ -55,11 +55,11 @@ const previewCases = [
 
 for (const { mode, resource } of previewCases) {
   const { dom, w, sent, flush } = gallery('templatePanel', {
-    type: 'resources', mode, resources: [resource],
+    type: 'resources', mode, generation: 7, resources: [resource],
   });
   const card = w.document.querySelector('.card');
   const buttons = [...card.querySelectorAll('.thumbnail-actions button')];
-  assert.strictEqual(buttons.length, 3, `${mode} preview exposes insert, copy and view`);
+  assert.strictEqual(buttons.length, 4, `${mode} preview exposes insert, copy, view and references`);
   assert(buttons.every(button => button.title && button.getAttribute('aria-label') === button.title));
 
   const click = detail => card.dispatchEvent(new w.MouseEvent('click', { bubbles: true, detail }));
@@ -95,6 +95,9 @@ for (const { mode, resource } of previewCases) {
   assert.strictEqual(sent[0].imagePath, resource.imagePath, 'the source action carries the rendered image identity');
   assert.strictEqual(sent[0].sourceIdentity, resource.sourceIdentity, 'Split source identity survives the real webview action');
 
+  sent.length = 0;
+  click(1); buttons[3].click(); flush();
+  assert.deepStrictEqual(sent, [{ type: 'references', name: resource.name, mode, generation: 7 }]);
   sent.length = 0;
   click(1); flush();
   assert.strictEqual(sent.length, 1, 'a direct button clears pending gesture state');

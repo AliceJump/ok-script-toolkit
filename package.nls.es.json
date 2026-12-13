@@ -67,5 +67,6 @@
   "config.okTemplatesDirectory": "Nombre de la carpeta ok_templates relativo a la raíz del espacio de trabajo. Usado por el gestor de recursos de plantillas.",
   "config.annotationKeybindings": "Atajos de teclado del editor de anotaciones. Cada valor es un nombre de tecla, opcionalmente con prefijos de modificador unidos por `+` (p. ej. `ctrl+z`, `shift+d`). Teclas admitidas: letras, dígitos, `Delete`, `ArrowLeft`, `ArrowRight`, etc.",
   "config.positionJsonPath": "Ruta relativa al proyecto para publicar Position JSON. Prioridad: preferencia personal del IDE → convención del proyecto en `ok-script-toolkit.json` → valor predeterminado.",
-  "config.positionPythonDirectory": "Directorio relativo al proyecto para generar `ScreenRatio.py` y `PositionMap.py`. Prioridad: preferencia personal del IDE → convención del proyecto en `ok-script-toolkit.json` → valor predeterminado."
+  "config.positionPythonDirectory": "Directorio relativo al proyecto para generar `ScreenRatio.py` y `PositionMap.py`. Prioridad: preferencia personal del IDE → convención del proyecto en `ok-script-toolkit.json` → valor predeterminado.",
+  "command.findTemplateReferences": "Buscar referencias de plantilla…"
 }

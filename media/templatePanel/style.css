@@ -70,3 +70,16 @@ body {
   white-space: pre-line;
   padding: 0 12px;
 }
+
+#diagnostics {
+  margin-block: var(--space-sm);
+  padding: var(--space-sm);
+  background: var(--bg-container);
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+#reason { cursor: pointer; font-weight: var(--weight-medium); }
+#sources { white-space: pre-wrap; margin-block: var(--space-sm); }
+.remedies { display: flex; gap: var(--space-sm); flex-wrap: wrap; }

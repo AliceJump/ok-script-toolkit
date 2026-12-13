@@ -248,7 +248,7 @@
   "templatesHint": "クリック=挿入 · ダブルクリック=コピー · 右下のボタンで直接操作",
   "templatesCount": "{shown}/{total} テンプレート",
   "noTemplates": "テンプレートが見つかりません。",
-  "noTemplatesWithHint": "テンプレートが見つかりません。\nワークスペースに assets/coco_annotations.json\n（または ok_tasks/assets/coco_annotations.json）があることを確認してください。",
+  "noTemplatesWithHint": "素材画像がありません。スクリーンショットを追加して注釈を開始してください。",
   "noTemplateMatch": "「{query}」に一致するテンプレートがありません。",
   "viewOriginal": "位置を強調表示した元画像を表示",
   "thumbnailStats": "サムネイル {loaded} 件を読み込み",
@@ -386,5 +386,18 @@
   "conflictFields": "フィールド",
   "resourcesTitle": "リソースプレビュー",
   "resourcesSearch": "リソース名や式を検索…",
-  "resourcesEmpty": "このモードにはリソースがありません。"
+  "resourcesEmpty": "このモードにはリソースがありません。",
+  "previewSettings": "プロジェクト設定",
+  "previewOpenAssets": "素材管理を開く",
+  "previewWrongRoot": "設定が見つかりません。プロジェクトフォルダーを確認してください。",
+  "previewProbeFailed": "設定の検出に失敗しました。Python とエントリーポイントを確認してください。",
+  "previewSplitUnknown": "template_folder を解決できず、メインの Split テンプレートを読み込めません。",
+  "previewFallback": "指定された COCO がないため、代替パスを確認しました。",
+  "previewInvalid": "一部のリソースを読み込めません。",
+  "previewEmpty": "利用可能なテンプレートがありません。",
+  "previewMissing": "テンプレートのファイルやフォルダーがありません。",
+  "previewRoot": "プロジェクト：{path}",
+  "previewAbsent": "なし",
+  "previewReferences": "参照を検索",
+  "previewSplitMissing": "指定した Split フォルダーが見つかりません。"
 }

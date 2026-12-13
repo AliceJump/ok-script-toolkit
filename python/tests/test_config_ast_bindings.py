@@ -136,6 +136,8 @@ class ConfigAstBindingsTest(unittest.TestCase):
 
     def test_entrypoint_allows_verified_framework_calls_and_unrelated_setup(self):
         startups = (
+            "if __name__ == '__main__':\n    import ok\n    ok = ok.OK(config)\n    ok.start()\n",
+            "if __name__ == '__main__':\n    from ok import OK\n    config = config\n    ok = OK(config)\n",
             "from ok import OK\napp = OK(config)\napp.start()\n",
             "from ok import OK as Application\nApplication(config).start()\n",
             "import ok as framework\nframework.OK(config=config).start()\n",
@@ -152,6 +154,35 @@ class ConfigAstBindingsTest(unittest.TestCase):
                 code, result = self.cli(project)
                 self.assertEqual(code, 0, result)
                 self.assertEqual(result['title'], 'Game')
+
+    def test_guarded_rebindings_and_escapes_still_fail(self):
+        for setup in ("config = other", "config = alias = config", "alias = config; alias.update(x=1)",
+                      "unknown(config)", "import ok; ok = other; ok.OK(config)",
+                      "from ok import OK; OK = other; OK(config)",
+                      "from other import OK; OK(config)", "import ok; ok.OK(unknown(config))",
+                      "import ok; ok.OK = other; ok.OK(config)", "from ok import OK; from other import *; OK(config)"):
+            with self.subTest(setup=setup), make_tmp_tempdir("config-guard") as tmp:
+                project = Path(tmp)
+                self.write(project, {"settings.py": "config = {}",
+                    "main.py": "if __name__ == '__main__':\n    from settings import config\n"
+                               "    config = config\n    " + setup + "\n"})
+                self.assert_resolution_error(project)
+                self.assertFalse(probe.probe_project_config(tmp, templates_only=True)["ok"])
+
+    def test_templates_only_does_not_relax_capture_filters(self):
+        with make_tmp_tempdir("config-templates-only") as tmp:
+            project = Path(tmp)
+            self.write(project, {"main.py": "if __name__ == '__main__':\n    from config import config\n"
+                "    from ok import OK\n    config = config\n    ok = OK(config)\n",
+                "config.py": "import re, os\nconfig = {"
+                "'windows': {'exe': 'Game.exe', 'top_hwnd_class': [re.compile('Dialog'), 'Button']},"
+                "'template_matching': {'template_folder': os.path.join('assets', 'templates')}}\n"
+                "raise AssertionError('never run config')\n"})
+            self.assertFalse(probe.probe_project_config(tmp)["ok"])
+            result = probe.probe_project_config(tmp, templates_only=True)
+            self.assertTrue(result["ok"], result)
+            self.assertNotIn("exe", result)
+            self.assertEqual(result["template_folder"], os.path.join("assets", "templates"))
 
     def test_runtime_module_reexport_reloads_cached_parent_and_child_together(self):
         with make_tmp_tempdir("config-runtime-parent") as tmp:

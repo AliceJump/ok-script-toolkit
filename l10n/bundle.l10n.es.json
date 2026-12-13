@@ -318,5 +318,17 @@
   "Framework template export failed: {error}": "Error al exportar plantillas con el framework: {error}",
   "Packed template output is incomplete or inconsistent with the annotation source.": "La salida de plantillas Packed está incompleta o no coincide con el origen de las anotaciones.",
   "Packed template output must not replace annotation source files: {file}": "La salida de plantillas Packed no debe reemplazar los archivos de origen de las anotaciones: {file}",
-  "The annotation source changed during export. Reload it and try again.": "El origen de las anotaciones cambió durante la exportación. Vuelve a cargarlo e inténtalo de nuevo."
+  "The annotation source changed during export. Reload it and try again.": "El origen de las anotaciones cambió durante la exportación. Vuelve a cargarlo e inténtalo de nuevo.",
+  "Select a template to find references": "Elige una plantilla",
+  "No references to “{name}” found in Python files.": "No hay referencias a “{name}” en archivos Python.",
+  "{count} reference(s) to “{name}”": "{count} referencia(s) a “{name}”",
+  "new": "nuevo",
+  "overwrite": "sobrescribir",
+  "removed from published": "se quitará de publicado",
+  "Write the files below": "Escribir los archivos siguientes",
+  "Files to write": "Archivos a escribir",
+  "Templates: {add} new · {keep} overwrite · {remove} removed": "Plantillas: {add} nuevas · {keep} sobrescritas · {remove} quitadas",
+  "Publish preview": "Vista previa de publicación",
+  "Review what will be written. Enter on “Publish” to continue, Esc to cancel.": "Revisa lo que se escribirá. Enter en “Publicar” para seguir, Esc para cancelar.",
+  "Existing template names could not be read; the selected output will be replaced.": "No se pudieron leer los nombres de las plantillas existentes; se reemplazará la salida seleccionada."
 }

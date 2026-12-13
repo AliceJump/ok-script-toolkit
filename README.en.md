@@ -82,6 +82,9 @@ When editing Python code, the extension automatically detects ok-script-specific
 
 - **Template panel**: Open via the sidebar icon or `Ctrl+Alt+T` shortcut (requires focus on a Python editor). Displays all workspace templates in a thumbnail grid with real-time name search and filtering.
 - **Quick insert**: Click a card to insert `fL.<template_name>` at the editor cursor, double-click to copy to clipboard, or use **View Original** to open the source. VS Code template and box galleries use a shared 500 ms card double-click window; clicks beyond that window are independent single clicks. The insert, copy and source buttons act immediately.
+- **Resource diagnostics (VS Code)**: When templates are missing or partially loaded, expand the notice to see the project root and checked COCO and Split paths. Check the selected folder and Python interpreter first. Annotation sources are separate from published runtime templates.
+- **Find references (VS Code)**: Use **↗** on a template, box or point to search the current project's Python files for enum references, `self.pos` paths and matching string keys. Open files use their unsaved text. This is a textual search, not Python type analysis.
+- **Publish preview (VS Code)**: Check output paths and added, overwritten or removed template names. Select Publish and press Enter to confirm, or Esc to cancel. The comparison is by name, not pixel content.
 - **Template code hints**: Type `fL.` or `FeatureList.` to complete template names with size info. Hover shows thumbnail preview, dimensions, and source info.
 - You can also open a larger grid view in the editor area via the command **ok-script Toolkit: Open Resource Preview in Editor**.
 - Supports both sidebar (resource preview and annotation management views) and large editor window browsing modes.

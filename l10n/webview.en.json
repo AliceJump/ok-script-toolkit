@@ -248,7 +248,7 @@
   "templatesHint": "Click=insert · Double-click=copy · Use the bottom-right buttons for direct actions",
   "templatesCount": "{shown}/{total} templates",
   "noTemplates": "No templates found.",
-  "noTemplatesWithHint": "No templates found.\nMake sure the workspace contains assets/coco_annotations.json\n(or ok_tasks/assets/coco_annotations.json).",
+  "noTemplatesWithHint": "No source images. Add a screenshot to start annotating.",
   "noTemplateMatch": "No templates match “{query}”.",
   "viewOriginal": "View source image with highlighted bounds",
   "thumbnailStats": "{loaded} thumbnails loaded",
@@ -386,5 +386,18 @@
   "conflictFields": "Fields",
   "resourcesTitle": "Resource Preview",
   "resourcesSearch": "Search resource names or expressions…",
-  "resourcesEmpty": "No resources in this mode."
+  "resourcesEmpty": "No resources in this mode.",
+  "previewSettings": "Project settings",
+  "previewOpenAssets": "Open template assets",
+  "previewWrongRoot": "No project configuration found. Check the project folder.",
+  "previewProbeFailed": "Could not read the project configuration. Check the Python interpreter and entry point.",
+  "previewSplitUnknown": "Cannot resolve template_folder. Main Split templates are unavailable.",
+  "previewFallback": "Configured COCO file missing. Checking fallback paths.",
+  "previewInvalid": "Some sources could not be read.",
+  "previewEmpty": "No usable templates in the sources found.",
+  "previewMissing": "No template sources found.",
+  "previewRoot": "Project: {path}",
+  "previewAbsent": "Missing",
+  "previewReferences": "Find references",
+  "previewSplitMissing": "The configured Split folder is missing."
 }

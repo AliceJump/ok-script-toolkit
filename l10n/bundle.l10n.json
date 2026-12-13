@@ -318,5 +318,17 @@
   "Framework template export failed: {error}": "Framework template export failed: {error}",
   "Packed template output is incomplete or inconsistent with the annotation source.": "Packed template output is incomplete or inconsistent with the annotation source.",
   "Packed template output must not replace annotation source files: {file}": "Packed template output must not replace annotation source files: {file}",
-  "The annotation source changed during export. Reload it and try again.": "The annotation source changed during export. Reload it and try again."
+  "The annotation source changed during export. Reload it and try again.": "The annotation source changed during export. Reload it and try again.",
+  "Select a template to find references": "Select a template to find references",
+  "No references to “{name}” found in Python files.": "No references to “{name}” found in Python files.",
+  "{count} reference(s) to “{name}”": "{count} reference(s) to “{name}”",
+  "new": "new",
+  "overwrite": "overwrite",
+  "removed from published": "removed from published",
+  "Write the files below": "Write the files below",
+  "Files to write": "Files to write",
+  "Templates: {add} new · {keep} overwrite · {remove} removed": "Templates: {add} new · {keep} overwrite · {remove} removed",
+  "Publish preview": "Publish preview",
+  "Review what will be written. Enter on “Publish” to continue, Esc to cancel.": "Review what will be written. Enter on “Publish” to continue, Esc to cancel.",
+  "Existing template names could not be read; the selected output will be replaced.": "Existing template names could not be read; the selected output will be replaced."
 }
