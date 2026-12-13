@@ -495,6 +495,20 @@ class PackedDecodeCacheTest(unittest.TestCase):
         self.assertIsNone(cache.read(alias, 1, self.decode))
         self.assertEqual(len(self.calls), 6)
 
+    def test_same_tick_rewrite_during_alias_hash_cannot_serve_stale_pixels(self):
+        source, alias, digest = self.pair()
+        cache = bridge._PackedDecodeCache({source: (alias, digest)}, 4)
+        cache.read(source, 1, self.decode)
+        # Simulate a filesystem where both stat APIs report the same metadata
+        # throughout a same-size rewrite. The read and the write are real.
+        frozen = alias.stat()
+        changing = SnapshotSource(alias, lambda: frozen, lambda: alias.write_bytes(b"5678"))
+        with patch.object(bridge, "Path", return_value=changing), patch.object(bridge.os, "fstat", return_value=frozen):
+            pixels = cache.read(alias, 1, self.decode)
+        self.assertEqual(alias.read_bytes(), b"5678")
+        self.assertEqual(pixels.data, b"5678")
+        self.assertEqual(self.calls, [(source, 1), (alias, 1)])
+
     def test_unstable_or_nonregular_fingerprint_is_a_cache_miss(self):
         source, _alias, _digest = self.pair()
         self.assertIsNone(bridge._encoded_image_fingerprint(self.root))
